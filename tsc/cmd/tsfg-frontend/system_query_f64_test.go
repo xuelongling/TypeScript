@@ -148,6 +148,9 @@ func TestSystemQueryF64Boundaries38n(t *testing.T) {
 			}
 			r := systemF64Request38n(t, expression)
 			expected, code := "same-width f32/f64 operands", 0
+			if name == "mixed-assignment" {
+				expected = "Query assignment requires same-type f32/f64 operands or a simple i32 field copy"
+			}
 			switch name {
 			case "mixed-parameter", "mixed-assignment":
 				r.Files[0].Content = strings.Replace(r.Files[0].Content, "dt: f64): void", "dt: f32): void", 1)

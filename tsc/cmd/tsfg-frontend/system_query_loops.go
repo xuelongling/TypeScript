@@ -137,8 +137,8 @@ func (p *arrayGenericProjection) systemLoopExpression(node *ast.Node, bindings m
 		if !ok || original == nil || selected == nil || len(original.Declarations) != 1 || len(selected.Declarations) != 1 || selected.Declarations[0] != original.Declarations[0] {
 			return nil, p.fail(node, "Query field must retain original component property declaration")
 		}
-		if field.Type != "f32" && field.Type != "f64" || actual.Flags()&checker.TypeFlagsNumberLike == 0 {
-			return nil, p.fail(node, "Query field arithmetic supports original f32/f64 declaration")
+		if field.Type != "f32" && field.Type != "f64" && field.Type != "i32" || actual.Flags()&checker.TypeFlagsNumberLike == 0 {
+			return nil, p.fail(node, "Query field access supports original f32/f64 or i32 declaration")
 		}
 		return &arrayGenericExpression{Kind: "fieldAccess", Type: field.Type, FlowType: field.Type, Range: *genericSpan(node), Receiver: receiver, Property: field.ID, NameRange: genericSpan(node.Name())}, nil
 	case ast.KindCallExpression:
@@ -219,8 +219,9 @@ func (p *arrayGenericProjection) systemLoopAssignment(node *ast.Node, bindings m
 	if e != nil {
 		return nil, e
 	}
-	if target.Type != "f32" && target.Type != "f64" || value.Type != target.Type || p.check.GetTypeAtLocation(node).Flags()&checker.TypeFlagsNumberLike == 0 {
-		return nil, p.fail(node, "Query arithmetic requires original same-width f32/f64 operands")
+	copyI32 := target.Type == "i32" && assignment.OperatorToken.Kind == ast.KindEqualsToken
+	if !copyI32 && target.Type != "f32" && target.Type != "f64" || value.Type != target.Type || p.check.GetTypeAtLocation(node).Flags()&checker.TypeFlagsNumberLike == 0 {
+		return nil, p.fail(node, "Query assignment requires same-type f32/f64 operands or a simple i32 field copy")
 	}
 	return &arrayGenericExpression{Kind: "fieldAssignment", Type: target.Type, FlowType: target.Type, Range: *genericSpan(node), Operator: genericText(assignment.OperatorToken), OperatorRange: genericSpan(assignment.OperatorToken), Target: &arrayGenericTarget{Kind: "fieldTarget", Type: target.Type, Range: target.Range, Receiver: target.Receiver, Property: target.Property, NameRange: target.NameRange}, Value: value}, nil
 }
