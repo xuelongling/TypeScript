@@ -36,13 +36,13 @@ func TestCommonProgramStringLineContinuation24m(t *testing.T) {
 				if root != "" {
 					directory = filepath.Join(root, name)
 				}
-				captureStringContinuation24m(t, []byte(text), token, directory)
+				captureStringContinuation24m(t, []byte(text), token, "AB", directory)
 			})
 		}
 	}
 }
 
-func captureStringContinuation24m(t *testing.T, inputSource []byte, literalToken, directory string) {
+func captureStringContinuation24m(t *testing.T, inputSource []byte, literalToken, literalValue, directory string) {
 	t.Helper()
 	save := commonProgramCaptureWriter(t, directory)
 	save("source.ts", inputSource)
@@ -135,7 +135,7 @@ func captureStringContinuation24m(t *testing.T, inputSource []byte, literalToken
 				t.Fatal("official String concatenation and result required")
 			}
 			binary := expression.AsBinaryExpression()
-			if binary.Right.Kind != ast.KindStringLiteral || binary.Right.Text() != "AB" ||
+			if binary.Right.Kind != ast.KindStringLiteral || binary.Right.Text() != literalValue ||
 				text[scanner.SkipTrivia(text, binary.Right.Pos()):binary.Right.End()] != literalToken ||
 				check.GetTypeAtLocation(binary.Left).Flags()&checker.TypeFlagsStringLike == 0 ||
 				check.GetTypeAtLocation(binary.Right).Flags()&checker.TypeFlagsStringLike == 0 {
