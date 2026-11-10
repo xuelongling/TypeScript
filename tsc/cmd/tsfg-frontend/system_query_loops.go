@@ -99,12 +99,28 @@ func systemI32FieldArithmeticRHS(node *ast.Node, context string) bool {
 	if write.OperatorToken.Kind != ast.KindEqualsToken || write.Right != node || write.Left.Kind != ast.KindPropertyAccessExpression {
 		return false
 	}
-	right := arithmetic.Right
-	if right.Kind == ast.KindPrefixUnaryExpression {
-		prefix := right.AsPrefixUnaryExpression()
+	return systemI32FieldOperand(arithmetic.Right)
+}
+
+func systemI32FieldOperand(node *ast.Node) bool {
+	if node.Kind == ast.KindPrefixUnaryExpression {
+		prefix := node.AsPrefixUnaryExpression()
 		return prefix.Operator == ast.KindMinusToken && prefix.Operand.Kind == ast.KindNumericLiteral
 	}
-	return right.Kind == ast.KindPropertyAccessExpression || right.Kind == ast.KindNumericLiteral
+	return node.Kind == ast.KindPropertyAccessExpression || node.Kind == ast.KindNumericLiteral
+}
+
+func systemI32FieldCompound(node *ast.Node) bool {
+	if node == nil || node.Kind != ast.KindBinaryExpression || node.Parent == nil || node.Parent.Kind != ast.KindExpressionStatement {
+		return false
+	}
+	assignment := node.AsBinaryExpression()
+	switch assignment.OperatorToken.Kind {
+	case ast.KindPlusEqualsToken, ast.KindMinusEqualsToken, ast.KindAsteriskEqualsToken:
+		return assignment.Left.Kind == ast.KindPropertyAccessExpression && systemI32FieldOperand(assignment.Right)
+	default:
+		return false
+	}
 }
 
 func (p *arrayGenericProjection) systemLoopExpression(node *ast.Node, bindings map[*ast.Symbol]systemQueryLoopBinding, params map[*ast.Symbol]systemQueryParameter, locals map[*ast.Symbol]arrayFactsBinding, depth int, expected ...string) (*arrayGenericExpression, error) {
@@ -132,8 +148,9 @@ func (p *arrayGenericProjection) systemLoopExpression(node *ast.Node, bindings m
 			return nil, e
 		}
 		if value.Type != "f32" && value.Type != "f64" {
-			arithmetic := node.Parent
-			if !systemI32FieldArithmeticRHS(arithmetic, context) || arithmetic.AsBinaryExpression().Right != node {
+			operation := node.Parent
+			i32Operand := systemI32FieldArithmeticRHS(operation, context) || context == "i32" && systemI32FieldCompound(operation)
+			if !i32Operand || operation.AsBinaryExpression().Right != node {
 				return nil, p.fail(node, "Query literal requires original floating-point context")
 			}
 		}
@@ -252,9 +269,9 @@ func (p *arrayGenericProjection) systemLoopAssignment(node *ast.Node, bindings m
 	if e != nil {
 		return nil, e
 	}
-	copyI32 := target.Type == "i32" && assignment.OperatorToken.Kind == ast.KindEqualsToken
-	if !copyI32 && target.Type != "f32" && target.Type != "f64" || value.Type != target.Type || p.check.GetTypeAtLocation(node).Flags()&checker.TypeFlagsNumberLike == 0 {
-		return nil, p.fail(node, "Query assignment requires same-type f32/f64 operands or a simple i32 field copy")
+	i32Assignment := target.Type == "i32" && (assignment.OperatorToken.Kind == ast.KindEqualsToken || systemI32FieldCompound(node))
+	if !i32Assignment && target.Type != "f32" && target.Type != "f64" || value.Type != target.Type || p.check.GetTypeAtLocation(node).Flags()&checker.TypeFlagsNumberLike == 0 {
+		return nil, p.fail(node, "Query assignment requires same-type f32/f64 operands or a supported direct i32 field assignment")
 	}
 	return &arrayGenericExpression{Kind: "fieldAssignment", Type: target.Type, FlowType: target.Type, Range: *genericSpan(node), Operator: genericText(assignment.OperatorToken), OperatorRange: genericSpan(assignment.OperatorToken), Target: &arrayGenericTarget{Kind: "fieldTarget", Type: target.Type, Range: target.Range, Receiver: target.Receiver, Property: target.Property, NameRange: target.NameRange}, Value: value}, nil
 }

@@ -58,6 +58,21 @@ func TestSystemQueryI32FieldWrapArithmetic38v(t *testing.T) {
 	}
 }
 
+func TestSystemQueryI32FieldWrapCompound38x(t *testing.T) {
+	for _, sample := range []queryI32ArithmeticCase{
+		{"add-field", ast.KindPlusEqualsToken, "src.n", "", ""},
+		{"add-literal", ast.KindPlusEqualsToken, "1", "1", "1"},
+		{"sub-field", ast.KindMinusEqualsToken, "src.n", "", ""},
+		{"sub-literal", ast.KindMinusEqualsToken, "- /*gap*/ 0O7", "-0O7", "-7"},
+		{"mul-field", ast.KindAsteriskEqualsToken, "src.n", "", ""},
+		{"mul-literal", ast.KindAsteriskEqualsToken, "-2147483648", "-2147483648", "-2147483648"},
+	} {
+		t.Run(sample.name, func(t *testing.T) {
+			testSystemQueryI32FieldAssignment(t, sample)
+		})
+	}
+}
+
 func testSystemQueryI32FieldAssignment(t *testing.T, sample queryI32ArithmeticCase) {
 	t.Helper()
 	original, err := os.ReadFile("testdata/system-query-v6/i32-field-copy.ts")
@@ -66,14 +81,24 @@ func testSystemQueryI32FieldAssignment(t *testing.T, sample queryI32ArithmeticCa
 	}
 	directory := os.Getenv("TSFG_QUERY_I32_COPY_ROOT")
 	operator := scanner.TokenToString(sample.operator)
+	compound := ast.IsCompoundAssignmentOperator(sample.operator)
+	assignmentOperator := ast.KindEqualsToken
 	if sample.rightSource != "" {
 		const copyStatement = "dst.n = src.n;"
 		if bytes.Count(original, []byte(copyStatement)) != 1 {
 			t.Fatal("the complete original Query Source differs")
 		}
-		original = bytes.Replace(original, []byte(copyStatement), []byte("dst.n = src.n "+operator+" "+sample.rightSource+";"), 1)
+		replacement := "dst.n = src.n " + operator + " " + sample.rightSource + ";"
+		if compound {
+			assignmentOperator = sample.operator
+			replacement = "dst.n " + operator + " " + sample.rightSource + ";"
+		}
+		original = bytes.Replace(original, []byte(copyStatement), []byte(replacement), 1)
 		directory = os.Getenv("TSFG_QUERY_I32_ADD_ROOT")
 		if directory != "" {
+			if compound {
+				directory = filepath.Join(directory, "compound")
+			}
 			directory = filepath.Join(directory, filepath.Base(t.Name()))
 		}
 	}
@@ -144,9 +169,9 @@ func testSystemQueryI32FieldAssignment(t *testing.T, sample queryI32ArithmeticCa
 		BindingID    string       `json:"bindingId"`
 		BindingRange span         `json:"bindingRange"`
 		Mode         string       `json:"mode"`
-		Access       span         `json:"access"`
-		Receiver     span         `json:"receiver"`
-		NameRange    span         `json:"nameRange"`
+		Access       *span        `json:"access,omitempty"`
+		Receiver     *span        `json:"receiver,omitempty"`
+		NameRange    *span        `json:"nameRange,omitempty"`
 	}
 	members := []memberOracle{}
 	if len(file.Statements.Nodes) != 5 || len(original) <= len(utf16.Encode([]rune(text))) {
@@ -187,8 +212,8 @@ func testSystemQueryI32FieldAssignment(t *testing.T, sample queryI32ArithmeticCa
 		t.Fatal("two original component bindings and one expression required")
 	}
 	expression := statement.AsExpressionStatement().Expression
-	if expression.Kind != ast.KindBinaryExpression || expression.AsBinaryExpression().OperatorToken.Kind != ast.KindEqualsToken {
-		t.Fatal("only an original simple field copy is selected")
+	if expression.Kind != ast.KindBinaryExpression || expression.AsBinaryExpression().OperatorToken.Kind != assignmentOperator {
+		t.Fatal("original field assignment operator differs")
 	}
 	binary := expression.AsBinaryExpression()
 	type arithmeticOracle struct {
@@ -203,17 +228,25 @@ func testSystemQueryI32FieldAssignment(t *testing.T, sample queryI32ArithmeticCa
 	var rightField *ast.Node
 	sourceAccess := binary.Right
 	if sample.rightSource != "" {
-		if sourceAccess.Kind != ast.KindBinaryExpression || sourceAccess.AsBinaryExpression().OperatorToken.Kind != sample.operator || check.GetTypeAtLocation(sourceAccess).Flags()&checker.TypeFlagsNumberLike == 0 {
-			t.Fatal("original typed arithmetic required")
+		operation := binary
+		operationRange := rangeOf(expression)
+		if !compound {
+			if sourceAccess.Kind != ast.KindBinaryExpression || sourceAccess.AsBinaryExpression().OperatorToken.Kind != sample.operator || check.GetTypeAtLocation(sourceAccess).Flags()&checker.TypeFlagsNumberLike == 0 {
+				t.Fatal("original typed arithmetic required")
+			}
+			operation = sourceAccess.AsBinaryExpression()
+			operationRange = rangeOf(sourceAccess)
+			sourceAccess = operation.Left
 		}
-		operation := sourceAccess.AsBinaryExpression()
 		right := operation.Right
 		if text[scanner.SkipTrivia(text, right.Pos()):right.End()] != sample.rightSource || check.GetTypeAtLocation(right).Flags()&checker.TypeFlagsNumberLike == 0 {
 			t.Fatal("original checked right operand differs")
 		}
-		arithmetic = &arithmeticOracle{Range: rangeOf(sourceAccess), Operator: rangeOf(operation.OperatorToken)}
+		arithmetic = &arithmeticOracle{Range: operationRange, Operator: rangeOf(operation.OperatorToken)}
 		if sample.token == "" {
-			rightField = right
+			if !compound {
+				rightField = right
+			}
 		} else {
 			literalKind := ast.KindNumericLiteral
 			if strings.HasPrefix(sample.token, "-") {
@@ -224,39 +257,58 @@ func testSystemQueryI32FieldAssignment(t *testing.T, sample queryI32ArithmeticCa
 			}
 			literal := rangeOf(right)
 			arithmetic.Literal, arithmetic.Token, arithmetic.Decimal = &literal, sample.token, sample.decimal
+			if compound {
+				sourceAccess = nil
+			}
 		}
-		sourceAccess = operation.Left
 	}
 	checkedField := func(access *ast.Node, index int) fieldOracle {
 		component := file.Statements.Nodes[index]
-		if component.Kind != ast.KindClassDeclaration || access.Kind != ast.KindPropertyAccessExpression || elements[index].Kind != ast.KindBindingElement {
+		if component.Kind != ast.KindClassDeclaration || elements[index].Kind != ast.KindBindingElement {
 			t.Fatal("original component/property/tuple syntax differs")
 		}
 		properties := component.AsClassDeclaration().Members.Nodes
 		field := properties[len(properties)-1]
-		if field.Kind != ast.KindPropertyDeclaration || field.Name().Text() != "n" || field.Type() == nil || text[scanner.SkipTrivia(text, field.Type().Pos()):field.Type().End()] != "i32" || check.GetTypeFromTypeNode(field.Type()).Flags()&checker.TypeFlagsNumberLike == 0 || check.GetTypeAtLocation(access).Flags()&checker.TypeFlagsNumberLike == 0 {
-			t.Fatal("the field declaration and actual property access must retain official i32 typing")
-		}
-		receiver := access.AsPropertyAccessExpression().Expression
-		receiverSymbol, fieldSymbol := check.GetSymbolAtLocation(receiver), check.GetSymbolAtLocation(access.Name())
-		if receiver.Kind != ast.KindIdentifier || receiverSymbol == nil || len(receiverSymbol.Declarations) != 1 || receiverSymbol.Declarations[0] != elements[index] || fieldSymbol == nil || len(fieldSymbol.Declarations) != 1 || fieldSymbol.Declarations[0] != field {
-			t.Fatal("each access must join its own actual tuple binding and original component field Symbol")
+		if field.Kind != ast.KindPropertyDeclaration || field.Name().Text() != "n" || field.Type() == nil || text[scanner.SkipTrivia(text, field.Type().Pos()):field.Type().End()] != "i32" || check.GetTypeFromTypeNode(field.Type()).Flags()&checker.TypeFlagsNumberLike == 0 {
+			t.Fatal("the field declaration must retain official i32 typing")
 		}
 		mode := "write"
 		if index == 1 {
 			mode = "read"
 		}
 		fieldID := identity("tsfg.array-facts.field.v8", rangeOf(field.Name()))
-		return fieldOracle{members[index], memberOracle{"n", field.Kind.String(), rangeOf(field), rangeOf(field.Name())}, fieldID, bindingID(elements[index]), rangeOf(elements[index]), mode, rangeOf(access), rangeOf(receiver), rangeOf(access.Name())}
+		row := fieldOracle{Component: members[index], Field: memberOracle{"n", field.Kind.String(), rangeOf(field), rangeOf(field.Name())}, FieldID: fieldID, BindingID: bindingID(elements[index]), BindingRange: rangeOf(elements[index]), Mode: mode}
+		if access == nil {
+			return row
+		}
+		if access.Kind != ast.KindPropertyAccessExpression || check.GetTypeAtLocation(access).Flags()&checker.TypeFlagsNumberLike == 0 {
+			t.Fatal("the actual property access must retain official i32 typing")
+		}
+		receiver := access.AsPropertyAccessExpression().Expression
+		receiverSymbol, fieldSymbol := check.GetSymbolAtLocation(receiver), check.GetSymbolAtLocation(access.Name())
+		if receiver.Kind != ast.KindIdentifier || receiverSymbol == nil || len(receiverSymbol.Declarations) != 1 || receiverSymbol.Declarations[0] != elements[index] || fieldSymbol == nil || len(fieldSymbol.Declarations) != 1 || fieldSymbol.Declarations[0] != field {
+			t.Fatal("each access must join its own actual tuple binding and original component field Symbol")
+		}
+		accessRange, receiverRange, nameRange := rangeOf(access), rangeOf(receiver), rangeOf(access.Name())
+		row.Access, row.Receiver, row.NameRange = &accessRange, &receiverRange, &nameRange
+		return row
 	}
 	fields := []fieldOracle{checkedField(binary.Left, 0), checkedField(sourceAccess, 1)}
 	if rightField != nil {
 		field := checkedField(rightField, 0)
 		arithmetic.RightField = &field
 	}
-	addition, wrapArithmetic := (*arithmeticOracle)(nil), arithmetic
-	if sample.operator == ast.KindPlusToken && sample.token != "" {
-		addition, wrapArithmetic = arithmetic, nil
+	var addition, wrapArithmetic, compoundAssignment *arithmeticOracle
+	switch {
+	case compound:
+		compoundAssignment = arithmetic
+		if sourceAccess != nil {
+			compoundAssignment.RightField = &fields[1]
+		}
+	case sample.operator == ast.KindPlusToken && sample.token != "":
+		addition = arithmetic
+	default:
+		wrapArithmetic = arithmetic
 	}
 	oracle, err := json.Marshal(struct {
 		SourceSHA256 string            `json:"sourceSha256"`
@@ -271,7 +323,8 @@ func testSystemQueryI32FieldAssignment(t *testing.T, sample queryI32ArithmeticCa
 		Fields       []fieldOracle     `json:"fields"`
 		Addition     *arithmeticOracle `json:"addition,omitempty"`
 		Arithmetic   *arithmeticOracle `json:"arithmetic,omitempty"`
-	}{arrayFactsSHA(original), span{0, len(utf16.Encode([]rune(text)))}, members, bindingID(function), bindingID(parameter), rangeOf(loopNode), rangeOf(statement), rangeOf(expression), rangeOf(binary.OperatorToken), fields, addition, wrapArithmetic})
+		Compound     *arithmeticOracle `json:"compound,omitempty"`
+	}{arrayFactsSHA(original), span{0, len(utf16.Encode([]rune(text)))}, members, bindingID(function), bindingID(parameter), rangeOf(loopNode), rangeOf(statement), rangeOf(expression), rangeOf(binary.OperatorToken), fields, addition, wrapArithmetic, compoundAssignment})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,18 +413,21 @@ func testSystemQueryI32FieldAssignment(t *testing.T, sample queryI32ArithmeticCa
 		}
 	}
 	value := actualLoop.Statements[0].Value
-	if value == nil || value.Kind != "fieldAssignment" || value.Type != "i32" || value.FlowType != "i32" || value.Operator != "=" || value.Range != rangeOf(expression) || value.OperatorRange == nil || *value.OperatorRange != rangeOf(binary.OperatorToken) || value.Target == nil || value.Value == nil {
-		t.Fatal("original same-i32 simple assignment differs")
+	if value == nil || value.Kind != "fieldAssignment" || value.Type != "i32" || value.FlowType != "i32" || value.Operator != scanner.TokenToString(assignmentOperator) || value.Range != rangeOf(expression) || value.OperatorRange == nil || *value.OperatorRange != rangeOf(binary.OperatorToken) || value.Target == nil || value.Value == nil {
+		t.Fatal("original same-i32 assignment differs")
 	}
 	target, rhs := value.Target, value.Value
 	matchesFieldRead := func(actual *arrayGenericExpression, expected fieldOracle) bool {
-		return actual.Kind == "fieldAccess" && actual.Type == "i32" && actual.FlowType == "i32" && actual.Property == expected.FieldID && actual.Range == expected.Access && actual.NameRange != nil && *actual.NameRange == expected.NameRange && actual.Receiver != nil && actual.Receiver.Binding == expected.BindingID && actual.Receiver.Range == expected.Receiver
+		return actual.Kind == "fieldAccess" && actual.Type == "i32" && actual.FlowType == "i32" && actual.Property == expected.FieldID && actual.Range == *expected.Access && actual.NameRange != nil && *actual.NameRange == *expected.NameRange && actual.Receiver != nil && actual.Receiver.Binding == expected.BindingID && actual.Receiver.Range == *expected.Receiver
 	}
 	if arithmetic != nil {
-		if rhs.Kind != "binary" || rhs.Type != "i32" || rhs.FlowType != "i32" || rhs.Operator != operator || rhs.Range != arithmetic.Range || rhs.OperatorRange == nil || *rhs.OperatorRange != arithmetic.Operator || rhs.Left == nil || rhs.Right == nil {
-			t.Fatal("original i32 arithmetic facts differ")
+		right := rhs
+		if !compound {
+			if rhs.Kind != "binary" || rhs.Type != "i32" || rhs.FlowType != "i32" || rhs.Operator != operator || rhs.Range != arithmetic.Range || rhs.OperatorRange == nil || *rhs.OperatorRange != arithmetic.Operator || rhs.Left == nil || rhs.Right == nil {
+				t.Fatal("original i32 arithmetic facts differ")
+			}
+			right, rhs = rhs.Right, rhs.Left
 		}
-		right := rhs.Right
 		if arithmetic.RightField != nil {
 			if !matchesFieldRead(right, *arithmetic.RightField) {
 				t.Fatal("original right i32 field Symbol differs")
@@ -379,9 +435,8 @@ func testSystemQueryI32FieldAssignment(t *testing.T, sample queryI32ArithmeticCa
 		} else if right.Kind != "numericLiteral" || right.Type != "i32" || right.FlowType != "i32" || right.Range != *arithmetic.Literal || right.Token != arithmetic.Token || right.Decimal != arithmetic.Decimal {
 			t.Fatal("original exact i32 literal facts differ")
 		}
-		rhs = rhs.Left
 	}
-	if target.Kind != "fieldTarget" || target.Type != "i32" || target.Property != fields[0].FieldID || target.Range != fields[0].Access || target.NameRange == nil || *target.NameRange != fields[0].NameRange || target.Receiver == nil || target.Receiver.Binding != fields[0].BindingID || target.Receiver.Range != fields[0].Receiver || !matchesFieldRead(rhs, fields[1]) {
+	if target.Kind != "fieldTarget" || target.Type != "i32" || target.Property != fields[0].FieldID || target.Range != *fields[0].Access || target.NameRange == nil || *target.NameRange != *fields[0].NameRange || target.Receiver == nil || target.Receiver.Binding != fields[0].BindingID || target.Receiver.Range != *fields[0].Receiver || !compound && !matchesFieldRead(rhs, fields[1]) {
 		t.Fatal("original destination/source field and operand Symbol relationships differ")
 	}
 	t.Logf("actual complete public v6 i32 field assignment packet=%dB; Source/VM/native/device execution=false", output.Len())
@@ -399,9 +454,15 @@ func TestSystemQueryI32FieldCopyBoundaries38q(t *testing.T) {
 	}{
 		{name: "read-write", statement: "src.n = dst.n;", diagnostic: 2540},
 		{name: "declared-readonly", statement: copyStatement, old: "pad: f32 = 0; n: i32 = 0;", replacement: "pad: f32 = 0; readonly n: i32 = 0;", diagnostic: 2540},
-		{name: "mixed-source", statement: copyStatement, old: "class CopySource { n: i32", replacement: "class CopySource { n: f32", detail: "Query assignment requires same-type f32/f64 operands or a simple i32 field copy"},
-		{name: "mixed-target", statement: copyStatement, old: "pad: f32 = 0; n: i32 = 0;", replacement: "pad: f32 = 0; n: f32 = 0;", detail: "Query assignment requires same-type f32/f64 operands or a simple i32 field copy"},
-		{name: "compound", statement: "dst.n += src.n;", detail: "Query assignment requires same-type f32/f64 operands or a simple i32 field copy"},
+		{name: "mixed-source", statement: copyStatement, old: "class CopySource { n: i32", replacement: "class CopySource { n: f32", detail: "Query assignment requires same-type f32/f64 operands"},
+		{name: "mixed-target", statement: copyStatement, old: "pad: f32 = 0; n: i32 = 0;", replacement: "pad: f32 = 0; n: f32 = 0;", detail: "Query assignment requires same-type f32/f64 operands"},
+		{name: "division-compound", statement: "dst.n /= src.n;", detail: "supported direct i32 field assignment"},
+		{name: "nested-compound", statement: "dst.n = (dst.n -= src.n);", detail: "supported direct i32 field assignment"},
+		{name: "grouped-compound", statement: "dst.n *= (src.n);", detail: "supported direct i32 field assignment"},
+		{name: "mixed-compound", statement: "dst.n += dst.pad;", detail: "supported direct i32 field assignment"},
+		{name: "compound-overflow", statement: "dst.n *= 2147483648;", detail: "exact literal outside scalar integer domain"},
+		{name: "read-compound", statement: "src.n -= dst.n;", diagnostic: 2540},
+		{name: "readonly-compound", statement: "dst.n *= src.n;", old: "pad: f32 = 0; n: i32 = 0;", replacement: "pad: f32 = 0; readonly n: i32 = 0;", diagnostic: 2540},
 		{name: "literal", statement: "dst.n = 7;", detail: "Query literal requires original floating-point context"},
 		{name: "division-fields", statement: "dst.n = src.n / dst.n;", detail: "direct same-type i32 field arithmetic"},
 		{name: "local", statement: "const value: i32 = src.n; dst.n = value;", detail: "Query local initializer must preserve f32/f64 width"},
