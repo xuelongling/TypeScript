@@ -25,7 +25,7 @@ import (
 	"github.com/microsoft/typescript-go/internal/vfs/vfstest"
 )
 
-func escapedIdentifierInput13b(t *testing.T, text string) (commonProgramRequest, []byte) {
+func escapedIdentifierInput13b(t *testing.T, text, hostSource string) (commonProgramRequest, []byte) {
 	t.Helper()
 	var request commonProgramRequest
 	if err := json.Unmarshal(genericArrayRequest25f(t, text), &request); err != nil {
@@ -33,6 +33,11 @@ func escapedIdentifierInput13b(t *testing.T, text string) (commonProgramRequest,
 	}
 	request.Family, request.Version, request.SchemaHash = "tsfg.program-facts-request-candidate", 3, "sha256:"+arrayFactsSHA(commonProgramConstructorSchema)
 	request.Input.HostImports = []commonProgramHostImport{}
+	if hostSource != "" {
+		request.Input.Files = append(request.Input.Files, arrayFactsInputFile{Path: "/src/host.d.ts", Content: hostSource, SHA256: arrayFactsSHA([]byte(hostSource))})
+		slices.SortFunc(request.Input.Files, func(a, b arrayFactsInputFile) int { return strings.Compare(a.Path, b.Path) })
+		request.Input.HostImports = []commonProgramHostImport{{SourcePath: "/src/host.d.ts", Name: "record", CapabilityID: 31, ParameterTypes: []string{"i32"}, ReturnType: "i32"}}
+	}
 	request.Input.Target = &commonProgramTarget{Target: "windows-x86_64-msvc", Triple: "x86_64-pc-windows-msvc", PointerBits: "64", LLVMDataLayout: "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"}
 	kernels := []closureRoot{{Kind: "kernel", SourcePath: "/src/main.ts", Name: "leftKernel"}, {Kind: "kernel", SourcePath: "/src/main.ts", Name: "rightKernel"}}
 	roots := append([]closureRoot{{Kind: "application", SourcePath: "/src/main.ts", Name: "escapedValue"}}, kernels...)
@@ -45,10 +50,16 @@ func escapedIdentifierInput13b(t *testing.T, text string) (commonProgramRequest,
 	return request, append(input, '\n')
 }
 
-func escapedIdentifierProgram13b(t *testing.T, text string) (*compiler.Program, []map[string]interface{}) {
+func escapedIdentifierProgram13b(t *testing.T, text, hostSource string) (*compiler.Program, []map[string]interface{}) {
 	t.Helper()
 	files := map[string]string{"/src/main.ts": text, "/src/minimal-arrays-v8.d.ts": string(arrayGenericDeclarations)}
-	program := compiler.NewProgram(compiler.ProgramOptions{Config: &tsoptions.ParsedCommandLine{ParsedConfig: &core.ParsedOptions{FileNames: []string{"/src/main.ts", "/src/minimal-arrays-v8.d.ts"}, CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue, NoEmit: core.TSTrue, Strict: core.TSTrue, Target: core.ScriptTargetESNext}}}, Host: compiler.NewCompilerHost("/src", vfstest.FromMap(files, true), "/src", nil, nil), SingleThreaded: core.TSTrue})
+	paths := []string{"/src/main.ts", "/src/minimal-arrays-v8.d.ts"}
+	if hostSource != "" {
+		files["/src/host.d.ts"] = hostSource
+		paths = append(paths, "/src/host.d.ts")
+		slices.Sort(paths)
+	}
+	program := compiler.NewProgram(compiler.ProgramOptions{Config: &tsoptions.ParsedCommandLine{ParsedConfig: &core.ParsedOptions{FileNames: paths, CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue, NoEmit: core.TSTrue, Strict: core.TSTrue, Target: core.ScriptTargetESNext}}}, Host: compiler.NewCompilerHost("/src", vfstest.FromMap(files, true), "/src", nil, nil), SingleThreaded: core.TSTrue})
 	rows := []map[string]interface{}{}
 	for _, group := range []struct {
 		name string
@@ -90,10 +101,18 @@ func TestCommonProgramEscapedIdentifiers13b(t *testing.T) {
 		{"invalid-start", `\u0030`, "i32", "", "", []uint16{}, true},
 		// Separate13c Source control; it grants no13b Product capability credit.
 		{"plain-scalar-alias13c", "x", "Num", "type Num = i32;\n", "x", []uint16{120}, false},
+		{"function-label", "f", `(\u0078: i32) => i32`, "", "f", []uint16{102}, false},
+		{"host-label", "x", "i32", "", "x", []uint16{120}, false},
 	} {
 		t.Run(sample.name, func(t *testing.T) {
+			hostSource := ""
+			if sample.name == "host-label" {
+				hostSource = "// SPDX-License-Identifier: Apache-2.0\n// 😀 Ambient declaration only; no host call.\ndeclare function record(\\u0078: i32): i32;\n"
+			}
 			valueClass := sample.name == "nominal-alias" || sample.name == "escaped-field"
 			unusedArray := sample.name == "escaped-array"
+			unusedFunction := sample.name == "function-label"
+			unused := unusedArray || unusedFunction
 			fieldSpelling := "n"
 			if sample.name == "escaped-field" {
 				fieldSpelling = `\u006e`
@@ -103,7 +122,7 @@ func TestCommonProgramEscapedIdentifiers13b(t *testing.T) {
 				resultAnnotation, receiver = "i32", sample.parameter+"."+fieldSpelling
 			}
 			expressionSource := receiver + " + 7"
-			if unusedArray {
+			if unused {
 				resultAnnotation, expressionSource = "i32", "7"
 			}
 			text := `// SPDX-License-Identifier: Apache-2.0
@@ -127,9 +146,12 @@ export function rightKernel(x: i32): i32 { return x; }
 				save(name, append(raw, '\n'))
 			}
 			save("source.ts", []byte(text))
-			program, diagnostics := escapedIdentifierProgram13b(t, text)
+			if hostSource != "" {
+				save("host.d.ts", []byte(hostSource))
+			}
+			program, diagnostics := escapedIdentifierProgram13b(t, text, hostSource)
 			encode("official-diagnostics.json", diagnostics)
-			request, input := escapedIdentifierInput13b(t, text)
+			request, input := escapedIdentifierInput13b(t, text, hostSource)
 			save("request.json", input)
 			if len(diagnostics) > 0 {
 				encode("official-oracle.json", map[string]interface{}{"sourceSha256": arrayFactsSHA([]byte(text)), "sourceRange": span{0, len(utf16.Encode([]rune(text)))}, "attemptedSpelling": sample.parameter, "diagnostics": diagnostics})
@@ -183,6 +205,37 @@ export function rightKernel(x: i32): i32 { return x; }
 				}
 				hash := sha256.Sum256(append([]byte(domain+"\x00"), canonical...))
 				return "sha256:" + hex.EncodeToString(hash[:])
+			}
+			functionTypeID := identity("tsfg.program.function-type.v2", map[string]interface{}{"parameters": []string{"i32"}, "returnType": "i32"})
+			var hostOracle *commonProgramHost
+			var hostParameterOracle map[string]interface{}
+			if hostSource != "" {
+				hostFile := program.GetSourceFile("/src/host.d.ts")
+				if len(hostFile.Statements.Nodes) != 1 {
+					t.Fatal("original ambient declaration inventory differs")
+				}
+				decl := hostFile.Statements.Nodes[0]
+				if decl.Kind != ast.KindFunctionDeclaration || decl.Body() != nil || decl.Name().Text() != "record" {
+					t.Fatal("official ambient Counter declaration differs")
+				}
+				d := decl.AsFunctionDeclaration()
+				if len(d.Parameters.Nodes) != 1 || d.Type == nil {
+					t.Fatal("official ambient Counter signature shape differs")
+				}
+				parameter := d.Parameters.Nodes[0]
+				symbol := check.GetSymbolAtLocation(decl.Name())
+				parameterSymbol := check.GetSymbolAtLocation(parameter.Name())
+				signature := check.GetSignatureFromDeclaration(decl)
+				if symbol == nil || len(symbol.Declarations) != 1 || symbol.Declarations[0] != decl || parameter.Name().Text() != "x" || hostSource[scanner.SkipTrivia(hostSource, parameter.Name().Pos()):parameter.Name().End()] != `\u0078` || parameterSymbol == nil || len(parameterSymbol.Declarations) != 1 || parameterSymbol.Declarations[0] != parameter || signature == nil || signature.Declaration() != decl || len(signature.Parameters()) != 1 || signature.Parameters()[0] != parameterSymbol || check.GetTypeOfSymbol(parameterSymbol) != check.GetTypeFromTypeNode(parameter.Type()) || check.GetReturnTypeOfSignature(signature) != check.GetTypeFromTypeNode(d.Type) {
+					t.Fatal("official ambient escaped parameter Symbol/signature differs")
+				}
+				rangeOf := func(n *ast.Node) span {
+					return span{hostFile.GetPositionMap().UTF8ToUTF16(scanner.SkipTrivia(hostSource, n.Pos())), hostFile.GetPositionMap().UTF8ToUTF16(n.End())}
+				}
+				id := identity("tsfg.array-facts.binding.v1", map[string]interface{}{"sourcePath": "/src/host.d.ts", "nameRange": rangeOf(decl.Name())})
+				signatureID := identity("tsfg.array-facts.signature.v8", map[string]interface{}{"sourcePath": "/src/host.d.ts", "declarationRange": rangeOf(decl)})
+				hostOracle = &commonProgramHost{ID: id, SourcePath: "/src/host.d.ts", Name: "record", CapabilityID: 31, ParameterTypes: []string{"i32"}, ReturnType: "i32", DeclarationRange: rangeOf(decl), NameRange: rangeOf(decl.Name()), Signature: arrayGenericSignature{ID: signatureID, SourcePath: "/src/host.d.ts", DeclarationRange: rangeOf(decl), Parameters: []string{"i32"}, ReturnType: "i32"}}
+				hostParameterOracle = map[string]interface{}{"sourcePath": "/src/host.d.ts", "sourceSha256": arrayFactsSHA([]byte(hostSource)), "sourceRange": span{0, len(utf16.Encode([]rune(hostSource)))}, "range": rangeOf(parameter), "nameRange": rangeOf(parameter.Name()), "rawName": `\u0078`, "cookedName": "x", "codeUnits": []uint16{120}, "typeRange": rangeOf(parameter.Type()), "returnTypeRange": rangeOf(d.Type), "calls": 0}
 			}
 			type functionOracle struct {
 				Name               string  `json:"name"`
@@ -278,7 +331,7 @@ export function rightKernel(x: i32): i32 { return x; }
 				if index == 0 {
 					cooked, units = sample.cooked, sample.units
 				}
-				if parameter.Name().Text() != cooked || !slices.Equal(utf16.Encode([]rune(parameter.Name().Text())), units) || parameter.Type() == nil || spelling(parameter.Type()) != annotation || spelling(node.Type()) != returnedAnnotation || (!((valueClass || unusedArray) && index == 0) && check.GetTypeFromTypeNode(parameter.Type()).Flags()&checker.TypeFlagsNumberLike == 0) {
+				if parameter.Name().Text() != cooked || !slices.Equal(utf16.Encode([]rune(parameter.Name().Text())), units) || parameter.Type() == nil || spelling(parameter.Type()) != annotation || spelling(node.Type()) != returnedAnnotation || (!((valueClass || unused) && index == 0) && check.GetTypeFromTypeNode(parameter.Type()).Flags()&checker.TypeFlagsNumberLike == 0) {
 					t.Fatal("official cooked x/i32 parameter differs")
 				}
 				if unusedArray && index == 0 {
@@ -291,6 +344,23 @@ export function rightKernel(x: i32): i32 { return x; }
 						t.Fatal("official escaped builtin generic/type argument differs")
 					}
 					annotationRows = append(annotationRows, map[string]interface{}{"role": "parameter", "range": anchor(parameter.Type()), "nameRange": anchor(ref.TypeName), "raw": spelling(parameter.Type()), "rawName": spelling(ref.TypeName), "cookedName": "Array", "elementRange": anchor(ref.TypeArguments.Nodes[0]), "elementName": "i32", "builtinSource": "/src/minimal-arrays-v8.d.ts"})
+				}
+				if unusedFunction && index == 0 {
+					annotationNode := parameter.Type()
+					if annotationNode.Kind != ast.KindFunctionType {
+						t.Fatal("official FunctionTypeNode required")
+					}
+					functionType := annotationNode.AsFunctionTypeNode()
+					if len(functionType.Parameters.Nodes) != 1 || spelling(functionType.Type) != "i32" {
+						t.Fatal("official function type signature differs")
+					}
+					label := functionType.Parameters.Nodes[0]
+					labelSymbol := check.GetSymbolAtLocation(label.Name())
+					signature := check.GetSignatureFromDeclaration(annotationNode)
+					if label.Name().Text() != "x" || spelling(label.Name()) != `\u0078` || spelling(label.Type()) != "i32" || labelSymbol == nil || len(labelSymbol.Declarations) != 1 || labelSymbol.Declarations[0] != label || signature == nil || signature.Declaration() != annotationNode || len(signature.Parameters()) != 1 || signature.Parameters()[0] != labelSymbol || check.GetTypeOfSymbol(labelSymbol) != check.GetTypeFromTypeNode(label.Type()) || check.GetReturnTypeOfSignature(signature) != check.GetTypeFromTypeNode(functionType.Type) {
+						t.Fatal("official escaped function label/Symbol/signature differs")
+					}
+					annotationRows = append(annotationRows, map[string]interface{}{"role": "parameter", "kind": "function", "range": anchor(annotationNode), "raw": spelling(annotationNode), "functionTypeId": functionTypeID, "labelRange": anchor(label), "labelNameRange": anchor(label.Name()), "labelRawName": spelling(label.Name()), "labelCookedName": "x", "labelCodeUnits": []uint16{120}, "labelTypeRange": anchor(label.Type()), "returnTypeRange": anchor(functionType.Type)})
 				}
 				if index == 0 && alias != nil {
 					for _, occurrence := range []struct {
@@ -310,7 +380,7 @@ export function rightKernel(x: i32): i32 { return x; }
 				expression := returned.AsReturnStatement().Expression
 				use := expression
 				var literal *span
-				if index == 0 && unusedArray {
+				if index == 0 && unused {
 					if expression.Kind != ast.KindNumericLiteral || expression.Text() != "7" || check.GetTypeAtLocation(expression).Flags()&checker.TypeFlagsNumberLike == 0 {
 						t.Fatal("official unused-Array constant return differs")
 					}
@@ -380,6 +450,12 @@ export function rightKernel(x: i32): i32 { return x; }
 			if unusedArray {
 				oracle["annotations"], oracle["unusedParameter"], oracle["expectedParameterType"] = annotationRows, true, "array<i32>"
 			}
+			if unusedFunction {
+				oracle["annotations"], oracle["unusedParameter"], oracle["expectedParameterType"] = annotationRows, true, functionTypeID
+			}
+			if hostOracle != nil {
+				oracle["hostDeclaration"], oracle["hostParameter"] = hostOracle, hostParameterOracle
+			}
 			encode("official-oracle.json", oracle)
 			var output bytes.Buffer
 			if err := runFrontendCommand(t.Context(), []string{"--program-facts-io-v3"}, bytes.NewReader(input), &output); err != nil {
@@ -400,8 +476,19 @@ export function rightKernel(x: i32): i32 { return x; }
 			if alias != nil {
 				aliasCount = 1
 			}
-			if packet.Family != "tsfg.program-facts-package-candidate" || packet.Version != 3 || packet.SchemaHash != request.SchemaHash || packet.RequestID != "sha256:"+arrayFactsSHA(append([]byte("tsfg.program-facts.request.v3\x00"), input...)) || p.SourceRoot != "/src" || p.RootFile != "/src/main.ts" || p.PositionUnit != "utf16" || p.Config != request.Input.Config || p.Target != *request.Input.Target || len(p.Diagnostics) != 0 || len(p.Files) != 2 || len(p.Functions) != 3 || len(p.Globals) != 0 || len(p.Modules) != 1 || len(p.HostImports) != 0 || len(p.TypeAliases) != aliasCount {
+			fileCount, hostCount := 2, 0
+			if hostOracle != nil {
+				fileCount, hostCount = 3, 1
+			}
+			if packet.Family != "tsfg.program-facts-package-candidate" || packet.Version != 3 || packet.SchemaHash != request.SchemaHash || packet.RequestID != "sha256:"+arrayFactsSHA(append([]byte("tsfg.program-facts.request.v3\x00"), input...)) || p.SourceRoot != "/src" || p.RootFile != "/src/main.ts" || p.PositionUnit != "utf16" || p.Config != request.Input.Config || p.Target != *request.Input.Target || len(p.Diagnostics) != 0 || len(p.Files) != fileCount || len(p.Functions) != 3 || len(p.Globals) != 0 || len(p.Modules) != 1 || len(p.HostImports) != hostCount || len(p.TypeAliases) != aliasCount {
 				t.Fatal("complete original three-function Program/current identity differs")
+			}
+			if hostOracle != nil {
+				a := p.HostImports[0]
+				b := *hostOracle
+				if a.ID != b.ID || a.SourcePath != b.SourcePath || a.Name != b.Name || a.CapabilityID != 31 || !slices.Equal(a.ParameterTypes, b.ParameterTypes) || a.ReturnType != "i32" || a.DeclarationRange != b.DeclarationRange || a.NameRange != b.NameRange || a.Signature.ID != b.Signature.ID || a.Signature.SourcePath != b.Signature.SourcePath || a.Signature.DeclarationRange != b.Signature.DeclarationRange || !slices.Equal(a.Signature.Parameters, b.Signature.Parameters) || a.Signature.ReturnType != "i32" {
+					t.Fatal("original complete ambient Counter facts differ")
+				}
 			}
 			if alias != nil && p.TypeAliases[0] != *alias {
 				t.Fatal("complete alias ID/type/original UTF16 facts differ")
@@ -423,6 +510,20 @@ export function rightKernel(x: i32): i32 { return x; }
 				}
 				if !found {
 					t.Fatal("complete value type missing")
+				}
+			}
+			if unusedFunction {
+				found := false
+				for _, typ := range p.Types {
+					if typ.ID == functionTypeID {
+						if typ.Kind != "function" || typ.Parameters == nil || !slices.Equal(*typ.Parameters, []string{"i32"}) || typ.ReturnType != "i32" {
+							t.Fatal("original complete function type facts differ")
+						}
+						found = true
+					}
+				}
+				if !found {
+					t.Fatal("function type missing from complete Program")
 				}
 			}
 			var raw struct{ Payload json.RawMessage }
@@ -453,6 +554,9 @@ export function rightKernel(x: i32): i32 { return x; }
 				if unusedArray && original.Name == "escapedValue" {
 					parameterType = "array<i32>"
 				}
+				if unusedFunction && original.Name == "escapedValue" {
+					parameterType = functionTypeID
+				}
 				if fn == nil || fn.Name != original.Name || fn.DeclarationRange != original.Range || fn.NameRange != original.NameRange || fn.ReturnType != "i32" || len(fn.Parameters) != 1 || fn.Parameters[0].ID != original.ParameterID || fn.Parameters[0].DeclaredType != parameterType || fn.Parameters[0].DeclarationRange != original.ParameterRange || len(fn.Body) != 1 || fn.Body[0].Kind != "return" || fn.Body[0].Range != original.Return || fn.Body[0].Value == nil {
 					t.Fatal("original function/parameter/return facts differ", original.Name)
 				}
@@ -460,7 +564,7 @@ export function rightKernel(x: i32): i32 { return x; }
 				if value.Range != original.Expression || value.Type != "i32" || value.FlowType != "i32" {
 					t.Fatal("original expression range/type differs")
 				}
-				if unusedArray && original.Name == "escapedValue" {
+				if unused && original.Name == "escapedValue" {
 					if original.ParameterUse != nil || value.Kind != "numericLiteral" || value.Decimal != "7" || value.Token != "7" || value.Range != *original.Literal {
 						t.Fatal("original unused parameter and constant result differ")
 					}
