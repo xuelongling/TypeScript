@@ -22,34 +22,35 @@ import (
 // This is a same-shape Query capability extension. It captures official facts;
 // neither the Source loop nor a Runtime/native/VM consumer is executed here.
 func TestSystemQueryI32FieldCopy38q(t *testing.T) {
-	testSystemQueryI32FieldAssignment(t, "", "")
+	testSystemQueryI32FieldAssignment(t, "", "", "")
 }
 
 func TestSystemQueryI32FieldAddition38t(t *testing.T) {
-	for _, sample := range []struct{ name, token, decimal string }{
-		{"add-one", "1", "1"},
-		{"add-min", "-2147483648", "-2147483648"},
-		{"add-max", "0x7fff_ffff", "2147483647"},
+	for _, sample := range []struct{ name, source, token, decimal string }{
+		{"add-one", "1", "1", "1"},
+		{"add-min", "-2147483648", "-2147483648", "-2147483648"},
+		{"add-max", "0x7fff_ffff", "0x7fff_ffff", "2147483647"},
+		{"add-octal-trivia", "- /*gap*/ 0O7", "-0O7", "-7"},
 	} {
 		t.Run(sample.name, func(t *testing.T) {
-			testSystemQueryI32FieldAssignment(t, sample.token, sample.decimal)
+			testSystemQueryI32FieldAssignment(t, sample.source, sample.token, sample.decimal)
 		})
 	}
 }
 
-func testSystemQueryI32FieldAssignment(t *testing.T, literalToken, literalDecimal string) {
+func testSystemQueryI32FieldAssignment(t *testing.T, literalSource, literalToken, literalDecimal string) {
 	t.Helper()
 	original, err := os.ReadFile("testdata/system-query-v6/i32-field-copy.ts")
 	if err != nil {
 		t.Fatal(err)
 	}
 	directory := os.Getenv("TSFG_QUERY_I32_COPY_ROOT")
-	if literalToken != "" {
+	if literalSource != "" {
 		const copyStatement = "dst.n = src.n;"
 		if bytes.Count(original, []byte(copyStatement)) != 1 {
 			t.Fatal("the complete original Query Source differs")
 		}
-		original = bytes.Replace(original, []byte(copyStatement), []byte("dst.n = src.n + "+literalToken+";"), 1)
+		original = bytes.Replace(original, []byte(copyStatement), []byte("dst.n = src.n + "+literalSource+";"), 1)
 		directory = os.Getenv("TSFG_QUERY_I32_ADD_ROOT")
 		if directory != "" {
 			directory = filepath.Join(directory, filepath.Base(t.Name()))
@@ -178,13 +179,13 @@ func testSystemQueryI32FieldAssignment(t *testing.T, literalToken, literalDecima
 	}
 	var addition *additionOracle
 	sourceAccess := binary.Right
-	if literalToken != "" {
+	if literalSource != "" {
 		if sourceAccess.Kind != ast.KindBinaryExpression || sourceAccess.AsBinaryExpression().OperatorToken.Kind != ast.KindPlusToken || check.GetTypeAtLocation(sourceAccess).Flags()&checker.TypeFlagsNumberLike == 0 {
 			t.Fatal("original typed addition required")
 		}
 		add := sourceAccess.AsBinaryExpression()
 		literal := add.Right
-		if text[scanner.SkipTrivia(text, literal.Pos()):literal.End()] != literalToken || check.GetTypeAtLocation(literal).Flags()&checker.TypeFlagsNumberLike == 0 {
+		if text[scanner.SkipTrivia(text, literal.Pos()):literal.End()] != literalSource || check.GetTypeAtLocation(literal).Flags()&checker.TypeFlagsNumberLike == 0 {
 			t.Fatal("original checked integer literal differs")
 		}
 		addition = &additionOracle{rangeOf(sourceAccess), rangeOf(add.OperatorToken), rangeOf(literal), literalToken, literalDecimal}
