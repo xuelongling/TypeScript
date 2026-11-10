@@ -22,9 +22,38 @@ import (
 // This is a same-shape Query capability extension. It captures official facts;
 // neither the Source loop nor a Runtime/native/VM consumer is executed here.
 func TestSystemQueryI32FieldCopy38q(t *testing.T) {
+	testSystemQueryI32FieldAssignment(t, "", "")
+}
+
+func TestSystemQueryI32FieldAddition38t(t *testing.T) {
+	for _, sample := range []struct{ name, token, decimal string }{
+		{"add-one", "1", "1"},
+		{"add-min", "-2147483648", "-2147483648"},
+		{"add-max", "0x7fff_ffff", "2147483647"},
+	} {
+		t.Run(sample.name, func(t *testing.T) {
+			testSystemQueryI32FieldAssignment(t, sample.token, sample.decimal)
+		})
+	}
+}
+
+func testSystemQueryI32FieldAssignment(t *testing.T, literalToken, literalDecimal string) {
+	t.Helper()
 	original, err := os.ReadFile("testdata/system-query-v6/i32-field-copy.ts")
 	if err != nil {
 		t.Fatal(err)
+	}
+	directory := os.Getenv("TSFG_QUERY_I32_COPY_ROOT")
+	if literalToken != "" {
+		const copyStatement = "dst.n = src.n;"
+		if bytes.Count(original, []byte(copyStatement)) != 1 {
+			t.Fatal("the complete original Query Source differs")
+		}
+		original = bytes.Replace(original, []byte(copyStatement), []byte("dst.n = src.n + "+literalToken+";"), 1)
+		directory = os.Getenv("TSFG_QUERY_I32_ADD_ROOT")
+		if directory != "" {
+			directory = filepath.Join(directory, filepath.Base(t.Name()))
+		}
 	}
 	if arrayFactsSHA(arrayGenericDeclarations) != "0d30a2f626bb7455decf36f5a7a8d3308d4254100d2cb10e7c0d2353d28b141e" || arrayFactsSHA([]byte(systemQueryDeclarations)) != "7fefda1fbc86170ff7c6479a4f3646ff8194b8dc5f7476107763c3c11fab604b" {
 		t.Fatal("the existing declaration context changed")
@@ -40,7 +69,7 @@ func TestSystemQueryI32FieldCopy38q(t *testing.T) {
 	if err := json.Unmarshal(input, &expectedRequest); err != nil {
 		t.Fatal(err)
 	}
-	save := commonProgramCaptureWriter(t, os.Getenv("TSFG_QUERY_I32_COPY_ROOT"))
+	save := commonProgramCaptureWriter(t, directory)
 	save("source.ts", original)
 	save("request.json", input)
 	program, _, consumed, failure := newOwnedSystemProgram(r)
@@ -140,8 +169,29 @@ func TestSystemQueryI32FieldCopy38q(t *testing.T) {
 		t.Fatal("only an original simple field copy is selected")
 	}
 	binary := expression.AsBinaryExpression()
+	type additionOracle struct {
+		Range    span   `json:"range"`
+		Operator span   `json:"operator"`
+		Literal  span   `json:"literal"`
+		Token    string `json:"token"`
+		Decimal  string `json:"decimal"`
+	}
+	var addition *additionOracle
+	sourceAccess := binary.Right
+	if literalToken != "" {
+		if sourceAccess.Kind != ast.KindBinaryExpression || sourceAccess.AsBinaryExpression().OperatorToken.Kind != ast.KindPlusToken || check.GetTypeAtLocation(sourceAccess).Flags()&checker.TypeFlagsNumberLike == 0 {
+			t.Fatal("original typed addition required")
+		}
+		add := sourceAccess.AsBinaryExpression()
+		literal := add.Right
+		if text[scanner.SkipTrivia(text, literal.Pos()):literal.End()] != literalToken || check.GetTypeAtLocation(literal).Flags()&checker.TypeFlagsNumberLike == 0 {
+			t.Fatal("original checked integer literal differs")
+		}
+		addition = &additionOracle{rangeOf(sourceAccess), rangeOf(add.OperatorToken), rangeOf(literal), literalToken, literalDecimal}
+		sourceAccess = add.Left
+	}
 	fields := []fieldOracle{}
-	for index, access := range []*ast.Node{binary.Left, binary.Right} {
+	for index, access := range []*ast.Node{binary.Left, sourceAccess} {
 		component := file.Statements.Nodes[index]
 		if component.Kind != ast.KindClassDeclaration || access.Kind != ast.KindPropertyAccessExpression || elements[index].Kind != ast.KindBindingElement {
 			t.Fatal("original component/property/tuple syntax differs")
@@ -164,22 +214,23 @@ func TestSystemQueryI32FieldCopy38q(t *testing.T) {
 		fields = append(fields, fieldOracle{members[index], memberOracle{"n", field.Kind.String(), rangeOf(field), rangeOf(field.Name())}, fieldID, bindingID(elements[index]), rangeOf(elements[index]), mode, rangeOf(access), rangeOf(receiver), rangeOf(access.Name())})
 	}
 	oracle, err := json.Marshal(struct {
-		SourceSHA256 string         `json:"sourceSha256"`
-		SourceRange  span           `json:"sourceRange"`
-		Members      []memberOracle `json:"members"`
-		SystemID     string         `json:"systemId"`
-		QueryBinding string         `json:"queryBinding"`
-		Loop         span           `json:"loop"`
-		Statement    span           `json:"statement"`
-		Expression   span           `json:"expression"`
-		Operator     span           `json:"operator"`
-		Fields       []fieldOracle  `json:"fields"`
-	}{arrayFactsSHA(original), span{0, len(utf16.Encode([]rune(text)))}, members, bindingID(function), bindingID(parameter), rangeOf(loopNode), rangeOf(statement), rangeOf(expression), rangeOf(binary.OperatorToken), fields})
+		SourceSHA256 string          `json:"sourceSha256"`
+		SourceRange  span            `json:"sourceRange"`
+		Members      []memberOracle  `json:"members"`
+		SystemID     string          `json:"systemId"`
+		QueryBinding string          `json:"queryBinding"`
+		Loop         span            `json:"loop"`
+		Statement    span            `json:"statement"`
+		Expression   span            `json:"expression"`
+		Operator     span            `json:"operator"`
+		Fields       []fieldOracle   `json:"fields"`
+		Addition     *additionOracle `json:"addition,omitempty"`
+	}{arrayFactsSHA(original), span{0, len(utf16.Encode([]rune(text)))}, members, bindingID(function), bindingID(parameter), rangeOf(loopNode), rangeOf(statement), rangeOf(expression), rangeOf(binary.OperatorToken), fields, addition})
 	if err != nil {
 		t.Fatal(err)
 	}
 	save("official-oracle.json", append(oracle, '\n'))
-	t.Log("official diagnostics/AST/type/Symbol/UTF16 i32 copy oracle established")
+	t.Log("official diagnostics/AST/type/Symbol/UTF16 i32 field assignment oracle established")
 	var output bytes.Buffer
 	if err := runFrontendCommand(t.Context(), []string{"--system-query-facts-io-v6"}, bytes.NewReader(input), &output); err != nil {
 		save("failure-output.bin", output.Bytes())
@@ -191,7 +242,7 @@ func TestSystemQueryI32FieldCopy38q(t *testing.T) {
 			}
 			save("failure.json", append(raw, '\n'))
 		}
-		t.Fatal("actual public Query i32 field-copy capability is missing; original failure retained", err)
+		t.Fatal("actual public Query i32 field assignment capability is missing; original failure retained", err)
 	}
 	save("package.json", output.Bytes())
 	var packet systemQueryPackage
@@ -267,10 +318,20 @@ func TestSystemQueryI32FieldCopy38q(t *testing.T) {
 		t.Fatal("original same-i32 simple assignment differs")
 	}
 	target, rhs := value.Target, value.Value
+	if addition != nil {
+		if rhs.Kind != "binary" || rhs.Type != "i32" || rhs.FlowType != "i32" || rhs.Operator != "+" || rhs.Range != addition.Range || rhs.OperatorRange == nil || *rhs.OperatorRange != addition.Operator || rhs.Left == nil || rhs.Right == nil {
+			t.Fatal("original i32 addition facts differ")
+		}
+		literal := rhs.Right
+		if literal.Kind != "numericLiteral" || literal.Type != "i32" || literal.FlowType != "i32" || literal.Range != addition.Literal || literal.Token != addition.Token || literal.Decimal != addition.Decimal {
+			t.Fatal("original exact i32 literal facts differ")
+		}
+		rhs = rhs.Left
+	}
 	if target.Kind != "fieldTarget" || target.Type != "i32" || target.Property != fields[0].FieldID || target.Range != fields[0].Access || target.NameRange == nil || *target.NameRange != fields[0].NameRange || target.Receiver == nil || target.Receiver.Binding != fields[0].BindingID || target.Receiver.Range != fields[0].Receiver || rhs.Kind != "fieldAccess" || rhs.Type != "i32" || rhs.FlowType != "i32" || rhs.Property != fields[1].FieldID || rhs.Range != fields[1].Access || rhs.NameRange == nil || *rhs.NameRange != fields[1].NameRange || rhs.Receiver == nil || rhs.Receiver.Binding != fields[1].BindingID || rhs.Receiver.Range != fields[1].Receiver {
 		t.Fatal("original destination/source field and operand Symbol relationships differ")
 	}
-	t.Logf("actual complete public v6 i32 copy packet=%dB; Source/VM/native/device execution=false", output.Len())
+	t.Logf("actual complete public v6 i32 field assignment packet=%dB; Source/VM/native/device execution=false", output.Len())
 }
 
 func TestSystemQueryI32FieldCopyBoundaries38q(t *testing.T) {
@@ -292,6 +353,11 @@ func TestSystemQueryI32FieldCopyBoundaries38q(t *testing.T) {
 		{name: "arithmetic", statement: "dst.n = src.n + src.n;", detail: "Query binary must preserve same-width f32/f64 operands"},
 		{name: "local", statement: "const value: i32 = src.n; dst.n = value;", detail: "Query local initializer must preserve f32/f64 width"},
 		{name: "helper", statement: "dst.n = pick(src);", suffix: "\nfunction pick(value: Read<CopySource>): i32 { return value.n; }\n", detail: "scalar helper requires native f32/f64 return and at most32 scalar parameters"},
+		{name: "read-add", statement: "src.n = dst.n + 1;", diagnostic: 2540},
+		{name: "readonly-add", statement: "dst.n = src.n + 1;", old: "pad: f32 = 0; n: i32 = 0;", replacement: "pad: f32 = 0; readonly n: i32 = 0;", diagnostic: 2540},
+		{name: "mixed-add", statement: "dst.n = src.n + 1;", old: "class CopySource { n: i32", replacement: "class CopySource { n: f32", detail: "Query binary must preserve same-width f32/f64 operands"},
+		{name: "add-overflow-literal", statement: "dst.n = src.n + 2147483648;", detail: "exact literal outside scalar integer domain"},
+		{name: "subtract-literal", statement: "dst.n = src.n - 1;", detail: "Query literal requires original floating-point context"},
 	} {
 		t.Run(sample.name, func(t *testing.T) {
 			text := string(original)

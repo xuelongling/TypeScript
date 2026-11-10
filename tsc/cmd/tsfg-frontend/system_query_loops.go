@@ -78,6 +78,37 @@ func (p *arrayGenericProjection) systemLoops(body *ast.Node, parameters []system
 	return out, nil
 }
 
+// An integer literal is admitted only as the right operand of a direct field
+// addition in an i32 field assignment. The ordinary expression path still
+// checks both original fields and the exact integer literal.
+func systemI32FieldAdditionLiteral(node *ast.Node, context string) bool {
+	if context != "i32" {
+		return false
+	}
+	if node.Kind == ast.KindPrefixUnaryExpression {
+		prefix := node.AsPrefixUnaryExpression()
+		if prefix.Operator != ast.KindMinusToken || prefix.Operand.Kind != ast.KindNumericLiteral {
+			return false
+		}
+	} else if node.Kind != ast.KindNumericLiteral {
+		return false
+	}
+	addition := node.Parent
+	if addition == nil || addition.Kind != ast.KindBinaryExpression {
+		return false
+	}
+	add := addition.AsBinaryExpression()
+	if add.OperatorToken.Kind != ast.KindPlusToken || add.Right != node || add.Left.Kind != ast.KindPropertyAccessExpression {
+		return false
+	}
+	assignment := addition.Parent
+	if assignment == nil || assignment.Kind != ast.KindBinaryExpression {
+		return false
+	}
+	write := assignment.AsBinaryExpression()
+	return write.OperatorToken.Kind == ast.KindEqualsToken && write.Right == addition && write.Left.Kind == ast.KindPropertyAccessExpression
+}
+
 func (p *arrayGenericProjection) systemLoopExpression(node *ast.Node, bindings map[*ast.Symbol]systemQueryLoopBinding, params map[*ast.Symbol]systemQueryParameter, locals map[*ast.Symbol]arrayFactsBinding, depth int, expected ...string) (*arrayGenericExpression, error) {
 	if depth >= 32 {
 		return nil, p.fail(node, "Query expression exceeds32 nodes")
@@ -102,7 +133,7 @@ func (p *arrayGenericProjection) systemLoopExpression(node *ast.Node, bindings m
 		if e != nil {
 			return nil, e
 		}
-		if value.Type != "f32" && value.Type != "f64" {
+		if value.Type != "f32" && value.Type != "f64" && !systemI32FieldAdditionLiteral(node, context) {
 			return nil, p.fail(node, "Query literal requires original floating-point context")
 		}
 		value.FlowType = value.Type
@@ -170,7 +201,8 @@ func (p *arrayGenericProjection) systemLoopExpression(node *ast.Node, bindings m
 		if e != nil {
 			return nil, e
 		}
-		if left.Type != "f32" && left.Type != "f64" || right.Type != left.Type || actual.Flags()&checker.TypeFlagsNumberLike == 0 {
+		i32Addition := left.Kind == "fieldAccess" && left.Type == "i32" && systemI32FieldAdditionLiteral(binary.Right, context)
+		if left.Type != "f32" && left.Type != "f64" && !i32Addition || right.Type != left.Type || actual.Flags()&checker.TypeFlagsNumberLike == 0 {
 			return nil, p.fail(node, "Query binary must preserve same-width f32/f64 operands")
 		}
 		return &arrayGenericExpression{Kind: "binary", Type: left.Type, FlowType: left.Type, Range: *genericSpan(node), Operator: genericText(binary.OperatorToken), OperatorRange: genericSpan(binary.OperatorToken), Left: left, Right: right}, nil
