@@ -51,6 +51,8 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 		{name: "value-floating-arithmetic", target: "valueF32Arithmetic", extra: "@tsfgValue\nclass Floating { single: f32 = 0.0; wide: f64 = -0.0; }\nexport function valueF64Arithmetic(d: Floating, a: f64, choose: bool): f64 { let x: f64 = +d.wide; x = -x; x = (x + a) - (x * a); if (choose) { x = x / a; } else { x = x % a; } if (x < a) { return x; } if (x <= a) { return x; } if (x > a) { return x; } if (x >= a) { return x; } return x; }\n", body: "export function valueF32Arithmetic(d: Floating, a: f32, choose: bool): f32 { let x: f32 = +d.single; x = -x; x = (x + a) - (x * a); if (choose) { x = x / a; } else { x = x % a; } if (x < a) { return x; } if (x <= a) { return x; } if (x > a) { return x; } if (x >= a) { return x; } return x; }"},
 		{name: "value-floating-copy-equal", target: "valueFloatingEqual", extra: "@tsfgValue\nclass Floating { single: f32 = 0.0; wide: f64 = -0.0; }\nexport function valueFloatingCopy(d: Floating): Floating { return d; }\n", body: "export function valueFloatingEqual(left: Floating, right: Floating): bool { return left === right; }"},
 		{name: "value-recursive", target: "valueRecursive", body: "export function valueRecursive(d: Delta): i32 { return valueRecursive(d); }"},
+		{name: "value-mutual-recursive", target: "valueMutualA", extra: "function valueMutualB(d: Delta, stop: bool): i32 { if (stop) { return d.n; } return valueMutualA(d, true); }\nclass Box { n: i32 = 0; }\nfunction allocating(): i32 { const box: Box = new Box(); return box.n; }\nexport function valueRecursiveGc(d: Delta, stop: bool): i32 { if (stop) { const prior: i32 = valueRecursiveGc(d, false); return allocating() + prior; } return d.n; }\n", body: "export function valueMutualA(d: Delta, stop: bool): i32 { if (stop) { return d.n; } return valueMutualB(d, true); }"},
+		{name: "value-recursive-aggregate", target: "valueRecursiveAggregate", extra: "@tsfgValue\nclass RecursiveFloating { n: i32 = 0; wide: f64 = -0.0; }\n", body: "export function valueRecursiveAggregate(d: RecursiveFloating, stop: bool): RecursiveFloating { const copy: RecursiveFloating = d; copy.n = 7; if (stop) { return copy; } const result: RecursiveFloating = valueRecursiveAggregate(copy, true); result.n = 9; return result; }"},
 		{name: "gc-callee", target: "valueGcCall", extra: "class Box { n: i32 = 0; }\nfunction allocating(): i32 { const box: Box = new Box(); return box.n; }\n", body: "export function valueGcCall(d: Delta): i32 { return allocating() + d.n; }"},
 		{name: "empty-uninitialized", target: "emptyRead", extra: "@tsfgValue\nclass Empty { n: i32; }\n", body: "export function emptyRead(e: Empty): i32 { return e.n; }", diagnosticCode: 2564},
 		{name: "empty-asserted", target: "emptyAssertedRead", extra: "@tsfgValue\nclass Empty { n!: i32; }\n", body: "export function emptyAssertedRead(e: Empty): i32 { return e.n; }"},
@@ -186,6 +188,13 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 			occurrences := []map[string]interface{}{}
 			var visit func(*ast.Node)
 			visit = func(node *ast.Node) {
+				if node.Kind == ast.KindNumericLiteral || node.Kind == ast.KindTrueKeyword || node.Kind == ast.KindFalseKeyword {
+					occurrences = append(occurrences, map[string]interface{}{"kind": "literal", "text": text[scanner.SkipTrivia(text, node.Pos()):node.End()], "range": anchor(node)})
+				}
+				if node.Kind == ast.KindReturnStatement && node.AsReturnStatement().Expression != nil {
+					expression := node.AsReturnStatement().Expression
+					occurrences = append(occurrences, map[string]interface{}{"kind": "return", "range": anchor(node), "expressionRange": anchor(expression), "expressionText": text[scanner.SkipTrivia(text, expression.Pos()):expression.End()]})
+				}
 				if node.Kind == ast.KindIdentifier {
 					if row := bindingRows[check.GetSymbolAtLocation(node)]; row != nil {
 						occurrences = append(occurrences, map[string]interface{}{"binding": row["id"], "range": anchor(node)})
