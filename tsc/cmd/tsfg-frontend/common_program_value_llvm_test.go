@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: Apache-2.0
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"unicode/utf16"
+
+	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/compiler"
+	"github.com/microsoft/typescript-go/internal/core"
+	tsjson "github.com/microsoft/typescript-go/internal/json"
+	"github.com/microsoft/typescript-go/internal/scanner"
+	"github.com/microsoft/typescript-go/internal/tsoptions"
+	"github.com/microsoft/typescript-go/internal/vfs/vfstest"
+)
+
+// These are compiler-data fixtures for a separate formal LLVM consumer. The
+// official Program is inspected before the public producer; no Source executes.
+func TestCommonProgramValueLLVM28(t *testing.T) {
+	const delta = "@tsfgValue\nclass Delta { n: i32 = 0; }\n"
+	const nested = "@tsfgValue\nclass Nested { inner: Delta = new Delta(); tag: i32 = 0; }\n"
+	const padded = "@tsfgValue\nclass Padded { flag: bool = true; n: i64 = 7; }\n"
+	type sample struct {
+		name, target, extra, body string
+		diagnosticCode            int
+	}
+	cases := []sample{
+		{name: "value-copy", target: "valueCopy", body: "export function valueCopy(d: Delta): Delta { const copy: Delta = d; copy.n = 7; return copy; }"},
+		{name: "copy-original", target: "valueCopyOriginal", body: "export function valueCopyOriginal(d: Delta): i32 { const copy: Delta = d; copy.n = 7; return d.n; }"},
+		{name: "nested-read", target: "nestedRead", extra: nested, body: "export function nestedRead(d: Nested): i32 { return d.inner.n; }"},
+		{name: "nested-copy", target: "nestedCopy", extra: nested, body: "export function nestedCopy(d: Nested): Nested { const copy: Nested = d; copy.inner.n = 7; copy.tag = 9; return copy; }"},
+		{name: "value-equal", target: "valueEqual", extra: nested, body: "export function valueEqual(a: Nested, b: Nested): bool { return a === b; }"},
+		{name: "value-not-equal", target: "valueNotEqual", extra: nested, body: "export function valueNotEqual(a: Nested, b: Nested): bool { return a !== b; }"},
+		{name: "value-call", target: "valueCall", body: "export function valueCall(d: Delta): i32 { return valueOrdinary(d); }"},
+		{name: "value-branch", target: "valueBranch", body: "export function valueBranch(d: Delta, flag: bool): Delta { if (flag) { const copy: Delta = d; copy.n = 4; return copy; } return d; }"},
+		{name: "value-loop", target: "valueLoop", body: "export function valueLoop(d: Delta, flag: bool): i32 { while (flag) { d.n = 7; flag = false; } return d.n; }"},
+		{name: "value-recursive", target: "valueRecursive", body: "export function valueRecursive(d: Delta): i32 { return valueRecursive(d); }"},
+		{name: "gc-callee", target: "valueGcCall", extra: "class Box { n: i32 = 0; }\nfunction allocating(): i32 { const box: Box = new Box(); return box.n; }\n", body: "export function valueGcCall(d: Delta): i32 { return allocating() + d.n; }"},
+		{name: "empty-uninitialized", target: "emptyRead", extra: "@tsfgValue\nclass Empty { n: i32; }\n", body: "export function emptyRead(e: Empty): i32 { return e.n; }", diagnosticCode: 2564},
+		{name: "empty-asserted", target: "emptyAssertedRead", extra: "@tsfgValue\nclass Empty { n!: i32; }\n", body: "export function emptyAssertedRead(e: Empty): i32 { return e.n; }"},
+		{name: "poison-direct", target: "poisonWrite", body: "export function poisonWrite(d: Delta): i32 { d.n = undefined as i32; return d.n; }", diagnosticCode: 2352},
+		{name: "poison-unknown", target: "poisonUnknownWrite", body: "export function poisonUnknownWrite(d: Delta): i32 { d.n = undefined as unknown as i32; return d.n; }"},
+		{name: "padded-equal", target: "paddedEqual", extra: padded, body: "export function paddedEqual(a: Padded, b: Padded): bool { return a === b; }"},
+	}
+	for _, sample := range cases {
+		t.Run(sample.name, func(t *testing.T) {
+			text := "// SPDX-License-Identifier: Apache-2.0\n// 😀 Complete official value Program and original UTF16.\n" + delta + sample.extra +
+				"export function valueOrdinary(d: Delta): i32 { return d.n; }\n" + sample.body + "\n" +
+				"export function leftKernel(x: i32): i32 { return x; }\nexport function rightKernel(x: i32): i32 { return x; }\n"
+			directory := ""
+			if root := os.Getenv("TSFG_VALUE_LLVM_CAPTURE_ROOT"); root != "" {
+				directory = filepath.Join(root, sample.name)
+			}
+			save := commonProgramCaptureWriter(t, directory)
+			save("source.ts", []byte(text))
+			files := map[string]string{"/src/main.ts": text, "/src/minimal-arrays-v8.d.ts": string(arrayGenericDeclarations)}
+			program := compiler.NewProgram(compiler.ProgramOptions{Config: &tsoptions.ParsedCommandLine{ParsedConfig: &core.ParsedOptions{FileNames: []string{"/src/main.ts", "/src/minimal-arrays-v8.d.ts"}, CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue, NoEmit: core.TSTrue, Strict: core.TSTrue, Target: core.ScriptTargetESNext}}}, Host: compiler.NewCompilerHost("/src", vfstest.FromMap(files, true), "/src", nil, nil), SingleThreaded: core.TSTrue})
+			diagnostics := []map[string]interface{}{}
+			for _, group := range []struct {
+				name string
+				rows []*ast.Diagnostic
+			}{{"syntax", program.GetSyntacticDiagnostics(t.Context(), nil)}, {"semantic", program.GetSemanticDiagnostics(t.Context(), nil)}, {"program", program.GetProgramDiagnostics()}, {"global", program.GetGlobalDiagnostics(t.Context())}} {
+				for _, item := range group.rows {
+					diagnostics = append(diagnostics, map[string]interface{}{"group": group.name, "upstreamCode": int(item.Code()), "start": item.Pos(), "end": item.End()})
+				}
+			}
+			encode := func(name string, value interface{}) {
+				raw, err := json.Marshal(value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				save(name, append(raw, '\n'))
+			}
+			encode("official-diagnostics.json", diagnostics)
+			if sample.diagnosticCode == 0 && len(diagnostics) != 0 || sample.diagnosticCode != 0 &&
+				!slices.ContainsFunc(diagnostics, func(row map[string]interface{}) bool { return row["upstreamCode"] == sample.diagnosticCode }) {
+				t.Fatal("official Source diagnostic outcome differs", diagnostics)
+			}
+			file := program.GetSourceFile("/src/main.ts")
+			check, release := program.GetTypeCheckerForFileExclusive(t.Context(), file)
+			defer release()
+			anchor := func(node *ast.Node) span {
+				return span{len(utf16.Encode([]rune(text[:scanner.SkipTrivia(text, node.Pos())]))), len(utf16.Encode([]rune(text[:node.End()])))}
+			}
+			identity := func(domain string, value interface{}) string {
+				raw, err := json.Marshal(value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				canonical := tsjson.Value(raw)
+				if err := canonical.Canonicalize(); err != nil {
+					t.Fatal(err)
+				}
+				hash := sha256.Sum256(append([]byte(domain+"\x00"), canonical...))
+				return "sha256:" + hex.EncodeToString(hash[:])
+			}
+			type declaration struct {
+				name   string
+				node   *ast.Node
+				kind   string
+				fields []*ast.Node
+			}
+			classes := []declaration{}
+			functions := []*ast.Node{}
+			for _, node := range file.Statements.Nodes {
+				if node.Kind == ast.KindClassDeclaration {
+					kind := "reference"
+					if node.Modifiers() != nil {
+						for _, modifier := range node.Modifiers().Nodes {
+							if modifier.Kind == ast.KindDecorator {
+								symbol := check.GetSymbolAtLocation(modifier.AsDecorator().Expression)
+								if symbol == nil || symbol.Name != "tsfgValue" || len(symbol.Declarations) != 1 || ast.GetSourceFileOfNode(symbol.Declarations[0]).FileName() != "/src/minimal-arrays-v8.d.ts" {
+									t.Fatal("original value marker Symbol differs")
+								}
+								kind = "value"
+							}
+						}
+					}
+					fields := []*ast.Node{}
+					for _, member := range node.Members() {
+						if member.Kind == ast.KindPropertyDeclaration {
+							fields = append(fields, member)
+						}
+					}
+					classes = append(classes, declaration{node.Name().Text(), node, kind, fields})
+				} else if node.Kind == ast.KindFunctionDeclaration {
+					functions = append(functions, node)
+				}
+			}
+			functionRows := []map[string]interface{}{}
+			classRows := []map[string]interface{}{}
+			bindingRows := map[*ast.Symbol]map[string]interface{}{}
+			for _, fn := range functions {
+				symbol := check.GetSymbolAtLocation(fn.Name())
+				signatures := check.GetSignaturesOfType(check.GetTypeAtLocation(fn.Name()), 0)
+				if symbol == nil || len(symbol.Declarations) != 1 || symbol.Declarations[0] != fn || len(signatures) != 1 || signatures[0].Declaration() != fn {
+					t.Fatal("official function Symbol/signature differs")
+				}
+				id := identity("tsfg.array-facts.function.v8", struct {
+					SourcePath       string `json:"sourcePath"`
+					DeclarationRange span   `json:"declarationRange"`
+				}{"/src/main.ts", anchor(fn)})
+				parameters := []map[string]interface{}{}
+				for _, parameter := range fn.AsFunctionDeclaration().Parameters.Nodes {
+					ps := check.GetSymbolAtLocation(parameter.Name())
+					if ps == nil || len(ps.Declarations) != 1 || ps.Declarations[0] != parameter {
+						t.Fatal("original parameter Symbol differs")
+					}
+					pid := identity("tsfg.array-facts.binding.v1", struct {
+						SourcePath string `json:"sourcePath"`
+						NameRange  span   `json:"nameRange"`
+					}{"/src/main.ts", anchor(parameter.Name())})
+					row := map[string]interface{}{"id": pid, "name": parameter.Name().Text(), "range": anchor(parameter), "nameRange": anchor(parameter.Name()), "typeText": text[scanner.SkipTrivia(text, parameter.Type().Pos()):parameter.Type().End()]}
+					parameters = append(parameters, row)
+					bindingRows[ps] = row
+				}
+				functionRows = append(functionRows, map[string]interface{}{"name": fn.Name().Text(), "id": id, "range": anchor(fn), "nameRange": anchor(fn.Name()), "returnTypeText": text[scanner.SkipTrivia(text, fn.Type().Pos()):fn.Type().End()], "parameters": parameters})
+			}
+			for _, class := range classes {
+				fields := []map[string]interface{}{}
+				for _, field := range class.fields {
+					symbol := check.GetPropertyOfType(check.GetDeclaredTypeOfSymbol(check.GetSymbolAtLocation(class.node.Name())), field.Name().Text())
+					if symbol == nil || len(symbol.Declarations) != 1 || symbol.Declarations[0] != field {
+						t.Fatal("original field Symbol differs")
+					}
+					fields = append(fields, map[string]interface{}{"name": field.Name().Text(), "range": anchor(field), "nameRange": anchor(field.Name()), "typeText": text[scanner.SkipTrivia(text, field.Type().Pos()):field.Type().End()]})
+				}
+				classRows = append(classRows, map[string]interface{}{"name": class.name, "kind": class.kind, "range": anchor(class.node), "fields": fields})
+			}
+			occurrences := []map[string]interface{}{}
+			var visit func(*ast.Node)
+			visit = func(node *ast.Node) {
+				if node.Kind == ast.KindIdentifier {
+					if row := bindingRows[check.GetSymbolAtLocation(node)]; row != nil {
+						occurrences = append(occurrences, map[string]interface{}{"binding": row["id"], "range": anchor(node)})
+					}
+				}
+				if node.Kind == ast.KindPropertyAccessExpression {
+					symbol := check.GetSymbolAtLocation(node.Name())
+					if symbol == nil || len(symbol.Declarations) != 1 {
+						t.Fatal("official member Symbol missing")
+					}
+					occurrences = append(occurrences, map[string]interface{}{"kind": "field", "name": node.Name().Text(), "range": anchor(node), "fieldRange": anchor(symbol.Declarations[0])})
+				}
+				if node.Kind == ast.KindCallExpression {
+					call := node.AsCallExpression()
+					symbol := check.GetSymbolAtLocation(call.Expression)
+					signature := check.GetResolvedSignature(node)
+					if symbol == nil || len(symbol.Declarations) != 1 || signature == nil || signature.Declaration() != symbol.Declarations[0] {
+						t.Fatal("official direct call target/signature differs")
+					}
+					occurrences = append(occurrences, map[string]interface{}{"kind": "call", "name": call.Expression.Text(), "range": anchor(node), "targetRange": anchor(signature.Declaration())})
+				}
+				node.ForEachChild(func(child *ast.Node) bool { visit(child); return false })
+			}
+			if len(diagnostics) == 0 {
+				visit(file.AsNode())
+			}
+			encode("official-oracle.json", map[string]interface{}{"sourceSha256": arrayFactsSHA([]byte(text)), "sourceRange": span{0, len(utf16.Encode([]rune(text)))}, "target": sample.target, "classes": classRows, "functions": functionRows, "occurrences": occurrences, "diagnostics": diagnostics})
+			var request commonProgramRequest
+			if err := json.Unmarshal(genericArrayRequest25f(t, text), &request); err != nil {
+				t.Fatal(err)
+			}
+			request.Family, request.Version, request.SchemaHash = "tsfg.program-facts-request-candidate", 3, "sha256:"+arrayFactsSHA(commonProgramConstructorSchema)
+			request.Input.HostImports = []commonProgramHostImport{}
+			request.Input.Target = &commonProgramTarget{Target: "windows-x86_64-msvc", Triple: "x86_64-pc-windows-msvc", PointerBits: "64", LLVMDataLayout: "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"}
+			kernels := []closureRoot{{Kind: "kernel", SourcePath: "/src/main.ts", Name: "leftKernel"}, {Kind: "kernel", SourcePath: "/src/main.ts", Name: "rightKernel"}}
+			roots := append([]closureRoot{{Kind: "application", SourcePath: "/src/main.ts", Name: sample.target}}, kernels...)
+			roots = append(roots, closureRoot{Kind: "module-initialization", SourcePath: "/src/main.ts", Name: "$moduleInit"})
+			request.Input.CompilationClosure = &closureConfiguration{Roots: roots, RequiredRoots: kernels}
+			input, err := arrayFactsCanonical(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			input = append(input, '\n')
+			save("request.json", input)
+			var output bytes.Buffer
+			err = runFrontendCommand(t.Context(), []string{"--program-facts-io-v3"}, bytes.NewReader(input), &output)
+			if err != nil {
+				var failure *arrayFactsFailure
+				if !errors.As(err, &failure) || output.Len() != 0 {
+					t.Fatal("public failure must retain original diagnostics without partial packet", err)
+				}
+				encode("failure.json", failure)
+				save("output.bin", output.Bytes())
+				if len(diagnostics) > 0 && sample.diagnosticCode != 0 && failure.Code == "r03-array-facts-types" && len(failure.Diagnostics) > 0 {
+					encode("qualification.json", map[string]interface{}{"outcome": "OFFICIAL_DIAGNOSTIC_REJECTION", "target": sample.target, "code": failure.Code})
+					return
+				}
+				t.Fatal("actual public Source capability missing", err)
+			}
+			if len(diagnostics) > 0 {
+				t.Fatal("official invalid Source unexpectedly published")
+			}
+			save("package.json", output.Bytes())
+			var packet commonProgramPackage
+			if err := json.Unmarshal(output.Bytes(), &packet); err != nil {
+				t.Fatal(err)
+			}
+			p := packet.Payload
+			if packet.Family != "tsfg.program-facts-package-candidate" || packet.Version != 3 || packet.SchemaHash != request.SchemaHash || packet.RequestID != "sha256:"+arrayFactsSHA(append([]byte("tsfg.program-facts.request.v3\x00"), input...)) || len(p.Diagnostics) != 0 || len(p.Files) != 2 || len(p.Modules) != 1 || len(p.Functions) != len(functions) {
+				t.Fatal("complete original Common3 Program differs")
+			}
+			var raw struct{ Payload json.RawMessage }
+			if err := json.Unmarshal(output.Bytes(), &raw); err != nil || packet.PackageID != "sha256:"+arrayFactsSHA(append([]byte("tsfg.program-facts.package.v3\x00"+packet.SchemaHash+"\x00"), raw.Payload...)) {
+				t.Fatal("complete canonical payload identity differs", err)
+			}
+			for index, original := range request.Input.Files {
+				actual := p.Files[index]
+				if actual.Path != original.Path || actual.Content != original.Content || actual.SHA256 != original.SHA256 || actual.ByteLength != len(original.Content) || actual.UTF16Length != len(utf16.Encode([]rune(original.Content))) {
+					t.Fatal("complete source/library bytes differ")
+				}
+			}
+			types := map[string]string{"i32": "i32", "i64": "i64", "bool": "bool"}
+			for _, class := range classes {
+				found := false
+				for _, typ := range p.Types {
+					if typ.SourcePath == "/src/main.ts" && typ.DeclarationRange != nil && *typ.DeclarationRange == anchor(class.node) {
+						if typ.Kind != class.kind || typ.Name != class.name || typ.Fields == nil || len(*typ.Fields) != len(class.fields) {
+							t.Fatal("original class marker/field inventory differs")
+						}
+						types[class.name] = typ.ID
+						found = true
+					}
+				}
+				if !found {
+					t.Fatal("original class declaration missing", class.name)
+				}
+			}
+			for _, class := range classes {
+				for _, typ := range p.Types {
+					if typ.ID != types[class.name] {
+						continue
+					}
+					for index, original := range class.fields {
+						field := (*typ.Fields)[index]
+						r := anchor(original)
+						wanted := text[scanner.SkipTrivia(text, original.Type().Pos()):original.Type().End()]
+						if field.Name != original.Name().Text() || field.Type != types[wanted] || field.Origin.Source != "/src/main.ts" || field.Origin.Start != r.Start || field.Origin.End != r.End {
+							t.Fatal("official nested/scalar field type and UTF16 identity differ")
+						}
+					}
+				}
+			}
+			for index, original := range functions {
+				row := functionRows[index]
+				found := false
+				for _, fn := range p.Functions {
+					if fn.ID != row["id"] {
+						continue
+					}
+					found = true
+					if fn.Name != original.Name().Text() || fn.DeclarationRange != anchor(original) || fn.NameRange != anchor(original.Name()) || fn.ReturnType != types[row["returnTypeText"].(string)] || len(fn.Parameters) != len(original.AsFunctionDeclaration().Parameters.Nodes) {
+						t.Fatal("original function signature/UTF16 differs")
+					}
+					for i, parameter := range original.AsFunctionDeclaration().Parameters.Nodes {
+						want := row["parameters"].([]map[string]interface{})[i]
+						if fn.Parameters[i].ID != want["id"] || fn.Parameters[i].Name != parameter.Name().Text() || fn.Parameters[i].DeclaredType != types[want["typeText"].(string)] || fn.Parameters[i].DeclarationRange != anchor(parameter) {
+							t.Fatal("original parameter Symbol/type differs")
+						}
+					}
+				}
+				if !found {
+					t.Fatal("original function missing")
+				}
+			}
+			exports := check.GetExportsOfModule(file.AsNode().Symbol())
+			expectedExports := 0
+			for _, fn := range functions {
+				if fn.ModifierFlags()&ast.ModifierFlagsExport == 0 {
+					continue
+				}
+				expectedExports++
+				if !slices.ContainsFunc(exports, func(symbol *ast.Symbol) bool {
+					return symbol.Name == fn.Name().Text() && len(symbol.Declarations) == 1 && symbol.Declarations[0] == fn
+				}) {
+					t.Fatal("original official export Symbol differs")
+				}
+			}
+			if len(p.Modules[0].Exports) != expectedExports || len(p.Closure.Roots) != len(roots) || len(p.Closure.RequiredRoots) != 2 {
+				t.Fatal("complete module/export/root closure differs")
+			}
+			encode("qualification.json", map[string]interface{}{"outcome": "PACKET", "target": sample.target, "packageId": packet.PackageID, "functions": len(functions), "classes": len(classes), "sourceExecution": false})
+		})
+	}
+}
