@@ -14,6 +14,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/checker"
 	"github.com/microsoft/typescript-go/internal/compiler"
 	"github.com/microsoft/typescript-go/internal/core"
 	tsjson "github.com/microsoft/typescript-go/internal/json"
@@ -31,6 +32,7 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 	type sample struct {
 		name, target, extra, body string
 		diagnosticCode            int
+		fieldMutations            map[string]string
 	}
 	cases := []sample{
 		{name: "value-copy", target: "valueCopy", body: "export function valueCopy(d: Delta): Delta { const copy: Delta = d; copy.n = 7; return copy; }"},
@@ -56,6 +58,13 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 		{name: "value-bottom-normal", target: "mixedBottom", extra: "function mutualBottomB(d: Delta): i32 { return mutualBottomA(d); }\nexport function mutualBottomA(d: Delta): i32 { return mutualBottomB(d); }\nclass Box { n: i32 = 0; }\nfunction allocating(): i32 { const box: Box = new Box(); return box.n; }\nexport function bottomManaged(d: Delta): i32 { const prior: i32 = mutualBottomA(d); return allocating() + prior; }\n", body: "export function mixedBottom(d: Delta, run: bool): i32 { if (run) { return mutualBottomA(d); } return d.n; }"},
 		{name: "value-numeric-presence", target: "valueNumericMaybe", extra: "function keep(x: i32): i32 { return x; }\nexport function valueNumericOnlyUndefined(d: Delta): i32 { const u: i32 = undefined as unknown as i32; return -u; }\n", body: "export function valueNumericMaybe(d: Delta, b: bool): i32 { if (b) { d.n = undefined as unknown as i32; } const alias: i32 = d.n as i32; return keep(alias) + 7; }"},
 		{name: "value-numeric-absence-call", target: "valueAbsenceReturn", extra: "function keepUndefined(): i32 { return undefined as unknown as i32; }\nexport function valueAbsenceConsume(d: Delta): i32 { const u: i32 = keepUndefined(); return -u; }\n", body: "export function valueAbsenceReturn(d: Delta): i32 { const u: i32 = keepUndefined(); return u as i32; }"},
+		{name: "value-field-updates", target: "valueCompoundRebind",
+			extra: "function mark(x: Delta): i32 { return x.n; }\n" +
+				"export function valueFieldPostfix(d: Delta): i32 { return d.n++; }\n" +
+				"export function valueFieldPrefix(d: Delta): i32 { return --d.n; }\n" +
+				"export function valueCompoundRhsTrap(d: Delta): i32 { const absent: i32 = undefined as unknown as i32; return d.n += -absent; }\n",
+			body:           "export function valueCompoundRebind(d: Delta, replacement: Delta): i32 { let current: Delta = d; return current.n -= mark(current = replacement); }",
+			fieldMutations: map[string]string{"valueCompoundRebind": "-=", "valueFieldPostfix": "++", "valueFieldPrefix": "--", "valueCompoundRhsTrap": "+="}},
 		{name: "gc-callee", target: "valueGcCall", extra: "class Box { n: i32 = 0; }\nfunction allocating(): i32 { const box: Box = new Box(); return box.n; }\n", body: "export function valueGcCall(d: Delta): i32 { return allocating() + d.n; }"},
 		{name: "empty-uninitialized", target: "emptyRead", extra: "@tsfgValue\nclass Empty { n: i32; }\n", body: "export function emptyRead(e: Empty): i32 { return e.n; }", diagnosticCode: 2564},
 		{name: "empty-asserted", target: "emptyAssertedRead", extra: "@tsfgValue\nclass Empty { n!: i32; }\n", body: "export function emptyAssertedRead(e: Empty): i32 { return e.n; }"},
@@ -115,6 +124,12 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 				hash := sha256.Sum256(append([]byte(domain+"\x00"), canonical...))
 				return "sha256:" + hex.EncodeToString(hash[:])
 			}
+			bindingIdentity := func(name *ast.Node) string {
+				return identity("tsfg.array-facts.binding.v1", struct {
+					SourcePath string `json:"sourcePath"`
+					NameRange  span   `json:"nameRange"`
+				}{"/src/main.ts", anchor(name)})
+			}
 			type declaration struct {
 				name   string
 				node   *ast.Node
@@ -151,6 +166,20 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 			functionRows := []map[string]interface{}{}
 			classRows := []map[string]interface{}{}
 			bindingRows := map[*ast.Symbol]map[string]interface{}{}
+			type fieldMutation struct {
+				Kind            string `json:"kind"`
+				Operator        string `json:"operator"`
+				Range           span   `json:"range"`
+				OperatorRange   span   `json:"operatorRange"`
+				TargetRange     span   `json:"targetRange"`
+				NameRange       span   `json:"nameRange"`
+				ReceiverRange   span   `json:"receiverRange"`
+				ReceiverBinding string `json:"receiverBinding"`
+				FieldRange      span   `json:"fieldRange"`
+				RightRange      *span  `json:"rightRange,omitempty"`
+				Prefix          *bool  `json:"prefix,omitempty"`
+			}
+			mutations := map[string]fieldMutation{}
 			for _, fn := range functions {
 				symbol := check.GetSymbolAtLocation(fn.Name())
 				signatures := check.GetSignaturesOfType(check.GetTypeAtLocation(fn.Name()), 0)
@@ -167,15 +196,71 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 					if ps == nil || len(ps.Declarations) != 1 || ps.Declarations[0] != parameter {
 						t.Fatal("original parameter Symbol differs")
 					}
-					pid := identity("tsfg.array-facts.binding.v1", struct {
-						SourcePath string `json:"sourcePath"`
-						NameRange  span   `json:"nameRange"`
-					}{"/src/main.ts", anchor(parameter.Name())})
+					pid := bindingIdentity(parameter.Name())
 					row := map[string]interface{}{"id": pid, "name": parameter.Name().Text(), "range": anchor(parameter), "nameRange": anchor(parameter.Name()), "typeText": text[scanner.SkipTrivia(text, parameter.Type().Pos()):parameter.Type().End()]}
 					parameters = append(parameters, row)
 					bindingRows[ps] = row
 				}
 				functionRows = append(functionRows, map[string]interface{}{"name": fn.Name().Text(), "id": id, "range": anchor(fn), "nameRange": anchor(fn.Name()), "returnTypeText": text[scanner.SkipTrivia(text, fn.Type().Pos()):fn.Type().End()], "parameters": parameters})
+				if expected, ok := sample.fieldMutations[fn.Name().Text()]; ok {
+					statements := fn.Body().AsBlock().Statements.Nodes
+					returned := statements[len(statements)-1]
+					if returned.Kind != ast.KindReturnStatement || returned.AsReturnStatement().Expression == nil {
+						t.Fatal("official field mutation must be returned")
+					}
+					expression := returned.AsReturnStatement().Expression
+					row := fieldMutation{Range: anchor(expression)}
+					var target *ast.Node
+					switch expression.Kind {
+					case ast.KindBinaryExpression:
+						binary := expression.AsBinaryExpression()
+						if !ast.IsCompoundAssignmentOperator(binary.OperatorToken.Kind) {
+							t.Fatal("official field mutation must retain the compound operator")
+						}
+						right := anchor(binary.Right)
+						target = binary.Left
+						row.Kind, row.Operator, row.OperatorRange, row.RightRange = "fieldAssignment", scanner.TokenToString(binary.OperatorToken.Kind), anchor(binary.OperatorToken), &right
+					case ast.KindPrefixUnaryExpression, ast.KindPostfixUnaryExpression:
+						prefix := expression.Kind == ast.KindPrefixUnaryExpression
+						var operator ast.Kind
+						start := scanner.SkipTrivia(text, expression.Pos())
+						if prefix {
+							unary := expression.AsPrefixUnaryExpression()
+							target, operator = unary.Operand, unary.Operator
+						} else {
+							unary := expression.AsPostfixUnaryExpression()
+							target, operator = unary.Operand, unary.Operator
+							start = scanner.SkipTrivia(text, target.End())
+						}
+						token := scanner.TokenToString(operator)
+						if operator != ast.KindPlusPlusToken && operator != ast.KindMinusMinusToken || text[start:start+len(token)] != token {
+							t.Fatal("official update token differs")
+						}
+						position := len(utf16.Encode([]rune(text[:start])))
+						row.Kind, row.Operator, row.OperatorRange, row.Prefix = "fieldUpdate", token, span{position, position + len(token)}, &prefix
+					default:
+						t.Fatal("official property mutation AST missing")
+					}
+					if row.Operator != expected || target.Kind != ast.KindPropertyAccessExpression || check.GetTypeAtLocation(target).Flags()&checker.TypeFlagsNumberLike == 0 {
+						t.Fatal("official property mutation operator or type differs")
+					}
+					receiver := target.AsPropertyAccessExpression().Expression
+					field, binding := check.GetSymbolAtLocation(target.Name()), check.GetSymbolAtLocation(receiver)
+					if receiver.Kind != ast.KindIdentifier || field == nil || binding == nil || len(field.Declarations) != 1 || len(binding.Declarations) != 1 {
+						t.Fatal("official field mutation receiver and property Symbols differ")
+					}
+					declaration := field.Declarations[0]
+					if declaration.Kind != ast.KindPropertyDeclaration || declaration.ModifierFlags()&ast.ModifierFlagsReadonly != 0 ||
+						declaration.Type() == nil || text[scanner.SkipTrivia(text, declaration.Type().Pos()):declaration.Type().End()] != "i32" {
+						t.Fatal("official field mutation must select the writable i32 declaration")
+					}
+					row.TargetRange, row.NameRange, row.ReceiverRange = anchor(target), anchor(target.Name()), anchor(receiver)
+					row.ReceiverBinding, row.FieldRange = bindingIdentity(binding.Declarations[0].Name()), anchor(declaration)
+					mutations[fn.Name().Text()] = row
+				}
+			}
+			if len(mutations) != len(sample.fieldMutations) {
+				t.Fatal("official field mutation selector inventory differs")
 			}
 			for _, class := range classes {
 				fields := []map[string]interface{}{}
@@ -224,7 +309,11 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 			if len(diagnostics) == 0 {
 				visit(file.AsNode())
 			}
-			encode("official-oracle.json", map[string]interface{}{"sourceSha256": arrayFactsSHA([]byte(text)), "sourceRange": span{0, len(utf16.Encode([]rune(text)))}, "target": sample.target, "classes": classRows, "functions": functionRows, "occurrences": occurrences, "diagnostics": diagnostics})
+			oracle := map[string]interface{}{"sourceSha256": arrayFactsSHA([]byte(text)), "sourceRange": span{0, len(utf16.Encode([]rune(text)))}, "target": sample.target, "classes": classRows, "functions": functionRows, "occurrences": occurrences, "diagnostics": diagnostics}
+			if len(mutations) != 0 {
+				oracle["fieldMutations"] = mutations
+			}
+			encode("official-oracle.json", oracle)
 			var request commonProgramRequest
 			if err := json.Unmarshal(genericArrayRequest25f(t, text), &request); err != nil {
 				t.Fatal(err)
@@ -295,6 +384,7 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 					t.Fatal("original class declaration missing", class.name)
 				}
 			}
+			fieldIDs := map[span]string{}
 			for _, class := range classes {
 				for _, typ := range p.Types {
 					if typ.ID != types[class.name] {
@@ -307,6 +397,7 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 						if field.Name != original.Name().Text() || field.Type != types[wanted] || field.Origin.Source != "/src/main.ts" || field.Origin.Start != r.Start || field.Origin.End != r.End {
 							t.Fatal("official nested/scalar field type and UTF16 identity differ")
 						}
+						fieldIDs[r] = field.ID
 					}
 				}
 			}
@@ -325,6 +416,21 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 						want := row["parameters"].([]map[string]interface{})[i]
 						if fn.Parameters[i].ID != want["id"] || fn.Parameters[i].Name != parameter.Name().Text() || fn.Parameters[i].DeclaredType != types[want["typeText"].(string)] || fn.Parameters[i].DeclarationRange != anchor(parameter) {
 							t.Fatal("original parameter Symbol/type differs")
+						}
+					}
+					if want, ok := mutations[fn.Name]; ok {
+						statement := fn.Body[len(fn.Body)-1]
+						value := statement.Value
+						if statement.Kind != "return" || value == nil || value.Kind != want.Kind || value.Type != "i32" || value.FlowType != "i32" ||
+							value.Range != want.Range || value.Operator != want.Operator || value.OperatorRange == nil || *value.OperatorRange != want.OperatorRange ||
+							value.Target == nil || value.Target.Kind != "fieldTarget" || value.Target.Type != "i32" || value.Target.Range != want.TargetRange ||
+							value.Target.NameRange == nil || *value.Target.NameRange != want.NameRange || fieldIDs[want.FieldRange] == "" || value.Target.Property != fieldIDs[want.FieldRange] ||
+							value.Target.Receiver == nil || value.Target.Receiver.Range != want.ReceiverRange || value.Target.Receiver.Binding != want.ReceiverBinding {
+							t.Fatal("public field mutation differs from its official receiver, field, operator or UTF16 facts", fn.Name)
+						}
+						if want.RightRange != nil && (value.Value == nil || value.Value.Range != *want.RightRange) ||
+							want.Prefix != nil && (value.Prefix == nil || *value.Prefix != *want.Prefix) {
+							t.Fatal("public field mutation RHS or prefix form differs", fn.Name)
 						}
 					}
 				}
