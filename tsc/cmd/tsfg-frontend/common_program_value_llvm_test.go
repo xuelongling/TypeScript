@@ -45,6 +45,7 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 		{name: "value-equal", target: "valueEqual", extra: nested, body: "export function valueEqual(a: Nested, b: Nested): bool { return a === b; }"},
 		{name: "value-not-equal", target: "valueNotEqual", extra: nested, body: "export function valueNotEqual(a: Nested, b: Nested): bool { return a !== b; }"},
 		{name: "value-call", target: "valueCall", body: "export function valueCall(d: Delta): i32 { return valueOrdinary(d); }"},
+		{name: "value-void-call", target: "valueVoidCall", extra: "function touch(d: Delta): void { d.n = 7; }\n", body: "export function valueVoidCall(d: Delta): i32 { touch(d); return d.n; }"},
 		{name: "value-branch", target: "valueBranch", body: "export function valueBranch(d: Delta, flag: bool): Delta { if (flag) { const copy: Delta = d; copy.n = 4; return copy; } return d; }"},
 		{name: "value-loop", target: "valueLoop", body: "export function valueLoop(d: Delta, flag: bool): i32 { while (flag) { d.n = 7; flag = false; } return d.n; }"},
 		{name: "value-loop-copy", target: "valueLoopCopy", body: "export function valueLoopCopy(d: Delta, run: bool, again: bool): Delta { let saved: Delta = d; while (run) { const copy: Delta = d; if (again) { saved = copy; } d.n = 9; run = again; again = false; } return saved; }"},
@@ -433,7 +434,7 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 					t.Fatal("complete source/library bytes differ")
 				}
 			}
-			types := map[string]string{"i32": "i32", "i64": "i64", "u32": "u32", "f32": "f32", "f64": "f64", "bool": "bool"}
+			types := map[string]string{"i32": "i32", "i64": "i64", "u32": "u32", "f32": "f32", "f64": "f64", "bool": "bool", "void": "void"}
 			for _, class := range classes {
 				found := false
 				for _, typ := range p.Types {
