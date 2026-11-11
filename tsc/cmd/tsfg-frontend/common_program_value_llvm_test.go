@@ -29,11 +29,13 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 	const delta = "@tsfgValue\nclass Delta { n: i32 = 0; }\n"
 	const nested = "@tsfgValue\nclass Nested { inner: Delta = new Delta(); tag: i32 = 0; }\n"
 	const padded = "@tsfgValue\nclass Padded { flag: bool = true; n: i64 = 7; }\n"
+	const constructed = "@tsfgValue\nclass Constructed { n: i32 = 17; guard: i32 = 23; }\n"
 	type sample struct {
 		name, target, extra, body string
 		diagnosticCode            int
 		fieldMutations            map[string]string
 		constructedType           string
+		newSites                  int
 	}
 	cases := []sample{
 		{name: "value-copy", target: "valueCopy", body: "export function valueCopy(d: Delta): Delta { const copy: Delta = d; copy.n = 7; return copy; }"},
@@ -66,10 +68,11 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 				"export function valueCompoundRhsTrap(d: Delta): i32 { const absent: i32 = undefined as unknown as i32; return d.n += -absent; }\n",
 			body:           "export function valueCompoundRebind(d: Delta, replacement: Delta): i32 { let current: Delta = d; return current.n -= mark(current = replacement); }",
 			fieldMutations: map[string]string{"valueCompoundRebind": "-=", "valueFieldPostfix": "++", "valueFieldPrefix": "--", "valueCompoundRhsTrap": "+="}},
-		{name: "value-implicit-construction", target: "valueConstruct", constructedType: "Constructed",
-			extra: "@tsfgValue\nclass Constructed { n: i32 = 17; guard: i32 = 23; }\n" +
-				"export function valueConstructIndependent(): i32 { const first: Constructed = new Constructed(); const second: Constructed = new Constructed(); first.n = 41; return second.n; }\n",
-			body: "export function valueConstruct(): Constructed { return new Constructed(); }"},
+		{name: "value-implicit-construction", target: "valueConstruct", constructedType: "Constructed", newSites: 3,
+			extra: constructed + "export function valueConstructIndependent(): i32 { const first: Constructed = new Constructed(); const second: Constructed = new Constructed(); first.n = 41; return second.n; }\n",
+			body:  "export function valueConstruct(): Constructed { return new Constructed(); }"},
+		{name: "value-loop-construction", target: "valueConstructLoop", constructedType: "Constructed", newSites: 1,
+			extra: constructed, body: "export function valueConstructLoop(run: bool, again: bool): i32 { let result: i32 = 0; while (run) { const current: Constructed = new Constructed(); result = current.n + current.guard; current.n = 41; run = again; again = false; } return result; }"},
 		{name: "gc-callee", target: "valueGcCall", extra: "class Box { n: i32 = 0; }\nfunction allocating(): i32 { const box: Box = new Box(); return box.n; }\n", body: "export function valueGcCall(d: Delta): i32 { return allocating() + d.n; }"},
 		{name: "empty-uninitialized", target: "emptyRead", extra: "@tsfgValue\nclass Empty { n: i32; }\n", body: "export function emptyRead(e: Empty): i32 { return e.n; }", diagnosticCode: 2564},
 		{name: "empty-asserted", target: "emptyAssertedRead", extra: "@tsfgValue\nclass Empty { n!: i32; }\n", body: "export function emptyAssertedRead(e: Empty): i32 { return e.n; }"},
@@ -181,6 +184,7 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 				Function    string `json:"function"`
 				Range       span   `json:"range"`
 				CalleeRange span   `json:"calleeRange"`
+				LoopRange   *span  `json:"loopRange,omitempty"`
 			}
 			var constructedClass *ast.Node
 			initializers := []constructionInitializer{}
@@ -346,13 +350,18 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 						t.Fatal("official new must select the original implicit zero-argument value constructor")
 					}
 					owner := node.Parent
+					var loopRange *span
 					for owner != nil && owner.Kind != ast.KindFunctionDeclaration {
+						if loopRange == nil && owner.Kind == ast.KindWhileStatement {
+							loop := anchor(owner)
+							loopRange = &loop
+						}
 						owner = owner.Parent
 					}
 					if owner == nil {
 						t.Fatal("official construction must have a function owner")
 					}
-					constructionSites = append(constructionSites, constructionSite{owner.Name().Text(), anchor(node), anchor(expression.Expression)})
+					constructionSites = append(constructionSites, constructionSite{owner.Name().Text(), anchor(node), anchor(expression.Expression), loopRange})
 				}
 				node.ForEachChild(func(child *ast.Node) bool { visit(child); return false })
 			}
@@ -364,7 +373,7 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 				oracle["fieldMutations"] = mutations
 			}
 			if sample.constructedType != "" {
-				if constructedClass == nil || len(initializers) != 2 || len(constructionSites) != 3 {
+				if constructedClass == nil || len(initializers) != 2 || len(constructionSites) != sample.newSites {
 					t.Fatal("official ordered fields and independent new site inventory differ")
 				}
 				oracle["construction"] = map[string]interface{}{"class": sample.constructedType, "classRange": anchor(constructedClass), "initializers": initializers, "sites": constructionSites}
@@ -476,6 +485,26 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 				}
 			}
 			seenNew := map[span]bool{}
+			checkNewSites := func(name string, statements []arrayGenericStatement, loopRange *span) {
+				for _, statement := range statements {
+					value := statement.Initializer
+					if value == nil {
+						value = statement.Value
+					}
+					if value == nil || value.Kind != "new" {
+						continue
+					}
+					original := slices.ContainsFunc(constructionSites, func(site constructionSite) bool {
+						inSameLoop := site.LoopRange == nil && loopRange == nil || site.LoopRange != nil && loopRange != nil && *site.LoopRange == *loopRange
+						return site.Function == name && site.Range == value.Range && value.CalleeRange != nil && site.CalleeRange == *value.CalleeRange && inSameLoop
+					})
+					if seenNew[value.Range] || value.Callee != types[sample.constructedType] || value.Type != value.Callee || value.FlowType != value.Type ||
+						value.Signature == nil || value.Signature.ID != construction.Signature.ID || value.Arguments == nil || len(*value.Arguments) != 0 || !original {
+						t.Fatal("public new differs from its official site, owner, arguments or signature")
+					}
+					seenNew[value.Range] = true
+				}
+			}
 			for index, original := range functions {
 				row := functionRows[index]
 				found := false
@@ -509,20 +538,11 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 						}
 					}
 					if construction != nil {
+						checkNewSites(fn.Name, fn.Body, nil)
 						for _, statement := range fn.Body {
-							value := statement.Initializer
-							if value == nil {
-								value = statement.Value
+							if statement.Kind == "while" && statement.Body != nil {
+								checkNewSites(fn.Name, *statement.Body, &statement.Range)
 							}
-							if value == nil || value.Kind != "new" {
-								continue
-							}
-							if seenNew[value.Range] || value.Callee != types[sample.constructedType] || value.Type != value.Callee || value.FlowType != value.Type ||
-								value.Signature == nil || value.Signature.ID != construction.Signature.ID || value.Arguments == nil || len(*value.Arguments) != 0 ||
-								value.CalleeRange == nil || !slices.Contains(constructionSites, constructionSite{fn.Name, value.Range, *value.CalleeRange}) {
-								t.Fatal("public new differs from its official site, owner, arguments or signature")
-							}
-							seenNew[value.Range] = true
 						}
 					}
 				}
