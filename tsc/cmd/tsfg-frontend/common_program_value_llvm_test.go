@@ -33,6 +33,7 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 		name, target, extra, body string
 		diagnosticCode            int
 		fieldMutations            map[string]string
+		constructedType           string
 	}
 	cases := []sample{
 		{name: "value-copy", target: "valueCopy", body: "export function valueCopy(d: Delta): Delta { const copy: Delta = d; copy.n = 7; return copy; }"},
@@ -65,6 +66,10 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 				"export function valueCompoundRhsTrap(d: Delta): i32 { const absent: i32 = undefined as unknown as i32; return d.n += -absent; }\n",
 			body:           "export function valueCompoundRebind(d: Delta, replacement: Delta): i32 { let current: Delta = d; return current.n -= mark(current = replacement); }",
 			fieldMutations: map[string]string{"valueCompoundRebind": "-=", "valueFieldPostfix": "++", "valueFieldPrefix": "--", "valueCompoundRhsTrap": "+="}},
+		{name: "value-implicit-construction", target: "valueConstruct", constructedType: "Constructed",
+			extra: "@tsfgValue\nclass Constructed { n: i32 = 17; guard: i32 = 23; }\n" +
+				"export function valueConstructIndependent(): i32 { const first: Constructed = new Constructed(); const second: Constructed = new Constructed(); first.n = 41; return second.n; }\n",
+			body: "export function valueConstruct(): Constructed { return new Constructed(); }"},
 		{name: "gc-callee", target: "valueGcCall", extra: "class Box { n: i32 = 0; }\nfunction allocating(): i32 { const box: Box = new Box(); return box.n; }\n", body: "export function valueGcCall(d: Delta): i32 { return allocating() + d.n; }"},
 		{name: "empty-uninitialized", target: "emptyRead", extra: "@tsfgValue\nclass Empty { n: i32; }\n", body: "export function emptyRead(e: Empty): i32 { return e.n; }", diagnosticCode: 2564},
 		{name: "empty-asserted", target: "emptyAssertedRead", extra: "@tsfgValue\nclass Empty { n!: i32; }\n", body: "export function emptyAssertedRead(e: Empty): i32 { return e.n; }"},
@@ -166,6 +171,20 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 			functionRows := []map[string]interface{}{}
 			classRows := []map[string]interface{}{}
 			bindingRows := map[*ast.Symbol]map[string]interface{}{}
+			type constructionInitializer struct {
+				Name        string `json:"name"`
+				Field       span   `json:"field"`
+				Initializer span   `json:"initializer"`
+				Text        string `json:"text"`
+			}
+			type constructionSite struct {
+				Function    string `json:"function"`
+				Range       span   `json:"range"`
+				CalleeRange span   `json:"calleeRange"`
+			}
+			var constructedClass *ast.Node
+			initializers := []constructionInitializer{}
+			constructionSites := []constructionSite{}
 			type fieldMutation struct {
 				Kind            string `json:"kind"`
 				Operator        string `json:"operator"`
@@ -272,6 +291,19 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 					fields = append(fields, map[string]interface{}{"name": field.Name().Text(), "range": anchor(field), "nameRange": anchor(field.Name()), "typeText": text[scanner.SkipTrivia(text, field.Type().Pos()):field.Type().End()]})
 				}
 				classRows = append(classRows, map[string]interface{}{"name": class.name, "kind": class.kind, "range": anchor(class.node), "fields": fields})
+				if class.name == sample.constructedType {
+					if class.kind != "value" || ast.GetExtendsHeritageClauseElement(class.node) != nil || len(class.fields) != len(class.node.Members()) {
+						t.Fatal("official fixed construction requires the original field-only value class")
+					}
+					constructedClass = class.node
+					for _, field := range class.fields {
+						initializer := field.Initializer()
+						if initializer == nil || initializer.Kind != ast.KindNumericLiteral {
+							t.Fatal("official fixed construction requires original numeric field initializers")
+						}
+						initializers = append(initializers, constructionInitializer{field.Name().Text(), anchor(field), anchor(initializer), text[scanner.SkipTrivia(text, initializer.Pos()):initializer.End()]})
+					}
+				}
 			}
 			occurrences := []map[string]interface{}{}
 			var visit func(*ast.Node)
@@ -304,6 +336,24 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 					}
 					occurrences = append(occurrences, map[string]interface{}{"kind": "call", "name": call.Expression.Text(), "range": anchor(node), "targetRange": anchor(signature.Declaration())})
 				}
+				if sample.constructedType != "" && node.Kind == ast.KindNewExpression {
+					expression := node.AsNewExpression()
+					symbol := check.GetSymbolAtLocation(expression.Expression)
+					signature := check.GetResolvedSignature(node)
+					if expression.Expression.Kind != ast.KindIdentifier || symbol == nil || len(symbol.Declarations) != 1 || symbol.Declarations[0] != constructedClass ||
+						check.GetTypeAtLocation(node).Symbol() != symbol || signature == nil || signature.Declaration() != nil && signature.Declaration() != constructedClass ||
+						expression.Arguments == nil || len(expression.Arguments.Nodes) != 0 || len(signature.Parameters()) != 0 {
+						t.Fatal("official new must select the original implicit zero-argument value constructor")
+					}
+					owner := node.Parent
+					for owner != nil && owner.Kind != ast.KindFunctionDeclaration {
+						owner = owner.Parent
+					}
+					if owner == nil {
+						t.Fatal("official construction must have a function owner")
+					}
+					constructionSites = append(constructionSites, constructionSite{owner.Name().Text(), anchor(node), anchor(expression.Expression)})
+				}
 				node.ForEachChild(func(child *ast.Node) bool { visit(child); return false })
 			}
 			if len(diagnostics) == 0 {
@@ -312,6 +362,12 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 			oracle := map[string]interface{}{"sourceSha256": arrayFactsSHA([]byte(text)), "sourceRange": span{0, len(utf16.Encode([]rune(text)))}, "target": sample.target, "classes": classRows, "functions": functionRows, "occurrences": occurrences, "diagnostics": diagnostics}
 			if len(mutations) != 0 {
 				oracle["fieldMutations"] = mutations
+			}
+			if sample.constructedType != "" {
+				if constructedClass == nil || len(initializers) != 2 || len(constructionSites) != 3 {
+					t.Fatal("official ordered fields and independent new site inventory differ")
+				}
+				oracle["construction"] = map[string]interface{}{"class": sample.constructedType, "classRange": anchor(constructedClass), "initializers": initializers, "sites": constructionSites}
 			}
 			encode("official-oracle.json", oracle)
 			var request commonProgramRequest
@@ -385,6 +441,7 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 				}
 			}
 			fieldIDs := map[span]string{}
+			var construction *arrayGenericConstruction
 			for _, class := range classes {
 				for _, typ := range p.Types {
 					if typ.ID != types[class.name] {
@@ -399,8 +456,26 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 						}
 						fieldIDs[r] = field.ID
 					}
+					if class.node == constructedClass {
+						construction = typ.Construction
+						if typ.Base != "" || typ.Constructor != nil || construction == nil || construction.Kind != "implicit-base" ||
+							construction.ImplicitForward != nil || construction.InitializationPhase != "before-body" ||
+							len(construction.InitializationFields) != len(initializers) || len(construction.Signature.Parameters) != 0 {
+							t.Fatal("public implicit fixed construction plan differs")
+						}
+						for index, original := range initializers {
+							field := (*typ.Fields)[index]
+							initializer := field.Initializer
+							if construction.InitializationFields[index] != fieldIDs[original.Field] ||
+								initializer == nil || initializer.Kind != "numericLiteral" || initializer.Type != "i32" ||
+								initializer.Range != original.Initializer || initializer.Token != original.Text || initializer.Decimal != original.Text {
+								t.Fatal("public fixed construction initializer order, identity or value differs")
+							}
+						}
+					}
 				}
 			}
+			seenNew := map[span]bool{}
 			for index, original := range functions {
 				row := functionRows[index]
 				found := false
@@ -433,10 +508,30 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 							t.Fatal("public field mutation RHS or prefix form differs", fn.Name)
 						}
 					}
+					if construction != nil {
+						for _, statement := range fn.Body {
+							value := statement.Initializer
+							if value == nil {
+								value = statement.Value
+							}
+							if value == nil || value.Kind != "new" {
+								continue
+							}
+							if seenNew[value.Range] || value.Callee != types[sample.constructedType] || value.Type != value.Callee || value.FlowType != value.Type ||
+								value.Signature == nil || value.Signature.ID != construction.Signature.ID || value.Arguments == nil || len(*value.Arguments) != 0 ||
+								value.CalleeRange == nil || !slices.Contains(constructionSites, constructionSite{fn.Name, value.Range, *value.CalleeRange}) {
+								t.Fatal("public new differs from its official site, owner, arguments or signature")
+							}
+							seenNew[value.Range] = true
+						}
+					}
 				}
 				if !found {
 					t.Fatal("original function missing")
 				}
+			}
+			if len(seenNew) != len(constructionSites) {
+				t.Fatal("public fixed construction site inventory differs")
 			}
 			exports := check.GetExportsOfModule(file.AsNode().Symbol())
 			expectedExports := 0
