@@ -36,6 +36,7 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 		fieldMutations            map[string]string
 		constructedType           string
 		newSites                  int
+		catchControl              string
 	}
 	cases := []sample{
 		{name: "value-copy", target: "valueCopy", body: "export function valueCopy(d: Delta): Delta { const copy: Delta = d; copy.n = 7; return copy; }"},
@@ -46,6 +47,9 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 		{name: "value-not-equal", target: "valueNotEqual", extra: nested, body: "export function valueNotEqual(a: Nested, b: Nested): bool { return a !== b; }"},
 		{name: "value-call", target: "valueCall", body: "export function valueCall(d: Delta): i32 { return valueOrdinary(d); }"},
 		{name: "value-void-call", target: "valueVoidCall", extra: "function touch(d: Delta): void { d.n = 7; }\n", body: "export function valueVoidCall(d: Delta): i32 { touch(d); return d.n; }"},
+		{name: "managed-catch-control", target: "catchManaged", catchControl: "managed", extra: "class Box { n: i32 = 0; }\nfunction failManaged(): i32 { throw new Box(); }\n", body: "export function catchManaged(): i32 { try { return failManaged(); } catch (caught) { return caught as i32; } }"},
+		{name: "native-catch-control", target: "catchNative", catchControl: "native", extra: "class Box { n: i32 = 0; }\nfunction failNative(): i32 { throw 7; }\n", body: "export function catchNative(): i32 { try { return failNative(); } catch (caught) { return caught as i32; } }"},
+		{name: "written-catch-control", target: "catchWritten", catchControl: "written", extra: "class Box { n: i32 = 0; }\n", body: "export function catchWritten(): i32 { try { throw 7; } catch (caught) { caught = new Box(); return caught as i32; } }"},
 		{name: "value-branch", target: "valueBranch", body: "export function valueBranch(d: Delta, flag: bool): Delta { if (flag) { const copy: Delta = d; copy.n = 4; return copy; } return d; }"},
 		{name: "value-loop", target: "valueLoop", body: "export function valueLoop(d: Delta, flag: bool): i32 { while (flag) { d.n = 7; flag = false; } return d.n; }"},
 		{name: "value-loop-copy", target: "valueLoopCopy", body: "export function valueLoopCopy(d: Delta, run: bool, again: bool): Delta { let saved: Delta = d; while (run) { const copy: Delta = d; if (again) { saved = copy; } d.n = 9; run = again; again = false; } return saved; }"},
@@ -311,8 +315,41 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 				}
 			}
 			occurrences := []map[string]interface{}{}
+			var catchBinding *ast.Node
+			var catchRange span
+			catchWrites := []map[string]interface{}{}
+			languageThrows := []map[string]interface{}{}
 			var visit func(*ast.Node)
 			visit = func(node *ast.Node) {
+				if sample.catchControl != "" {
+					switch node.Kind {
+					case ast.KindCatchClause:
+						clause := node.AsCatchClause()
+						if catchBinding != nil || clause.VariableDeclaration == nil || clause.VariableDeclaration.Name().Text() != "caught" {
+							t.Fatal("official catch binding inventory differs")
+						}
+						catchBinding, catchRange = clause.VariableDeclaration.Name(), anchor(node)
+						symbol := check.GetSymbolAtLocation(catchBinding)
+						if symbol == nil || len(symbol.Declarations) != 1 || symbol.Declarations[0] != clause.VariableDeclaration || check.GetTypeAtLocation(catchBinding).Flags()&checker.TypeFlagsUnknown == 0 {
+							t.Fatal("official catch Symbol or original unknown type differs")
+						}
+						bindingRows[symbol] = map[string]interface{}{"id": bindingIdentity(catchBinding)}
+					case ast.KindThrowStatement:
+						expression := node.AsThrowStatement().Expression
+						if expression == nil {
+							t.Fatal("official language throw expression missing")
+						}
+						languageThrows = append(languageThrows, map[string]interface{}{"range": anchor(node), "expressionRange": anchor(expression), "text": text[scanner.SkipTrivia(text, expression.Pos()):expression.End()]})
+					case ast.KindBinaryExpression:
+						expression := node.AsBinaryExpression()
+						if expression.OperatorToken.Kind == ast.KindEqualsToken && expression.Left.Kind == ast.KindIdentifier && expression.Left.Text() == "caught" {
+							if catchBinding == nil || check.GetSymbolAtLocation(expression.Left) != check.GetSymbolAtLocation(catchBinding) || expression.Right.Kind != ast.KindNewExpression || expression.Right.AsNewExpression().Expression.Text() != "Box" {
+								t.Fatal("official catch assignment must target the original binding and new Box")
+							}
+							catchWrites = append(catchWrites, map[string]interface{}{"range": anchor(node), "targetRange": anchor(expression.Left), "valueRange": anchor(expression.Right)})
+						}
+					}
+				}
 				if node.Kind == ast.KindNumericLiteral || node.Kind == ast.KindTrueKeyword || node.Kind == ast.KindFalseKeyword {
 					occurrences = append(occurrences, map[string]interface{}{"kind": "literal", "text": text[scanner.SkipTrivia(text, node.Pos()):node.End()], "range": anchor(node)})
 				}
@@ -370,6 +407,19 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 				visit(file.AsNode())
 			}
 			oracle := map[string]interface{}{"sourceSha256": arrayFactsSHA([]byte(text)), "sourceRange": span{0, len(utf16.Encode([]rune(text)))}, "target": sample.target, "classes": classRows, "functions": functionRows, "occurrences": occurrences, "diagnostics": diagnostics}
+			if sample.catchControl != "" && len(diagnostics) == 0 {
+				expectedThrow, expectedWrites := "7", 0
+				if sample.catchControl == "managed" {
+					expectedThrow = "new Box()"
+				}
+				if sample.catchControl == "written" {
+					expectedWrites = 1
+				}
+				if catchBinding == nil || len(languageThrows) != 1 || len(catchWrites) != expectedWrites || languageThrows[0]["text"] != expectedThrow {
+					t.Fatal("official managed or written catch control shape differs")
+				}
+				oracle["catchControl"] = map[string]interface{}{"kind": sample.catchControl, "range": catchRange, "binding": bindingIdentity(catchBinding), "nameRange": anchor(catchBinding), "declaredType": "unknown", "writes": catchWrites, "throws": languageThrows}
+			}
 			if len(mutations) != 0 {
 				oracle["fieldMutations"] = mutations
 			}
@@ -410,7 +460,14 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 					encode("qualification.json", map[string]interface{}{"outcome": "OFFICIAL_DIAGNOSTIC_REJECTION", "target": sample.target, "code": failure.Code})
 					return
 				}
+				if sample.catchControl == "written" && len(diagnostics) == 0 && failure.Code == "r03-array-facts-capability" && failure.Detail == "logical member variant does not preserve its declared representation" && len(failure.Diagnostics) == 1 && failure.Diagnostics[0].File == "/src/main.ts" && failure.Diagnostics[0].Range == catchWrites[0]["valueRange"] {
+					encode("qualification.json", map[string]interface{}{"outcome": "PUBLIC_CAPABILITY_REJECTION", "target": sample.target, "code": failure.Code, "detail": failure.Detail, "range": failure.Diagnostics[0].Range})
+					return
+				}
 				t.Fatal("actual public Source capability missing", err)
+			}
+			if sample.catchControl == "written" {
+				t.Fatal("written catch control unexpectedly passed the public capability boundary")
 			}
 			if len(diagnostics) > 0 {
 				t.Fatal("official invalid Source unexpectedly published")
@@ -544,6 +601,38 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 							if statement.Kind == "while" && statement.Body != nil {
 								checkNewSites(fn.Name, *statement.Body, &statement.Range)
 							}
+						}
+					}
+					if sample.catchControl != "" && fn.Name == sample.target {
+						if len(fn.Body) != 1 || fn.Body[0].Kind != "try" || fn.Body[0].TryBlock == nil || fn.Body[0].CatchClause == nil {
+							t.Fatal("public catch control must retain the original try and catch")
+						}
+						clause := fn.Body[0].CatchClause
+						if clause.Range != catchRange || clause.Binding == nil || clause.Binding.ID != bindingIdentity(catchBinding) || clause.Binding.DeclaredType != "unknown" || len(clause.Block.Body) != 1 {
+							t.Fatal("public catch binding, unknown view, or ordered body differs")
+						}
+						returned := clause.Block.Body[len(clause.Block.Body)-1]
+						if returned.Kind != "return" || returned.Value == nil || returned.Value.Kind != "as" || returned.Value.Type != "i32" || returned.Value.Expression == nil || returned.Value.Expression.Kind != "bindingReference" || returned.Value.Expression.Binding != clause.Binding.ID {
+							t.Fatal("public catch return must preserve the unknown binding through its original assertion")
+						}
+						if len(fn.Body[0].TryBlock.Body) != 1 || fn.Body[0].TryBlock.Body[0].Kind != "return" {
+							t.Fatal("public protected body must retain its original returned call")
+						}
+						call := fn.Body[0].TryBlock.Body[0].Value
+						originalCall := original.Body().AsBlock().Statements.Nodes[0].AsTryStatement().TryBlock.AsBlock().Statements.Nodes[0].AsReturnStatement().Expression
+						if call == nil || call.Kind != "call" || call.Range != anchor(originalCall) || !slices.ContainsFunc(functionRows, func(row map[string]interface{}) bool {
+							return row["name"] == originalCall.AsCallExpression().Expression.Text() && row["id"] == call.Callee
+						}) {
+							t.Fatal("public protected call target and original UTF16 differ")
+						}
+					}
+					if sample.catchControl != "" && (fn.Name == "failManaged" || fn.Name == "failNative") {
+						if len(fn.Body) != 1 || fn.Body[0].Kind != "throw" || fn.Body[0].Range != languageThrows[0]["range"] || fn.Body[0].Value == nil || fn.Body[0].Value.Range != languageThrows[0]["expressionRange"] {
+							t.Fatal("public language throw must preserve its original expression")
+						}
+						value := fn.Body[0].Value
+						if sample.catchControl == "managed" && (value.Kind != "new" || value.Callee != types["Box"]) || sample.catchControl == "native" && (value.Kind != "numericLiteral" || value.Type != "i32" || value.Token != "7" || value.Decimal != "7") {
+							t.Fatal("public language throw payload kind or value differs")
 						}
 					}
 				}
