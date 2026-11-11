@@ -91,15 +91,19 @@ func systemI32FieldArithmeticRHS(node *ast.Node, context string) bool {
 	default:
 		return false
 	}
-	assignment := node.Parent
-	if arithmetic.Left.Kind != ast.KindPropertyAccessExpression || assignment == nil || assignment.Kind != ast.KindBinaryExpression {
-		return false
-	}
-	write := assignment.AsBinaryExpression()
-	if write.OperatorToken.Kind != ast.KindEqualsToken || write.Right != node || write.Left.Kind != ast.KindPropertyAccessExpression {
+	if arithmetic.Left.Kind != ast.KindPropertyAccessExpression || !systemI32FieldAssignmentRHS(node) {
 		return false
 	}
 	return systemI32FieldOperand(arithmetic.Right)
+}
+
+func systemI32FieldAssignmentRHS(node *ast.Node) bool {
+	assignment := node.Parent
+	if assignment == nil || assignment.Kind != ast.KindBinaryExpression {
+		return false
+	}
+	write := assignment.AsBinaryExpression()
+	return write.OperatorToken.Kind == ast.KindEqualsToken && write.Right == node && write.Left.Kind == ast.KindPropertyAccessExpression
 }
 
 func systemI32FieldOperand(node *ast.Node) bool {
@@ -149,7 +153,7 @@ func (p *arrayGenericProjection) systemLoopExpression(node *ast.Node, bindings m
 		}
 		if value.Type != "f32" && value.Type != "f64" {
 			operation := node.Parent
-			i32Operand := systemI32FieldArithmeticRHS(operation, context) || context == "i32" && systemI32FieldCompound(operation)
+			i32Operand := context == "i32" && (systemI32FieldAssignmentRHS(node) || systemI32FieldArithmeticRHS(operation, context) || systemI32FieldCompound(operation))
 			if !i32Operand || operation.AsBinaryExpression().Right != node {
 				return nil, p.fail(node, "Query literal requires original floating-point context")
 			}
