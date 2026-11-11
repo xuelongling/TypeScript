@@ -37,6 +37,7 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 		constructedType           string
 		newSites                  int
 		catchControl              string
+		orderedCalls              []string
 	}
 	cases := []sample{
 		{name: "value-copy", target: "valueCopy", body: "export function valueCopy(d: Delta): Delta { const copy: Delta = d; copy.n = 7; return copy; }"},
@@ -49,6 +50,7 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 		{name: "value-void-call", target: "valueVoidCall", extra: "function touch(d: Delta): void { d.n = 7; }\n", body: "export function valueVoidCall(d: Delta): i32 { touch(d); return d.n; }"},
 		{name: "managed-catch-control", target: "catchManaged", catchControl: "managed", extra: "class Box { n: i32 = 0; }\nfunction failManaged(): i32 { throw new Box(); }\n", body: "export function catchManaged(): i32 { try { return failManaged(); } catch (caught) { return caught as i32; } }"},
 		{name: "native-catch-control", target: "catchNative", catchControl: "native", extra: "class Box { n: i32 = 0; }\nfunction failNative(): i32 { throw 7; }\n", body: "export function catchNative(): i32 { try { return failNative(); } catch (caught) { return caught as i32; } }"},
+		{name: "managed-ordered-roots", target: "orderedRoots", orderedCalls: []string{"makeReceiver", "makeArgument", "consume"}, extra: "class RootReceiver { n: i32 = 0; }\nfunction makeReceiver(): RootReceiver { return new RootReceiver(); }\nfunction makeArgument(): i32[] { return [0]; }\nfunction consume(receiver: RootReceiver, array: i32[]): i32 { return receiver.n + array[0]; }\n", body: "export function orderedRoots(): i32 { return consume(makeReceiver(), makeArgument()); }"},
 		{name: "written-catch-control", target: "catchWritten", catchControl: "written", extra: "class Box { n: i32 = 0; }\n", body: "export function catchWritten(): i32 { try { throw 7; } catch (caught) { caught = new Box(); return caught as i32; } }"},
 		{name: "value-branch", target: "valueBranch", body: "export function valueBranch(d: Delta, flag: bool): Delta { if (flag) { const copy: Delta = d; copy.n = 4; return copy; } return d; }"},
 		{name: "value-loop", target: "valueLoop", body: "export function valueLoop(d: Delta, flag: bool): i32 { while (flag) { d.n = 7; flag = false; } return d.n; }"},
@@ -208,6 +210,7 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 				Prefix          *bool  `json:"prefix,omitempty"`
 			}
 			mutations := map[string]fieldMutation{}
+			callOrder := []map[string]interface{}{}
 			for _, fn := range functions {
 				symbol := check.GetSymbolAtLocation(fn.Name())
 				signatures := check.GetSignaturesOfType(check.GetTypeAtLocation(fn.Name()), 0)
@@ -230,6 +233,23 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 					bindingRows[ps] = row
 				}
 				functionRows = append(functionRows, map[string]interface{}{"name": fn.Name().Text(), "id": id, "range": anchor(fn), "nameRange": anchor(fn.Name()), "returnTypeText": text[scanner.SkipTrivia(text, fn.Type().Pos()):fn.Type().End()], "parameters": parameters})
+				if len(sample.orderedCalls) > 0 && fn.Name().Text() == sample.target {
+					statements := fn.Body().AsBlock().Statements.Nodes
+					if len(statements) != 1 || statements[0].Kind != ast.KindReturnStatement || statements[0].AsReturnStatement().Expression.Kind != ast.KindCallExpression {
+						t.Fatal("official ordered root target must retain its single returned call")
+					}
+					outer := statements[0].AsReturnStatement().Expression
+					if len(outer.AsCallExpression().Arguments.Nodes) != 2 {
+						t.Fatal("official ordered call must retain its two arguments")
+					}
+					for index, node := range []*ast.Node{outer.AsCallExpression().Arguments.Nodes[0], outer.AsCallExpression().Arguments.Nodes[1], outer} {
+						if node.Kind != ast.KindCallExpression || node.AsCallExpression().Expression.Text() != sample.orderedCalls[index] {
+							t.Fatal("official receiver, array, and consume call order differs")
+						}
+						declaration := check.GetResolvedSignature(node).Declaration()
+						callOrder = append(callOrder, map[string]interface{}{"name": sample.orderedCalls[index], "range": anchor(node), "targetRange": anchor(declaration), "calleeRange": anchor(node.AsCallExpression().Expression)})
+					}
+				}
 				if expected, ok := sample.fieldMutations[fn.Name().Text()]; ok {
 					statements := fn.Body().AsBlock().Statements.Nodes
 					returned := statements[len(statements)-1]
@@ -407,6 +427,12 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 				visit(file.AsNode())
 			}
 			oracle := map[string]interface{}{"sourceSha256": arrayFactsSHA([]byte(text)), "sourceRange": span{0, len(utf16.Encode([]rune(text)))}, "target": sample.target, "classes": classRows, "functions": functionRows, "occurrences": occurrences, "diagnostics": diagnostics}
+			if len(sample.orderedCalls) > 0 {
+				if len(callOrder) != 3 {
+					t.Fatal("official ordered call inventory differs")
+				}
+				oracle["orderedCalls"] = callOrder
+			}
 			if sample.catchControl != "" && len(diagnostics) == 0 {
 				expectedThrow, expectedWrites := "7", 0
 				if sample.catchControl == "managed" {
@@ -492,6 +518,11 @@ func TestCommonProgramValueLLVM28(t *testing.T) {
 				}
 			}
 			types := map[string]string{"i32": "i32", "i64": "i64", "u32": "u32", "f32": "f32", "f64": "f64", "bool": "bool", "void": "void"}
+			for _, typ := range p.Types {
+				if typ.Kind == "array" && typ.ElementType == "i32" {
+					types["i32[]"] = typ.ID
+				}
+			}
 			for _, class := range classes {
 				found := false
 				for _, typ := range p.Types {
