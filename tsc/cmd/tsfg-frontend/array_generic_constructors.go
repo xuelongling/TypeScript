@@ -81,6 +81,7 @@ func (p *arrayGenericProjection) constructorMetadata(id string, active map[strin
 	}
 	if header := p.constructors[id]; header != nil {
 		meta.Kind = "explicit"
+		meta.Access = "public"
 		meta.Origin = classNodeAnchor(header.node)
 		if header.node.ModifierFlags()&ast.ModifierFlagsPrivate != 0 {
 			meta.Access = "private"
