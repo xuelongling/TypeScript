@@ -20,6 +20,9 @@ func runFrontendCommand(ctx context.Context, args []string, input io.Reader, out
 	if len(args) == 1 && args[0] == "--program-facts-io-v3" {
 		return runCommonProgramFacts(ctx, input, output, 3)
 	}
+	if len(args) == 1 && args[0] == "--array-facts-io-v9" {
+		return runArrayGenericProfile(ctx, input, output, arrayGenericV9)
+	}
 	if len(args) == 1 && args[0] == "--array-facts-io-v8" {
 		return runArrayGenericCandidate(ctx, input, output)
 	}

@@ -245,6 +245,14 @@ func (p *arrayGenericProjection) property(node *ast.Node, state *arrayGenericSta
 		v.Kind, v.Type, v.FlowType, v.Property = kind, p.scalarType("u32"), "u32", property
 		return v, nil
 	}
+	if owner.Kind == "string" && p.profile.version == 9 {
+		length := p.stringNode.AsInterfaceDeclaration().Members.Nodes[0]
+		if node.Name().Text() != "length" || len(symbol.Declarations) != 1 || symbol.Declarations[0] != length || p.check.GetTypeAtLocation(node) != p.check.GetNumberType() {
+			return nil, p.fail(node, "actual pinned String length property required")
+		}
+		v.Kind, v.Type, v.FlowType, v.Property = "stringLength", p.scalarType("f64"), "f64", p.payload.StringLength.ID
+		return v, nil
+	}
 	field, ok := p.fields[symbol]
 	if !ok {
 		return nil, p.fail(node, "property must join actual nominal field")

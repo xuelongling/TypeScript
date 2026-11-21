@@ -10,6 +10,12 @@ var arrayGenericSchema []byte
 //go:embed testdata/array-facts-v8/minimal-arrays-v8.d.ts
 var arrayGenericDeclarations []byte
 
+//go:embed testdata/array-facts-v9/schema.json
+var arrayGenericV9Schema []byte
+
+//go:embed testdata/array-facts-v9/minimal-arrays-v9.d.ts
+var arrayGenericV9Declarations []byte
+
 type arrayGenericType struct {
 	Parameters          *[]string                 `json:"parameters,omitzero"`
 	ReturnType          string                    `json:"returnType,omitempty"`
@@ -165,6 +171,7 @@ type arrayGenericPayload struct {
 	Types                   []arrayGenericType                    `json:"types"`
 	ArrayLength             arrayFactsLengthProperty              `json:"arrayLength"`
 	ReadSpanLength          arrayFactsReadSpanLength              `json:"readSpanLength"`
+	StringLength            *arrayFactsReadSpanLength             `json:"stringLength,omitempty"`
 	ReadSpanIntrinsic       arrayFactsIntrinsic                   `json:"readSpanIntrinsic"`
 	Functions               []arrayGenericFunction                `json:"functions"`
 	Exports                 []arrayFactsExport                    `json:"exports"`

@@ -231,6 +231,10 @@ func (p *arrayGenericProjection) origins() error {
 			p.scalars[symbol] = node
 		}
 		switch name {
+		case "String":
+			if p.profile.version == 9 {
+				p.stringNode = node
+			}
 		case "Array":
 			p.arrayNode = node
 		case "ReadSpan":
@@ -261,6 +265,26 @@ func (p *arrayGenericProjection) origins() error {
 		} else {
 			p.payload.ReadSpanLength = arrayFactsReadSpanLength{ID: id, Kind: "property", Name: "length", OwnerType: "ReadSpan<T>", OfficialType: "number", ReadType: "u32", Readonly: true, SourcePath: p.dts.FileName(), DeclarationRange: *genericSpan(length), NameRange: *genericSpan(length.Name()), TypeRange: *genericSpan(typ)}
 		}
+	}
+	if p.profile.version == 9 {
+		if p.stringNode == nil {
+			return arrayFactsError("identity", "v9 pinned String declaration required", nil)
+		}
+		members := p.stringNode.AsInterfaceDeclaration().Members.Nodes
+		if len(members) != 1 || members[0].Kind != ast.KindPropertySignature {
+			return p.fail(p.stringNode, "v9 original String member inventory")
+		}
+		length := members[0]
+		typ := length.AsPropertySignatureDeclaration().Type
+		if length.Name() == nil || length.Name().Text() != "length" || length.ModifierFlags()&ast.ModifierFlagsReadonly == 0 || typ == nil || typ.Kind != ast.KindNumberKeyword || p.check.GetTypeFromTypeNode(typ) != p.check.GetNumberType() {
+			return p.fail(length, "v9 readonly original String length number required")
+		}
+		id, err := arrayFactsBindingID(p.dts.FileName(), *genericSpan(length.Name()))
+		if err != nil {
+			return err
+		}
+		p.payload.StringLength = &arrayFactsReadSpanLength{ID: id, Kind: "property", Name: "length", OwnerType: "string", OfficialType: "number", ReadType: "f64", Readonly: true, SourcePath: p.dts.FileName(), DeclarationRange: *genericSpan(length), NameRange: *genericSpan(length.Name()), TypeRange: *genericSpan(typ)}
+		p.scalarType("f64")
 	}
 	node := p.intrinsicNode
 	decl := node.AsFunctionDeclaration()

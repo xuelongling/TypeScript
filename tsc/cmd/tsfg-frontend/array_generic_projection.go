@@ -17,6 +17,8 @@ type arrayGenericProjection struct {
 	systemScalarCalls                  *systemScalarCallState
 	common                             *commonProgramProjection
 	ctx                                context.Context
+	profile                            arrayGenericProfile
+	stringNode                         *ast.Node
 	check                              *checker.Checker
 	dts                                *ast.SourceFile
 	arrayNode, viewNode, intrinsicNode *ast.Node
@@ -39,6 +41,10 @@ type arrayGenericProjection struct {
 }
 
 func projectArrayGeneric(ctx context.Context, r request, input arrayFactsInput, common ...*commonProgramProjection) (arrayGenericPayload, error) {
+	return projectArrayGenericProfile(ctx, r, input, arrayGenericV8, common...)
+}
+
+func projectArrayGenericProfile(ctx context.Context, r request, input arrayFactsInput, profile arrayGenericProfile, common ...*commonProgramProjection) (arrayGenericPayload, error) {
 	var empty arrayGenericPayload
 	program, _, consumed, failure := newOwnedProgram(r)
 	if failure != nil {
@@ -64,7 +70,7 @@ func projectArrayGeneric(ctx context.Context, r request, input arrayFactsInput, 
 	file := program.GetSourceFile(r.RootFile)
 	check, release := program.GetTypeCheckerForFileExclusive(ctx, file)
 	defer release()
-	p := &arrayGenericProjection{ctx: ctx, check: check, dts: program.GetSourceFile(input.Declarations.Paths[0]), scalars: map[*ast.Symbol]*ast.Node{}, classes: map[*ast.Symbol]string{}, types: map[string]arrayGenericType{}, actual: map[string]*checker.Type{}, headers: map[*ast.Symbol]*arrayGenericHeader{}, fields: map[*ast.Symbol]arrayGenericField{}}
+	p := &arrayGenericProjection{ctx: ctx, profile: profile, check: check, dts: program.GetSourceFile(input.Declarations.Paths[0]), scalars: map[*ast.Symbol]*ast.Node{}, classes: map[*ast.Symbol]string{}, types: map[string]arrayGenericType{}, actual: map[string]*checker.Type{}, headers: map[*ast.Symbol]*arrayGenericHeader{}, fields: map[*ast.Symbol]arrayGenericField{}}
 	if len(common) > 1 {
 		return empty, arrayFactsError("input", "one common program projection", nil)
 	}
