@@ -63,7 +63,7 @@ func (p *arrayGenericProjection) call(node *ast.Node, state *arrayGenericState, 
 		return nil, p.fail(node, "resolved original signature required")
 	}
 	decl := resolved.Declaration()
-	if kind == "call" && p.profile.version == 10 && p.payload.StringSlice != nil && decl == p.stringNode.AsInterfaceDeclaration().Members.Nodes[1] {
+	if kind == "call" && p.profile.version >= 10 && p.payload.StringSlice != nil && decl == p.stringNode.AsInterfaceDeclaration().Members.Nodes[1] {
 		return p.stringSliceCall(node, callee, args, symbol, resolved, state, depth)
 	}
 	parameters := []string{}

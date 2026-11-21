@@ -268,8 +268,11 @@ func (p *arrayGenericProjection) origins() error {
 	}
 	if p.profile.version >= 9 {
 		label, count := "v9", 1
-		if p.profile.version == 10 {
+		if p.profile.version >= 10 {
 			label, count = "v10", 2
+		}
+		if p.profile.version == 11 {
+			label, count = "v11", 3
 		}
 		if p.stringNode == nil {
 			return arrayFactsError("identity", label+" pinned String declaration required", nil)
@@ -289,8 +292,13 @@ func (p *arrayGenericProjection) origins() error {
 		}
 		p.payload.StringLength = &arrayFactsReadSpanLength{ID: id, Kind: "property", Name: "length", OwnerType: "string", OfficialType: "number", ReadType: "f64", Readonly: true, SourcePath: p.dts.FileName(), DeclarationRange: *genericSpan(length), NameRange: *genericSpan(length.Name()), TypeRange: *genericSpan(typ)}
 		p.scalarType("f64")
-		if p.profile.version == 10 {
+		if p.profile.version >= 10 {
 			if err := p.stringSliceOrigin(members[1]); err != nil {
+				return err
+			}
+		}
+		if p.profile.version == 11 {
+			if err := p.stringIndexOrigin(members[2]); err != nil {
 				return err
 			}
 		}

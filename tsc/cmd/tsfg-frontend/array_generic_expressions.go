@@ -167,6 +167,10 @@ func (p *arrayGenericProjection) expression(node *ast.Node, expected string, sta
 			return nil, failure
 		}
 		owner := p.types[receiver.FlowType]
+		if owner.Kind == "string" && p.profile.version == 11 {
+			v, err = p.stringIndexAccess(node, receiver, state, depth+1)
+			break
+		}
 		if owner.Kind != "array" && owner.Kind != "readSpan" {
 			return nil, p.fail(node, "actual Array<T>/ReadSpan<T> receiver required")
 		}

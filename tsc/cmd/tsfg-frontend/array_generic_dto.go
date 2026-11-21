@@ -22,6 +22,22 @@ var arrayGenericV10Schema []byte
 //go:embed testdata/array-facts-v10/minimal-arrays-v10.d.ts
 var arrayGenericV10Declarations []byte
 
+//go:embed testdata/array-facts-v11/schema.json
+var arrayGenericV11Schema []byte
+
+//go:embed testdata/array-facts-v11/minimal-arrays-v11.d.ts
+var arrayGenericV11Declarations []byte
+
+type arrayFactsStringIndex struct {
+	ID               string `json:"id"`
+	Kind             string `json:"kind"`
+	Name             string `json:"name"`
+	OwnerType        string `json:"ownerType"`
+	SourcePath       string `json:"sourcePath"`
+	DeclarationRange span   `json:"declarationRange"`
+	NameRange        span   `json:"nameRange"`
+}
+
 type arrayFactsStringSlice struct {
 	ID               string `json:"id"`
 	Kind             string `json:"kind"`
@@ -189,6 +205,7 @@ type arrayGenericPayload struct {
 	ReadSpanLength          arrayFactsReadSpanLength              `json:"readSpanLength"`
 	StringLength            *arrayFactsReadSpanLength             `json:"stringLength,omitempty"`
 	StringSlice             *arrayFactsStringSlice                `json:"stringSlice,omitempty"`
+	StringIndex             *arrayFactsStringIndex                `json:"stringIndex,omitempty"`
 	ReadSpanIntrinsic       arrayFactsIntrinsic                   `json:"readSpanIntrinsic"`
 	Functions               []arrayGenericFunction                `json:"functions"`
 	Exports                 []arrayFactsExport                    `json:"exports"`

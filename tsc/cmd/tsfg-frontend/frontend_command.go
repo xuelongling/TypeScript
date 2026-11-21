@@ -11,6 +11,9 @@ import (
 )
 
 func runFrontendCommand(ctx context.Context, args []string, input io.Reader, output io.Writer) error {
+	if len(args) == 1 && args[0] == "--array-facts-io-v11" {
+		return runArrayGenericProfile(ctx, input, output, arrayGenericV11)
+	}
 	if len(args) == 1 && args[0] == "--array-facts-io-v10" {
 		return runArrayGenericProfile(ctx, input, output, arrayGenericV10)
 	}
