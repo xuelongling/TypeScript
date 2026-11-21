@@ -22,6 +22,7 @@ type arrayGenericProfile struct {
 
 var arrayGenericV8 = arrayGenericProfile{8, "minimal-arrays-v8", arrayGenericDeclarations, arrayGenericSchema}
 var arrayGenericV9 = arrayGenericProfile{9, "minimal-arrays-v9", arrayGenericV9Declarations, arrayGenericV9Schema}
+var arrayGenericV10 = arrayGenericProfile{10, "minimal-arrays-v10", arrayGenericV10Declarations, arrayGenericV10Schema}
 
 func decodeArrayGenericRequest(data []byte) (arrayFactsRequest, error) {
 	return decodeArrayGenericProfileRequest(data, arrayGenericV8)
