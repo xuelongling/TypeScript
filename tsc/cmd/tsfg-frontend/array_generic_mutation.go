@@ -158,6 +158,30 @@ func genericOwnerBinding(value *arrayGenericExpression) string {
 	}
 	return ""
 }
+func (p *arrayGenericProjection) declaredBindingPresence(bindingNode, absenceNode *ast.Node, state *arrayGenericState) bool {
+	bindingNode, absenceNode = ast.SkipParentheses(bindingNode), ast.SkipParentheses(absenceNode)
+	absence := ""
+	if absenceNode.Kind == ast.KindNullKeyword {
+		absence = "null"
+	} else if absenceNode.Kind == ast.KindIdentifier && genericText(absenceNode) == "undefined" && p.check.IsUndefinedSymbol(p.check.GetSymbolAtLocation(absenceNode)) {
+		absence = "undefined"
+	} else {
+		return false
+	}
+	if bindingNode.Kind != ast.KindIdentifier {
+		return false
+	}
+	symbol := p.check.GetSymbolAtLocation(bindingNode)
+	if p.common != nil {
+		symbol = p.commonOriginalSymbol(symbol)
+	}
+	binding, ok := state.bindings[symbol]
+	if !ok {
+		return false
+	}
+	return p.fits(absence, binding.DeclaredType)
+}
+
 func (p *arrayGenericProjection) binary(node *ast.Node, expected string, state *arrayGenericState, depth int) (*arrayGenericExpression, error) {
 	b := node.AsBinaryExpression()
 	op := b.OperatorToken.Kind
@@ -212,6 +236,10 @@ func (p *arrayGenericProjection) binary(node *ast.Node, expected string, state *
 		return nil, err
 	}
 	context := left.FlowType
+	if (op == ast.KindEqualsEqualsEqualsToken || op == ast.KindExclamationEqualsEqualsToken) &&
+		(p.declaredBindingPresence(b.Left, b.Right, state) || p.declaredBindingPresence(b.Right, b.Left, state)) {
+		context = ""
+	}
 	if op == ast.KindQuestionQuestionToken && p.types[context].Kind == "union" {
 		context = ""
 		for _, id := range p.types[left.FlowType].Members {
