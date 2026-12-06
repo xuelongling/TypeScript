@@ -620,6 +620,9 @@ type Checker struct {
 	evaluate                                    evaluator.Evaluator
 	stringLiteralTypes                          map[string]*Type
 	numberLiteralTypes                          map[jsnum.Number]*Type
+	tsfgExactLitByText                          map[string]*Type
+	tsfgExactLitText                            map[*Type]string
+	tsfgEnumBackingActive                       map[*ast.Symbol]bool
 	nanType                                     *Type
 	bigintLiteralTypes                          map[jsnum.PseudoBigInt]*Type
 	enumLiteralTypes                            map[EnumLiteralKey]*Type
@@ -7472,6 +7475,11 @@ func (c *Checker) checkExpressionWithContextualType(node *ast.Node, contextualTy
 	// We strip literal freshness when an appropriate contextual type is present such that contextually typed
 	// literals always preserve their literal types (otherwise they might widen during type inference). An alternative
 	// here would be to not mark contextually typed literals as fresh in the first place.
+	if c.isTsfgUnifiedProgram() && t != nil && t.flags&TypeFlagsNumberLiteral != 0 && isFreshLiteralType(t) {
+		if sc := c.tsfgExtractSinglePureScalar(c.instantiateContextualType(contextualType, node, ContextFlagsNone)); sc != nil && c.TSFGLiteralFitsScalar(t, sc) {
+			t = sc
+		}
+	}
 	if c.maybeTypeOfKind(t, TypeFlagsLiteral) && c.isLiteralOfContextualType(t, c.instantiateContextualType(contextualType, node, ContextFlagsNone)) {
 		t = c.getRegularTypeOfLiteralType(t)
 	}
@@ -7725,6 +7733,12 @@ func (c *Checker) checkExpressionWorker(node *ast.Node, checkMode CheckMode) *Ty
 		return c.getFreshTypeOfLiteralType(c.getStringLiteralType(node.Text()))
 	case ast.KindNumericLiteral:
 		c.checkGrammarNumericLiteral(node.AsNumericLiteral())
+		if sc := c.tsfgNumericLiteralType(node, node); sc != nil {
+			return sc
+		}
+		if ex := c.tsfgExactNumberLiteralType(node, false); ex != nil {
+			return ex
+		}
 		return c.getFreshTypeOfLiteralType(c.getNumberLiteralType(jsnum.FromString(node.Text())))
 	case ast.KindBigIntLiteral:
 		c.checkGrammarBigIntLiteral(node.AsBigIntLiteral())
@@ -10837,8 +10851,20 @@ func (c *Checker) checkPrefixUnaryExpression(node *ast.Node) *Type {
 	case ast.KindNumericLiteral:
 		switch expr.Operator {
 		case ast.KindMinusToken:
+			if sc := c.tsfgNumericLiteralType(node, expr.Operand); sc != nil {
+				return sc
+			}
+			if ex := c.tsfgExactNumberLiteralType(expr.Operand, true); ex != nil {
+				return ex
+			}
 			return c.getFreshTypeOfLiteralType(c.getNumberLiteralType(-jsnum.FromString(expr.Operand.Text())))
 		case ast.KindPlusToken:
+			if sc := c.tsfgNumericLiteralType(node, expr.Operand); sc != nil {
+				return sc
+			}
+			if ex := c.tsfgExactNumberLiteralType(expr.Operand, false); ex != nil {
+				return ex
+			}
 			return c.getFreshTypeOfLiteralType(c.getNumberLiteralType(+jsnum.FromString(expr.Operand.Text())))
 		}
 	case ast.KindBigIntLiteral:
@@ -10856,7 +10882,13 @@ func (c *Checker) checkPrefixUnaryExpression(node *ast.Node) *Type {
 			if c.maybeTypeOfKindConsideringBaseConstraint(operandType, TypeFlagsBigIntLike) {
 				c.error(expr.Operand, diagnostics.Operator_0_cannot_be_applied_to_type_1, scanner.TokenToString(expr.Operator), c.TypeToString(c.getBaseTypeOfLiteralType(operandType)))
 			}
+			if res := c.tsfgPrefixUnaryScalarResult(node, expr.Operator, operandType); res != nil {
+				return res
+			}
 			return c.numberType
+		}
+		if res := c.tsfgPrefixUnaryScalarResult(node, expr.Operator, operandType); res != nil {
+			return res
 		}
 		return c.getUnaryResultType(operandType)
 	case ast.KindExclamationToken:
@@ -10896,6 +10928,9 @@ func (c *Checker) checkPostfixUnaryExpression(node *ast.Node) *Type {
 }
 
 func (c *Checker) getUnaryResultType(operandType *Type) *Type {
+	if res := c.tsfgUnaryScalarResult(operandType); res != nil {
+		return res
+	}
 	if c.maybeTypeOfKind(operandType, TypeFlagsBigIntLike) {
 		if c.isTypeAssignableToKind(operandType, TypeFlagsAnyOrUnknown) || c.maybeTypeOfKind(operandType, TypeFlagsNumberLike) {
 			return c.numberOrBigIntType
@@ -12281,7 +12316,7 @@ func (c *Checker) checkAssertionDeferred(node *ast.Node) {
 	targetType := c.getTypeFromTypeNode(typeNode)
 	if !c.isErrorType(targetType) {
 		widenedType := c.getWidenedType(exprType)
-		if !c.isTypeComparableTo(targetType, widenedType) {
+		if !c.isTypeComparableTo(targetType, widenedType) && !c.tsfgIsScalarCast(widenedType, targetType) {
 			errNode := node
 			if typeNode.Flags&ast.NodeFlagsReparsed != 0 {
 				errNode = typeNode
@@ -12345,7 +12380,11 @@ func (c *Checker) checkBinaryLikeExpression(left *ast.Node, operatorToken *ast.N
 		var resultType *Type
 		// If both are any or unknown, allow operation; assume it will resolve to number
 		if c.isTypeAssignableToKind(leftType, TypeFlagsAnyOrUnknown) && c.isTypeAssignableToKind(rightType, TypeFlagsAnyOrUnknown) || !c.maybeTypeOfKind(leftType, TypeFlagsBigIntLike) && !c.maybeTypeOfKind(rightType, TypeFlagsBigIntLike) {
-			resultType = c.numberType
+			if tsfgRes := c.tsfgBinaryScalarResult(left, leftType, operator, right, rightType, errorNode); tsfgRes != nil {
+				resultType = tsfgRes
+			} else {
+				resultType = c.numberType
+			}
 		} else if c.bothAreBigIntLike(leftType, rightType) {
 			switch operator {
 			case ast.KindGreaterThanGreaterThanGreaterThanToken, ast.KindGreaterThanGreaterThanGreaterThanEqualsToken:
@@ -12386,7 +12425,11 @@ func (c *Checker) checkBinaryLikeExpression(left *ast.Node, operatorToken *ast.N
 		if c.isTypeAssignableToKindEx(leftType, TypeFlagsNumberLike, true /*strict*/) && c.isTypeAssignableToKindEx(rightType, TypeFlagsNumberLike, true /*strict*/) {
 			// Operands of an enum type are treated as having the primitive type Number.
 			// If both operands are of the Number primitive type, the result is of the Number primitive type.
-			resultType = c.numberType
+			if tsfgRes := c.tsfgBinaryScalarResult(left, leftType, operator, right, rightType, errorNode); tsfgRes != nil {
+				resultType = tsfgRes
+			} else {
+				resultType = c.numberType
+			}
 		} else if c.isTypeAssignableToKindEx(leftType, TypeFlagsBigIntLike, true /*strict*/) && c.isTypeAssignableToKindEx(rightType, TypeFlagsBigIntLike, true /*strict*/) {
 			// If both operands are of the BigInt primitive type, the result is of the BigInt primitive type.
 			resultType = c.bigintType
@@ -22458,6 +22501,9 @@ func (c *Checker) instantiateMappedType(t *Type, m *TypeMapper, alias *TypeAlias
 		if s.flags&(TypeFlagsAnyOrUnknown|TypeFlagsInstantiableNonPrimitive|TypeFlagsObject|TypeFlagsIntersection) == 0 || s == c.wildcardType || c.isErrorType(s) {
 			return s
 		}
+		if _, ok := c.TSFGPureScalarBrand(s); ok {
+			return s
+		}
 		if d.declaration.NameType == nil {
 			if c.isArrayType(s) || s.flags&TypeFlagsAny != 0 && c.findResolutionCycleStartIndex(typeVariable, TypeSystemPropertyNameResolvedBaseConstraint) < 0 && c.hasArrayOrTypeTypeConstraint(typeVariable) {
 				return c.instantiateMappedArrayType(s, t, prependTypeMapping(typeVariable, s, m))
@@ -25400,12 +25446,54 @@ func (c *Checker) getWidenedLiteralType(t *Type) *Type {
 	case t.flags&TypeFlagsStringLiteral != 0 && isFreshLiteralType(t):
 		return c.stringType
 	case t.flags&TypeFlagsNumberLiteral != 0 && isFreshLiteralType(t):
+		if c.isTsfgUnifiedProgram() {
+			if tsfgIsInt32LiteralType(t) {
+				if sc := c.tsfgScalarTypeByName("i32"); sc != nil {
+					return sc
+				}
+			}
+			if sc := c.tsfgScalarTypeByName("f64"); sc != nil {
+				return sc
+			}
+		}
 		return c.numberType
 	case t.flags&TypeFlagsBigIntLiteral != 0 && isFreshLiteralType(t):
 		return c.bigintType
 	case t.flags&TypeFlagsBooleanLiteral != 0 && isFreshLiteralType(t):
 		return c.booleanType
 	case t.flags&TypeFlagsUnion != 0:
+		if c.isTsfgUnifiedProgram() {
+			var singleBrand string
+			ambiguous := false
+			for _, arm := range t.Types() {
+				if arm == nil || arm.flags&(TypeFlagsNull|TypeFlagsUndefined|TypeFlagsNever) != 0 {
+					continue
+				}
+				if arm.flags&TypeFlagsNumberLiteral != 0 && isFreshLiteralType(arm) {
+					continue
+				}
+				if b, ok := c.TSFGPureScalarBrand(arm); ok {
+					if singleBrand != "" && singleBrand != b {
+						ambiguous = true
+						break
+					}
+					singleBrand = b
+				} else if arm.flags&(TypeFlagsNumber|TypeFlagsNumberLiteral) != 0 {
+					ambiguous = true
+					break
+				}
+			}
+			if !ambiguous && singleBrand != "" {
+				if sc := c.tsfgScalarTypeByName(singleBrand); sc != nil {
+					return c.mapType(t, func(arm *Type) *Type {
+						if arm.flags&TypeFlagsNumberLiteral != 0 && isFreshLiteralType(arm) && c.TSFGLiteralFitsScalar(arm, sc) {
+							return sc
+						}
+						return c.getWidenedLiteralType(arm)
+					})
+				}
+			}
+		}
 		return c.mapType(t, c.getWidenedLiteralType)
 	}
 	return t
@@ -25422,6 +25510,17 @@ func (c *Checker) getWidenedUniqueESSymbolType(t *Type) *Type {
 }
 
 func (c *Checker) getWidenedLiteralLikeTypeForContextualType(t *Type, contextualType *Type) *Type {
+	if c.isTsfgUnifiedProgram() && t != nil && t.flags&TypeFlagsNumberLiteral != 0 && contextualType != nil {
+		if sc := c.tsfgExtractSinglePureScalar(contextualType); sc != nil {
+			if c.TSFGLiteralFitsScalar(t, sc) {
+				return sc
+			}
+			return c.getRegularTypeOfLiteralType(t)
+		}
+		if c.tsfgHasPureScalarArm(contextualType) {
+			return c.getRegularTypeOfLiteralType(t)
+		}
+	}
 	if !c.isLiteralOfContextualType(t, contextualType) {
 		t = c.getWidenedUniqueESSymbolType(c.getWidenedLiteralType(t))
 	}

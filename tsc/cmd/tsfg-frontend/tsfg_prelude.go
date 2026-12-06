@@ -1,0 +1,469 @@
+// SPDX-License-Identifier: Apache-2.0
+// Official tsfg Standard Prelude & Fixed-Width Type Classification for Go TypeScript 7.0.2 Frontend.
+package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+const tsfgUnifiedPreludePath = "/stdlib/tsfg.d.ts"
+
+var tsfgUnifiedPreludeDts = tsfgUnifiedPreludeBaseDts
+
+const tsfgUnifiedPreludeBaseDts = `// SPDX-License-Identifier: MIT
+// Official tsfg Core Prelude (TypeScript 7.0.2 Go Frontend).
+
+declare const __tsfgFunctionBrand: unique symbol;
+interface Object {}
+interface Function {
+  readonly [__tsfgFunctionBrand]: true;
+}
+interface CallableFunction extends Function {}
+interface NewableFunction extends Function {}
+interface IArguments {}
+interface RegExp {}
+interface Symbol {}
+interface PropertyKey {}
+
+interface IteratorYieldResult<TYield> {
+  done?: false;
+  value: TYield;
+}
+interface IteratorReturnResult<TReturn> {
+  done: true;
+  value: TReturn;
+}
+type IteratorResult<T, TReturn = unknown> = IteratorYieldResult<T> | IteratorReturnResult<TReturn>;
+interface Iterator<T, TReturn = unknown, TNext = unknown> {
+  next(...args: [] | [TNext]): IteratorResult<T, TReturn>;
+}
+interface Iterable<T, TReturn = unknown, TNext = unknown> {
+  [Symbol.iterator](): Iterator<T, TReturn, TNext>;
+}
+interface IterableIterator<T, TReturn = unknown, TNext = unknown> extends Iterator<T, TReturn, TNext> {
+  [Symbol.iterator](): IterableIterator<T, TReturn, TNext>;
+}
+interface SymbolConstructor {
+  readonly iterator: unique symbol;
+}
+declare const Symbol: SymbolConstructor;
+
+declare const __tsfgScalarBrand: unique symbol;
+type i8 = number & { readonly [__tsfgScalarBrand]: "i8" };
+type i16 = number & { readonly [__tsfgScalarBrand]: "i16" };
+type i32 = number & { readonly [__tsfgScalarBrand]: "i32" };
+type i64 = number & { readonly [__tsfgScalarBrand]: "i64" };
+type isize = number & { readonly [__tsfgScalarBrand]: "isize" };
+type u8 = number & { readonly [__tsfgScalarBrand]: "u8" };
+type u16 = number & { readonly [__tsfgScalarBrand]: "u16" };
+type u32 = number & { readonly [__tsfgScalarBrand]: "u32" };
+type u64 = number & { readonly [__tsfgScalarBrand]: "u64" };
+type usize = number & { readonly [__tsfgScalarBrand]: "usize" };
+type f16 = number & { readonly [__tsfgScalarBrand]: "f16" };
+type f32 = number & { readonly [__tsfgScalarBrand]: "f32" };
+type f64 = number & { readonly [__tsfgScalarBrand]: "f64" };
+type bool = boolean;
+
+interface Number {
+  toString(radix?: i32): string;
+  toFixed(fractionDigits?: i32): string;
+}
+interface Boolean {
+  toString(): string;
+}
+interface String {
+  readonly length: i32;
+  readonly [index: number]: string;
+  charCodeAt(index: i32): i32;
+  slice(start?: i32, end?: i32): string;
+  substring(start: i32, end?: i32): string;
+  indexOf(searchString: string, position?: i32): i32;
+  lastIndexOf(searchString: string, position?: i32): i32;
+  startsWith(searchString: string, position?: i32): boolean;
+  endsWith(searchString: string, endPosition?: i32): boolean;
+  includes(searchString: string, position?: i32): boolean;
+  repeat(count: i32): string;
+  trim(): string;
+  toUpperCase(): string;
+  toLowerCase(): string;
+  concat(...strings: string[]): string;
+}
+
+interface StringView {
+  readonly byteLength: u32;
+  byteAt(index: u32): u8;
+}
+declare function stringView(s: string): StringView;
+declare function stringViewLossy(s: string): StringView;
+declare function stringFromUtf8(v: StringView): string;
+
+interface ReadonlyArray<T> {
+  readonly length: u32;
+  readonly [n: number]: T;
+  slice(start?: i32, end?: i32): T[];
+  concat(...items: (T | ReadonlyArray<T>)[]): T[];
+  indexOf(searchElement: T, fromIndex?: i32): i32;
+  includes(searchElement: T, fromIndex?: i32): boolean;
+  map<U>(callbackfn: (value: T, index: i32) => U): U[];
+  filter(predicate: (value: T, index: i32) => boolean): T[];
+  reduce<U>(callbackfn: (acc: U, value: T, index: i32) => U, initialValue: U): U;
+  find(predicate: (value: T, index: i32) => boolean): T | undefined;
+  every(predicate: (value: T, index: i32) => boolean): boolean;
+  some(predicate: (value: T, index: i32) => boolean): boolean;
+  forEach(callbackfn: (value: T, index: i32) => void): void;
+  join(separator?: string): string;
+  [Symbol.iterator](): Iterator<T>;
+}
+
+interface Array<T> {
+  length: u32;
+  [n: number]: T;
+  push(...items: T[]): u32;
+  pop(): T | undefined;
+  shift(): T | undefined;
+  slice(start?: i32, end?: i32): T[];
+  concat(...items: (T | ReadonlyArray<T>)[]): T[];
+  reverse(): T[];
+  indexOf(searchElement: T, fromIndex?: i32): i32;
+  includes(searchElement: T, fromIndex?: i32): boolean;
+  map<U>(callbackfn: (value: T, index: i32) => U): U[];
+  filter(predicate: (value: T, index: i32) => boolean): T[];
+  reduce<U>(callbackfn: (acc: U, value: T, index: i32) => U, initialValue: U): U;
+  find(predicate: (value: T, index: i32) => boolean): T | undefined;
+  every(predicate: (value: T, index: i32) => boolean): boolean;
+  some(predicate: (value: T, index: i32) => boolean): boolean;
+  forEach(callbackfn: (value: T, index: i32) => void): void;
+  join(separator?: string): string;
+  readonly __tsfgWritable: true;
+  [Symbol.iterator](): Iterator<T>;
+}
+
+interface ReadSpan<T> {
+  readonly [n: number]: T;
+  readonly length: u32;
+}
+interface Span<T> {
+  [n: number]: T;
+  readonly length: u32;
+  readonly __tsfgWritable: true;
+}
+declare function readSpan<T>(owner: ReadonlyArray<T>, start: u32, length: u32): ReadSpan<T>;
+declare function mutSpan<T>(owner: T[], start: u32, length: u32): Span<T>;
+
+interface Handle<T> {
+  readonly index: u32;
+  readonly generation: u32;
+  readonly __tsfgHandleTarget?: T;
+}
+
+interface ReadonlyMap<K, V> {
+  readonly size: i32;
+  get(key: K): V | undefined;
+  has(key: K): boolean;
+  [Symbol.iterator](): Iterator<[K, V]>;
+}
+declare class Map<K, V> {
+  constructor();
+  readonly size: i32;
+  get(key: K): V | undefined;
+  set(key: K, value: V): Map<K, V>;
+  has(key: K): boolean;
+  delete(key: K): boolean;
+  clear(): void;
+  [Symbol.iterator](): Iterator<[K, V]>;
+}
+
+interface ReadonlySet<T> {
+  readonly size: i32;
+  has(value: T): boolean;
+  [Symbol.iterator](): Iterator<T>;
+}
+declare class Set<T> {
+  constructor();
+  readonly size: i32;
+  add(value: T): Set<T>;
+  has(value: T): boolean;
+  delete(value: T): boolean;
+  clear(): void;
+  [Symbol.iterator](): Iterator<T>;
+}
+
+// Explicit checked range conversions (R01 Section 4.3)
+declare function toI8(v: number): i8;
+declare function toU8(v: number): u8;
+declare function toI16(v: number): i16;
+declare function toU16(v: number): u16;
+declare function toI32(v: number): i32;
+declare function toU32(v: number): u32;
+declare function toI64(v: number): i64;
+declare function toU64(v: number): u64;
+declare function toIsize(v: number): isize;
+declare function toUsize(v: number): usize;
+declare function toF16(v: number): f16;
+declare function toF32(v: number): f32;
+declare function toF64(v: number): f64;
+declare function i8Checked(v: number): i8;
+declare function u8Checked(v: number): u8;
+declare function i16Checked(v: number): i16;
+declare function u16Checked(v: number): u16;
+declare function i32Checked(v: number): i32;
+declare function u32Checked(v: number): u32;
+declare function i64Checked(v: number): i64;
+declare function u64Checked(v: number): u64;
+declare function isizeChecked(v: number): isize;
+declare function usizeChecked(v: number): usize;
+declare function f16Checked(v: number): f16;
+declare function f32Checked(v: number): f32;
+declare function f64Checked(v: number): f64;
+
+// Explicit wrapping integer conversions (R01 Section 4.3)
+declare function wrapI8(v: number): i8;
+declare function wrapU8(v: number): u8;
+declare function wrapI16(v: number): i16;
+declare function wrapU16(v: number): u16;
+declare function wrapI32(v: number): i32;
+declare function wrapU32(v: number): u32;
+declare function wrapI64(v: number): i64;
+declare function wrapU64(v: number): u64;
+declare function wrapIsize(v: number): isize;
+declare function wrapUsize(v: number): usize;
+
+// Explicit equal-width scalar bit reinterpretations (R01 Section 4.3)
+declare function f16ToU16Bits(v: f16): u16;
+declare function u16BitsToF16(v: u16): f16;
+declare function f32ToU32Bits(v: f32): u32;
+declare function u32BitsToF32(v: u32): f32;
+declare function f64ToU64Bits(v: f64): u64;
+declare function u64BitsToF64(v: u64): f64;
+
+declare const Math: {
+  readonly PI: f64;
+  readonly E: f64;
+  readonly SQRT2: f64;
+  readonly LN2: f64;
+  readonly LN10: f64;
+  abs(x: number): number;
+  min(...values: number[]): number;
+  max(...values: number[]): number;
+  floor(x: number): number;
+  ceil(x: number): number;
+  round(x: number): number;
+  trunc(x: number): number;
+  sqrt(x: number): number;
+  pow(x: number, y: number): number;
+  sin(x: number): number;
+  cos(x: number): number;
+  tan(x: number): number;
+  atan2(y: number, x: number): number;
+  log(x: number): number;
+  exp(x: number): number;
+  imul(a: number, b: number): i32;
+  clz32(x: number): i32;
+  fround(x: number): f32;
+  sign(x: number): number;
+};
+
+declare const Number: {
+  readonly NaN: f64;
+  readonly POSITIVE_INFINITY: f64;
+  readonly NEGATIVE_INFINITY: f64;
+  readonly MAX_SAFE_INTEGER: f64;
+  readonly MIN_SAFE_INTEGER: f64;
+  isNaN(x: unknown): boolean;
+  isFinite(x: unknown): boolean;
+  isInteger(x: unknown): boolean;
+};
+
+declare const Infinity: f64;
+declare const NaN: f64;
+declare function isNaN(x: number): boolean;
+declare function isFinite(x: number): boolean;
+
+declare const console: {
+  log(...args: unknown[]): void;
+  warn(...args: unknown[]): void;
+  error(...args: unknown[]): void;
+  assert(cond?: boolean, ...args: unknown[]): void;
+};
+
+// ECS Query & Component access markers (R10)
+interface Read<T> { readonly __tsfgEcsRead?: T; }
+interface Write<T> { readonly __tsfgEcsWrite?: T; }
+type DeepReadonly<T> =
+  T extends number | string | boolean | bigint | symbol | void | null | undefined | Handle<unknown> | StringView ? T :
+  T extends (...args: infer A) => infer R ? (...args: A) => DeepReadonly<R> :
+  T extends readonly unknown[] ? { readonly [P in keyof T]: DeepReadonly<T[P]> } :
+  T extends ReadonlyMap<infer K, infer V> ? ReadonlyMap<DeepReadonly<K>, DeepReadonly<V>> :
+  T extends ReadonlySet<infer V> ? ReadonlySet<DeepReadonly<V>> :
+  T extends ReadSpan<infer V> ? ReadSpan<DeepReadonly<V>> :
+  T extends StorageReadBuffer<infer V> ? StorageReadBuffer<DeepReadonly<V>> :
+  { readonly [P in keyof T]: DeepReadonly<T[P]> };
+type UnwrapAccess<A> = A extends Read<infer T> ? DeepReadonly<T> : A extends Write<infer T> ? T : A;
+type QueryRow<T extends readonly unknown[]> = { [K in keyof T]: UnwrapAccess<T[K]> };
+interface Query<T extends readonly unknown[]> {
+  [Symbol.iterator](): Iterator<QueryRow<T>>;
+}
+type Readonly<T> = { readonly [P in keyof T]: T[P] };
+type Partial<T> = { [P in keyof T]?: T[P] };
+type Required<T> = { [P in keyof T]-?: T[P] };
+type Record<K extends string | number, T> = { [P in K]: T };
+type Pick<T, K extends keyof T> = T extends unknown ? { [P in K]: T[P] } : never;
+type Omit<T, K extends string | number> = T extends unknown ? Pick<T, Exclude<keyof T, K>> : never;
+type Exclude<T, U> = T extends U ? never : T;
+type Extract<T, U> = T extends U ? T : never;
+type NonNullable<T> = T & {};
+
+// GPU Compute Kernel resource views (R11)
+interface StorageReadBuffer<T> {
+  readonly [index: number]: T;
+  readonly length: u32;
+}
+interface StorageBuffer<T> {
+  [index: number]: T;
+  readonly length: u32;
+  readonly __tsfgWritable: true;
+}
+interface UniformBuffer<T> {
+  readonly value: T;
+}
+
+// Minimal Promise surface so async/await parses & typechecks cleanly before tsfg's kernel/async legality errors fire
+interface PromiseLike<T> {
+  then<TResult1 = T, TResult2 = never>(
+    onfulfilled?: ((value: T) => TResult1 | PromiseLike<TResult1>) | undefined | null,
+    onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | undefined | null
+  ): PromiseLike<TResult1 | TResult2>;
+}
+interface Promise<T> {
+  then<TResult1 = T, TResult2 = never>(
+    onfulfilled?: ((value: T) => TResult1 | PromiseLike<TResult1>) | undefined | null,
+    onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | undefined | null
+  ): Promise<TResult1 | TResult2>;
+}
+declare function gpuGlobalInvocationIdX(): u32;
+declare function gpuGlobalInvocationIdY(): u32;
+declare function gpuGlobalInvocationIdZ(): u32;
+
+// Compile-time Markers (R01 Section 2.4, R04, R10, R11)
+interface ClassDecoratorContext<C = unknown> {
+  readonly kind: "class";
+  readonly name: string | undefined;
+  addInitializer(initializer: (this: C) => void): void;
+}
+declare function value<C>(target: C, context?: ClassDecoratorContext<C>): void;
+declare function tsfgValue<C>(target: C, context?: ClassDecoratorContext<C>): void;
+declare function component<C>(target: C, context?: ClassDecoratorContext<C>): void;
+declare function tsfgComponent<C>(target: C, context?: ClassDecoratorContext<C>): void;
+declare function abi(target: unknown, context?: unknown): void;
+declare function system(target: unknown, context?: unknown): void;
+declare function gpu_kernel(optionsOrTarget?: unknown, context?: unknown): void;
+declare function gpu_kernel(options: { readonly workgroupSize?: u32 }): (target: unknown, context?: unknown) => void;
+`
+
+var tsfgScalarTypes = map[string]bool{
+	"i8": true, "u8": true,
+	"i16": true, "u16": true,
+	"i32": true, "u32": true,
+	"i64": true, "u64": true,
+	"isize": true, "usize": true,
+	"f16": true, "f32": true, "f64": true,
+	"bool": true,
+}
+
+var tsfgIntScalars = map[string]struct {
+	bits   int
+	signed bool
+}{
+	"i8":    {8, true},
+	"u8":    {8, false},
+	"i16":   {16, true},
+	"u16":   {16, false},
+	"i32":   {32, true},
+	"u32":   {32, false},
+	"i64":   {64, true},
+	"u64":   {64, false},
+	"isize": {64, true},
+	"usize": {64, false},
+}
+
+var tsfgFloatScalars = map[string]bool{
+	"f16": true,
+	"f32": true,
+	"f64": true,
+}
+
+type tsfgConvSpec struct {
+	kind   string // "checked" | "wrap" | "reinterpret"
+	target string
+	source string // optional exact required source scalar (for *_from_* official R03 forms)
+}
+
+var tsfgConversionFuncs = map[string]tsfgConvSpec{
+	"toI8": {kind: "checked", target: "i8"}, "i8Checked": {kind: "checked", target: "i8"},
+	"toU8": {kind: "checked", target: "u8"}, "u8Checked": {kind: "checked", target: "u8"},
+	"toI16": {kind: "checked", target: "i16"}, "i16Checked": {kind: "checked", target: "i16"},
+	"toU16": {kind: "checked", target: "u16"}, "u16Checked": {kind: "checked", target: "u16"},
+	"toI32": {kind: "checked", target: "i32"}, "i32Checked": {kind: "checked", target: "i32"},
+	"toU32": {kind: "checked", target: "u32"}, "u32Checked": {kind: "checked", target: "u32"},
+	"toI64": {kind: "checked", target: "i64"}, "i64Checked": {kind: "checked", target: "i64"},
+	"toU64": {kind: "checked", target: "u64"}, "u64Checked": {kind: "checked", target: "u64"},
+	"toIsize": {kind: "checked", target: "isize"}, "isizeChecked": {kind: "checked", target: "isize"},
+	"toUsize": {kind: "checked", target: "usize"}, "usizeChecked": {kind: "checked", target: "usize"},
+	"toF16": {kind: "checked", target: "f16"}, "f16Checked": {kind: "checked", target: "f16"},
+	"toF32": {kind: "checked", target: "f32"}, "f32Checked": {kind: "checked", target: "f32"},
+	"toF64": {kind: "checked", target: "f64"}, "f64Checked": {kind: "checked", target: "f64"},
+	"wrapI8":    {kind: "wrap", target: "i8"},
+	"wrapU8":    {kind: "wrap", target: "u8"},
+	"wrapI16":   {kind: "wrap", target: "i16"},
+	"wrapU16":   {kind: "wrap", target: "u16"},
+	"wrapI32":   {kind: "wrap", target: "i32"},
+	"wrapU32":   {kind: "wrap", target: "u32"},
+	"wrapI64":   {kind: "wrap", target: "i64"},
+	"wrapU64":   {kind: "wrap", target: "u64"},
+	"wrapIsize": {kind: "wrap", target: "isize"},
+	"wrapUsize": {kind: "wrap", target: "usize"},
+	"f16ToU16Bits": {kind: "reinterpret", target: "u16", source: "f16"},
+	"u16BitsToF16": {kind: "reinterpret", target: "f16", source: "u16"},
+	"f32ToU32Bits": {kind: "reinterpret", target: "u32", source: "f32"},
+	"u32BitsToF32": {kind: "reinterpret", target: "f32", source: "u32"},
+	"f64ToU64Bits": {kind: "reinterpret", target: "u64", source: "f64"},
+	"u64BitsToF64": {kind: "reinterpret", target: "f64", source: "u64"},
+}
+
+func init() {
+	// Register all official R03 checked_<dst>_from_<src>, wrap_<dst>_from_<src>, and equal-width reinterpret_<dst>_from_<src>
+	// conversion families into both tsfgConversionFuncs and tsfgUnifiedPreludeDts.
+	numericTypes := []struct {
+		name  string
+		bits  int
+		isInt bool
+	}{
+		{"i8", 8, true}, {"u8", 8, true},
+		{"i16", 16, true}, {"u16", 16, true}, {"f16", 16, false},
+		{"i32", 32, true}, {"u32", 32, true}, {"f32", 32, false},
+		{"i64", 64, true}, {"u64", 64, true}, {"isize", 64, true}, {"usize", 64, true}, {"f64", 64, false},
+	}
+	var sb strings.Builder
+	sb.WriteString("\n// Official R03 explicit scalar conversion families\n")
+	for _, dst := range numericTypes {
+		for _, src := range numericTypes {
+			chk := fmt.Sprintf("checked_%s_from_%s", dst.name, src.name)
+			tsfgConversionFuncs[chk] = tsfgConvSpec{kind: "checked", target: dst.name, source: src.name}
+			sb.WriteString(fmt.Sprintf("declare function %s(value: %s): %s;\n", chk, src.name, dst.name))
+
+			if dst.isInt && src.isInt {
+				wrp := fmt.Sprintf("wrap_%s_from_%s", dst.name, src.name)
+				tsfgConversionFuncs[wrp] = tsfgConvSpec{kind: "wrap", target: dst.name, source: src.name}
+				sb.WriteString(fmt.Sprintf("declare function %s(value: %s): %s;\n", wrp, src.name, dst.name))
+			}
+
+			if dst.bits == src.bits {
+				rei := fmt.Sprintf("reinterpret_%s_from_%s", dst.name, src.name)
+				tsfgConversionFuncs[rei] = tsfgConvSpec{kind: "reinterpret", target: dst.name, source: src.name}
+				sb.WriteString(fmt.Sprintf("declare function %s(value: %s): %s;\n", rei, src.name, dst.name))
+			}
+		}
+	}
+	tsfgUnifiedPreludeDts = tsfgUnifiedPreludeBaseDts + sb.String()
+}

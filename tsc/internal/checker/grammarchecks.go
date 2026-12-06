@@ -2202,21 +2202,20 @@ func (c *Checker) checkGrammarImportCallExpression(node *ast.Node) bool {
 	return false
 }
 
-// Optional, narrowly scoped owned-system declaration. This is not a general
-// decorator switch and it cannot admit a foreign or shadowing declaration.
+// Optional, narrowly scoped owned-system / tsfg compile-time function markers.
+// This is not a general decorator switch and cannot admit foreign declarations.
 func (c *Checker) isOwnedSystemDecorator(node, decorator *ast.Node) bool {
 	if node.Kind != ast.KindFunctionDeclaration || node.Parent == nil || node.Parent.Kind != ast.KindSourceFile || node.Body() == nil {
 		return false
 	}
-	owner, ok := c.program.(interface{ OwnedSystemDeclaration() *ast.Node })
-	if !ok {
-		return false
-	}
-	declaration := owner.OwnedSystemDeclaration()
-	if declaration == nil {
-		return false
-	}
 	expr := decorator.AsDecorator().Expression
+	if expr.Kind == ast.KindCallExpression {
+		callee := expr.AsCallExpression().Expression
+		if callee == nil || callee.Kind != ast.KindIdentifier || callee.Text() != "gpu_kernel" {
+			return false
+		}
+		expr = callee
+	}
 	if expr.Kind != ast.KindIdentifier && expr.Kind != ast.KindPropertyAccessExpression {
 		return false
 	}
@@ -2227,5 +2226,28 @@ func (c *Checker) isOwnedSystemDecorator(node, decorator *ast.Node) bool {
 	if symbol.Flags&ast.SymbolFlagsAlias != 0 {
 		symbol = c.GetAliasedSymbol(symbol)
 	}
-	return symbol != nil && len(symbol.Declarations) == 1 && symbol.Declarations[0] == declaration
+	if symbol == nil || len(symbol.Declarations) == 0 {
+		return false
+	}
+	if owner, ok := c.program.(interface{ IsOwnedTsfgFunctionDecorator(*ast.Node) bool }); ok {
+		allOwned := true
+		for _, decl := range symbol.Declarations {
+			if !owner.IsOwnedTsfgFunctionDecorator(decl) {
+				allOwned = false
+				break
+			}
+		}
+		if allOwned {
+			return true
+		}
+	}
+	if len(symbol.Declarations) == 1 {
+		decl := symbol.Declarations[0]
+		if owner, ok := c.program.(interface{ OwnedSystemDeclaration() *ast.Node }); ok {
+			if declaration := owner.OwnedSystemDeclaration(); declaration != nil && decl == declaration {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -2217,3 +2217,34 @@ func (p *Program) OwnedSystemDeclaration() *ast.Node {
 	}
 	return found
 }
+
+// TsfgPreludePath returns the owned prelude path when running in tsfg frontend mode,
+// or empty string for ordinary TypeScript compilation.
+func (p *Program) TsfgPreludePath() string {
+	if p == nil {
+		return ""
+	}
+	return p.opts.OwnedSystemDeclarationPath
+}
+
+// IsOwnedTsfgFunctionDecorator returns true if decl is one of the admitted
+// compile-time function markers (`system`, `gpu_kernel`, `abi`) declared inside
+// the program's owned prelude file.
+func (p *Program) IsOwnedTsfgFunctionDecorator(decl *ast.Node) bool {
+	if p.opts.OwnedSystemDeclarationPath == "" || decl == nil {
+		return false
+	}
+	if decl.Kind != ast.KindFunctionDeclaration || decl.Name() == nil {
+		return false
+	}
+	file := p.GetSourceFile(p.opts.OwnedSystemDeclarationPath)
+	if file == nil || ast.GetSourceFileOfNode(decl) != file {
+		return false
+	}
+	switch decl.Name().Text() {
+	case "system", "gpu_kernel", "abi":
+		return true
+	default:
+		return false
+	}
+}
