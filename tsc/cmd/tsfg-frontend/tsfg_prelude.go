@@ -107,6 +107,7 @@ interface ReadonlyArray<T> {
   includes(searchElement: T, fromIndex?: i32): boolean;
   map<U>(callbackfn: (value: T, index: i32) => U): U[];
   filter(predicate: (value: T, index: i32) => boolean): T[];
+  reduce(callbackfn: (acc: T, value: T, index: i32) => T): T;
   reduce<U>(callbackfn: (acc: U, value: T, index: i32) => U, initialValue: U): U;
   find(predicate: (value: T, index: i32) => boolean): T | undefined;
   every(predicate: (value: T, index: i32) => boolean): boolean;
@@ -122,6 +123,7 @@ interface Array<T> {
   push(...items: T[]): u32;
   pop(): T | undefined;
   shift(): T | undefined;
+  unshift(...items: T[]): u32;
   slice(start?: i32, end?: i32): T[];
   concat(...items: (T | ReadonlyArray<T>)[]): T[];
   reverse(): T[];
@@ -129,6 +131,7 @@ interface Array<T> {
   includes(searchElement: T, fromIndex?: i32): boolean;
   map<U>(callbackfn: (value: T, index: i32) => U): U[];
   filter(predicate: (value: T, index: i32) => boolean): T[];
+  reduce(callbackfn: (acc: T, value: T, index: i32) => T): T;
   reduce<U>(callbackfn: (acc: U, value: T, index: i32) => U, initialValue: U): U;
   find(predicate: (value: T, index: i32) => boolean): T | undefined;
   every(predicate: (value: T, index: i32) => boolean): boolean;
