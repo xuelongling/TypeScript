@@ -88,6 +88,7 @@ interface String {
   toUpperCase(): string;
   toLowerCase(): string;
   concat(...strings: string[]): string;
+  split(separator: string): string[];
 }
 
 interface StringView {

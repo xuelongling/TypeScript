@@ -7554,7 +7554,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 							args = append(args, ae)
 						}
 					}
-					return &tsfgHirExpr{Kind: "seq", Type: "void", Args: args, Span: sp}
+					return &tsfgHirExpr{Kind: "seq", Op: "console." + mname, Type: "void", Args: args, Span: sp}
 				}
 			}
 		}
