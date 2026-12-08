@@ -5794,6 +5794,37 @@ func (c *hirCompiler) lowerObjectLiteral(node *ast.Node, expectedType string, sc
 	}
 	_, isPromiseExp := extractPromiseElem(removeNullishUnion(objType))
 	isBuiltinExp := isKnownBuiltinContainer(removeNullishUnion(objType)) || isPromiseExp
+	// Align fresh object literals targeting an interface or struct_lit layout (e.g. `interface O { a: i32; b?: i32; }`)
+	// with the target's exact field order and slot count so omitted optional fields initialize to `undefined`.
+	adoptTargetID := ""
+	if !hasSpread && !isMultiUnionExp && !isRecordExp && !isBuiltinExp && !expHasMethodSlots && len(spreadRecordVals) == 0 && nonNullExp != "" {
+		candID := nonNullExp
+		if baseID := c.readonlyViewBase[candID]; baseID != "" {
+			candID = baseID
+		}
+		if expTD := c.typeByID[candID]; expTD != nil && (expTD.Kind == "interface" || expTD.Kind == "struct_lit") && len(expTD.Fields) > 0 && len(expTD.Methods) == 0 {
+			c.ensureTypePopulated(expTD)
+			allReqPresent := true
+			for _, ef := range expTD.Fields {
+				if !ef.Optional && !explicitKeys[ef.Name] {
+					allReqPresent = false
+					break
+				}
+			}
+			allLitInExp := allReqPresent
+			if allLitInExp {
+				for k := range explicitKeys {
+					if findFieldIndex(expTD, k) < 0 {
+						allLitInExp = false
+						break
+					}
+				}
+			}
+			if allReqPresent && allLitInExp {
+				adoptTargetID = candID
+			}
+		}
+	}
 	if len(spreadRecordVals) > 0 {
 		rvUnion := canonicalUnion(spreadRecordVals)
 		spreadRecType := "Record<string," + rvUnion + ">"
@@ -5825,6 +5856,8 @@ func (c *hirCompiler) lowerObjectLiteral(node *ast.Node, expectedType string, sc
 			}
 			objType = c.internStructLitWithOpenVal(fields, nil, rvUnion)
 		}
+	} else if adoptTargetID != "" {
+		objType = adoptTargetID
 	} else if objType == "" || strings.HasPrefix(objType, "iface:") || isNullishUnion(objType) || isMultiUnionExp || hasSpread || isRecordExp || isBuiltinExp || expHasMethodSlots {
 		if _, recV, isRec := parseTwoGenericTypeArgs(removeNullishUnion(expectedType), "Record"); isRec && recV == "unknown" && !hasSpread {
 			objType = "Record<string,unknown>"
@@ -5891,12 +5924,13 @@ func (c *hirCompiler) lowerDestructuringAssignFromExpr(lhsNode *ast.Node, srcExp
 					continue
 				}
 				elT := resolveIndexedSlotType(valType, i)
-				elemExpr := &tsfgHirExpr{
-					Kind: "elem_get", Type: elT, Receiver: nestedLocal,
-					Args: []*tsfgHirExpr{{Kind: "int_lit", Type: "i32", IntVal: strconv.Itoa(i), Span: nodeHirSpan(sf, el)}},
-					Span: nodeHirSpan(sf, el),
+				unwrappedEl := el
+				for unwrappedEl.Kind == ast.KindParenthesizedExpression {
+					unwrappedEl = unwrappedEl.AsParenthesizedExpression().Expression
 				}
-				assignTarget(el, elemExpr, elT)
+				hasDefault := unwrappedEl.Kind == ast.KindBinaryExpression && unwrappedEl.AsBinaryExpression().OperatorToken.Kind == ast.KindEqualsToken
+				elemExpr, elemT := c.lowerBoundedArrayDestrElem(nestedLocal, valType, i, elT, hasDefault, nodeHirSpan(sf, el))
+				assignTarget(el, elemExpr, elemT)
 			}
 		case ast.KindObjectLiteralExpression:
 			ol := target.AsObjectLiteralExpression()
@@ -7211,6 +7245,16 @@ func (c *hirCompiler) lowerNewExpr(node *ast.Node, expectedType string, scope *h
 	for newCallee != nil && newCallee.Kind == ast.KindParenthesizedExpression {
 		newCallee = newCallee.AsParenthesizedExpression().Expression
 	}
+	if newCallee != nil && newCallee.Kind == ast.KindIdentifier {
+		switch newCallee.Text() {
+		case "Proxy", "Function":
+			return &tsfgHirExpr{Kind: "undef", Type: "never", Span: sp}
+		case "Date", "Promise":
+			if c.isUnshadowedUnsupportedGlobal(newCallee, newCallee.Text()) {
+				return &tsfgHirExpr{Kind: "undef", Type: "never", Span: sp}
+			}
+		}
+	}
 	if newCallee != nil && newCallee.Kind == ast.KindIdentifier && c.isPreludeSymbol(c.resolveSymbol(c.check.GetSymbolAtLocation(newCallee))) {
 		cname := newCallee.Text()
 		if cname == "Map" {
@@ -7284,6 +7328,17 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 		baseFn := c.fnByID[baseCtorID]
 		args := append([]*tsfgHirExpr{{Kind: "this", Type: fb.ownerClass, Span: sp}}, c.lowerCallArgs(ce.Arguments, baseFn, 1, scope, sp)...)
 		return &tsfgHirExpr{Kind: "super_ctor", Type: baseID, Target: baseCtorID, Args: args, Span: sp}
+	}
+
+	// 1b. Dynamic `import(...)` (already diagnosed with r01-forbid-dynamic-import / r01-forbid-js-import)
+	if recvOverride == nil && ce.Expression.Kind == ast.KindImportKeyword {
+		return &tsfgHirExpr{Kind: "undef", Type: "never", Span: sp}
+	}
+
+	// 1c. Calls targeting already-diagnosed prohibited or unsupported JS stdlib globals:
+	// short-circuit to `never` so callers do not emit cascading r01-d-scalar-type noise.
+	if recvOverride == nil && c.isDiagnosedProhibitedOrUnsupportedCallee(ce.Expression) {
+		return &tsfgHirExpr{Kind: "undef", Type: "never", Span: sp}
 	}
 
 	// 2. Direct builtin calls (`readSpan`, `mutSpan`, `stringView`, `stringViewLossy`, `stringFromUtf8`, `toI8..u64BitsToF64`, `checked_*_from_*`, `wrap_*_from_*`, `reinterpret_*_from_*`, `gpuGlobalInvocationId*`, `isNaN`, `isFinite`)
@@ -9515,6 +9570,14 @@ func parseFnSigType(sig string) ([]string, string, bool) {
 func (c *hirCompiler) lowerIndirectCall(callee *tsfgHirExpr, argList *ast.NodeList, optional bool, scope *hirScope, sp tsfgHirSpan, callNode *ast.Node) *tsfgHirExpr {
 	fb := scope.fn
 	baseCallee := removeNullishUnion(callee.Type)
+	if optional && (callee.Type == "null" || callee.Type == "undefined" || callee.Type == "null|undefined" || baseCallee == "never") {
+		return &tsfgHirExpr{
+			Kind: "seq",
+			Type: "undefined",
+			Args: []*tsfgHirExpr{callee, {Kind: "undef", Type: "undefined", Span: sp}},
+			Span: sp,
+		}
+	}
 	sigParams, sigRet, hasSig := parseFnSigType(baseCallee)
 	if !hasSig {
 		if td := c.typeByID[baseCallee]; td != nil {

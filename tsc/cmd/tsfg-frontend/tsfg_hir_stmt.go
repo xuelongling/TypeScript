@@ -3169,6 +3169,9 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 			Kind: "var", Name: name, Type: clExpr.Type, Mutable: true,
 			Captured: b.captured, EnvSlot: b.envSlot, Expr: clExpr, Span: sp,
 		}}
+	case ast.KindWithStatement:
+		// Already diagnosed with r01-forbid-with in validateTsfgProhibitedAST.
+		return nil
 	case ast.KindForInStatement:
 		c.addError("r01-forbid-for-in", "r01-dynamic", "semantic",
 			"`for..in` dynamic key enumeration is forbidden in tsfg; use `for..of` or indexed loops", sf, stmt)
@@ -3309,13 +3312,9 @@ func (c *hirCompiler) lowerDestructuringCore(pat *ast.Node, src *tsfgHirExpr, sr
 				continue
 			}
 			elType := resolveIndexedSlotType(srcType, i)
-			idxExpr := &tsfgHirExpr{
-				Kind: "elem_get", Type: elType, Receiver: src,
-				Args: []*tsfgHirExpr{{Kind: "int_lit", Type: "i32", IntVal: strconv.Itoa(i), Span: nodeHirSpan(sf, el)}},
-				Span: nodeHirSpan(sf, el),
-			}
+			idxExpr, elemType := c.lowerBoundedArrayDestrElem(src, srcType, i, elType, be.Initializer != nil, nodeHirSpan(sf, el))
 			if be.Initializer != nil {
-				idxExpr = c.lowerDefaultOnUndefined(scope.fn, idxExpr, elType, be.Initializer, scope, sf, nodeHirSpan(sf, el))
+				idxExpr = c.lowerDefaultOnUndefined(scope.fn, idxExpr, elemType, be.Initializer, scope, sf, nodeHirSpan(sf, el))
 			}
 			if be.Name().Kind == ast.KindIdentifier {
 				bindDestrLeaf(be.Name(), idxExpr, el)
@@ -3377,6 +3376,40 @@ func (c *hirCompiler) lowerDestructuringCore(pat *ast.Node, src *tsfgHirExpr, sr
 	return out
 }
 
+
+func (c *hirCompiler) lowerBoundedArrayDestrElem(src *tsfgHirExpr, srcType string, i int, elType string, hasDefault bool, elSp tsfgHirSpan) (*tsfgHirExpr, string) {
+	elemExpr := &tsfgHirExpr{
+		Kind: "elem_get", Type: elType, Receiver: src,
+		Args: []*tsfgHirExpr{{Kind: "int_lit", Type: "i32", IntVal: strconv.Itoa(i), Span: elSp}},
+		Span: elSp,
+	}
+	if !hasDefault {
+		return elemExpr, elType
+	}
+	cleanSrc := removeNullishUnion(srcType)
+	allIdx, allStr := allArmsIndexableLength(cleanSrc)
+	var lenExpr *tsfgHirExpr
+	var idxCmp *tsfgHirExpr
+	if allIdx {
+		lenExpr = &tsfgHirExpr{Kind: "arr_op", Op: "length", Type: "u32", Receiver: src, Span: elSp}
+		idxCmp = &tsfgHirExpr{Kind: "int_lit", Type: "u32", IntVal: strconv.Itoa(i), Span: elSp}
+	} else if allStr {
+		lenExpr = &tsfgHirExpr{Kind: "str_op", Op: "length", Type: "i32", Receiver: src, Span: elSp}
+		idxCmp = &tsfgHirExpr{Kind: "int_lit", Type: "i32", IntVal: strconv.Itoa(i), Span: elSp}
+	}
+	if lenExpr == nil {
+		return elemExpr, elType
+	}
+	guardedType := addUndefinedUnion(elType)
+	return &tsfgHirExpr{
+		Kind: "ternary",
+		Type: guardedType,
+		Cond: &tsfgHirExpr{Kind: "binary", Op: "<", Type: "bool", Left: idxCmp, Right: lenExpr, Span: elSp},
+		Then: elemExpr,
+		Else: &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: elSp},
+		Span: elSp,
+	}, guardedType
+}
 
 func (c *hirCompiler) lowerDefaultOnUndefined(fb *hirFnBuild, rawExpr *tsfgHirExpr, elType string, initNode *ast.Node, scope *hirScope, sf *ast.SourceFile, sp tsfgHirSpan) *tsfgHirExpr {
 	resType := removeUndefinedUnion(elType)

@@ -1145,6 +1145,9 @@ func (c *hirCompiler) inferExprHirType(node *ast.Node, scope *hirScope) string {
 			}
 			if calleeT := c.inferExprHirType(ce.Expression, scope); calleeT != "" && calleeT != "unknown" {
 				baseCallee := removeNullishUnion(calleeT)
+				if optCall && (calleeT == "null" || calleeT == "undefined" || calleeT == "null|undefined" || baseCallee == "never") {
+					return "undefined"
+				}
 				if _, retT, ok := parseFnSigType(baseCallee); ok && retT != "" && retT != "unknown" {
 					return wrapCallOpt(retT)
 				}
@@ -1534,6 +1537,9 @@ func (c *hirCompiler) inferExprHirType(node *ast.Node, scope *hirScope) string {
 		} else {
 			if calleeT := c.inferExprHirType(ce.Expression, scope); calleeT != "" && calleeT != "unknown" {
 				baseCallee := removeNullishUnion(calleeT)
+				if optCall && (calleeT == "null" || calleeT == "undefined" || calleeT == "null|undefined" || baseCallee == "never") {
+					return "undefined"
+				}
 				if _, retT, ok := parseFnSigType(baseCallee); ok && retT != "" && retT != "unknown" {
 					return wrapCallOpt(retT)
 				}

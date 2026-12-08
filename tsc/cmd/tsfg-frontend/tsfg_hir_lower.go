@@ -981,7 +981,14 @@ func compileTsfgHirWithProgram(ctx context.Context, prog *compiler.Program, file
 						rootSyntaxBroken = true
 					}
 				}
-				if d.Code() == 2339 && isNullNarrowedOptionalChainDiag(ctx, prog, sf, d) {
+				if d.Code() == 1101 || d.Code() == 2410 || d.Code() == 2712 {
+					continue
+				}
+				if (d.Code() == 2304 || d.Code() == 2307 || d.Code() == 2349 || d.Code() == 2583 || d.Code() == 2585 || d.Code() == 2693) &&
+					isSupersededProhibitedOrStdlibDiag(ctx, prog, sf, d) {
+					continue
+				}
+				if (d.Code() == 2339 || d.Code() == 2349 || d.Code() == 2721 || d.Code() == 2722) && isNullNarrowedOptionalChainDiag(ctx, prog, sf, d) {
 					continue
 				}
 				c.addUpstreamDiag(d, "types")
@@ -1034,6 +1041,8 @@ func compileTsfgHirWithProgram(ctx context.Context, prog *compiler.Program, file
 	// 2b. Validate imported/re-exported/aliased references to prohibited globals (`Reflect`, `Proxy`, `eval`, `Function`)
 	// across `.d.ts` and `.ts` boundaries via official TS 7.0.2 symbol alias resolution.
 	c.validateProhibitedSymbolRefs(orderedNonPrelude)
+	// 2c. Emit deterministic r01-unsupported-stdlib / r01-unsupported-async diagnostics for unshadowed JS stdlib globals.
+	c.validateUnsupportedStdlibRefs(orderedNonPrelude)
 
 	// 3. Index declarations across all user files & pre-scan closure captures by *ast.Symbol identity.
 	c.indexUserDeclarations()
@@ -1298,6 +1307,228 @@ func (c *hirCompiler) isNodeSyntaxClean(sf *ast.SourceFile, node *ast.Node) bool
 	return nodeCleanOfSyntaxDiags(sf, node, synDs)
 }
 
+func isSupersededProhibitedOrStdlibDiag(ctx context.Context, prog *compiler.Program, sf *ast.SourceFile, d *ast.Diagnostic) bool {
+	if prog == nil || sf == nil || d == nil {
+		return false
+	}
+	node := findNodeAtPosition(sf, d.Pos())
+	if node == nil {
+		return false
+	}
+	switch d.Code() {
+	case 2307:
+		// Suppress TS2307 on dynamic `import("./x")` already diagnosed with r01-forbid-dynamic-import / r01-forbid-js-import.
+		for cur := node; cur != nil; cur = cur.Parent {
+			if cur.Kind == ast.KindCallExpression && cur.AsCallExpression().Expression != nil &&
+				unwrapProhibitedCallee(cur.AsCallExpression().Expression).Kind == ast.KindImportKeyword {
+				return true
+			}
+		}
+		return false
+	case 2304, 2583:
+		if node.Kind == ast.KindIdentifier && isValueExprIdentifier(node) {
+			switch node.Text() {
+			case "Reflect", "Proxy", "eval", "Function", "JSON", "Date", "BigInt":
+				return true
+			}
+		}
+		return false
+	case 2693:
+		if node.Kind == ast.KindIdentifier && isValueExprIdentifier(node) {
+			if (node.Text() == "Object" || node.Text() == "Array") && node.Parent != nil && node.Parent.Kind == ast.KindPropertyAccessExpression && node.Parent.AsPropertyAccessExpression().Expression == node {
+				return true
+			}
+		}
+		return false
+	case 2585:
+		if node.Kind == ast.KindIdentifier && isValueExprIdentifier(node) && node.Text() == "Promise" {
+			return true
+		}
+		return false
+	case 2349:
+		if node.Kind == ast.KindIdentifier && node.Text() == "Symbol" && node.Parent != nil && node.Parent.Kind == ast.KindCallExpression && node.Parent.AsCallExpression().Expression == node {
+			chk, rel := prog.GetTypeCheckerForFileExclusive(ctx, sf)
+			defer rel()
+			sym := chk.GetSymbolAtLocation(node)
+			if sym == nil {
+				return true
+			}
+			for _, decl := range sym.Declarations {
+				if decl != nil && isTsfgPreludePath(ast.GetSourceFileOfNode(decl).FileName()) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return false
+}
+
+func (c *hirCompiler) isUnshadowedUnsupportedGlobal(id *ast.Node, name string) bool {
+	if id == nil || id.Kind != ast.KindIdentifier || id.Text() != name {
+		return false
+	}
+	if c == nil || c.check == nil {
+		return false
+	}
+	sym := c.resolveSymbol(c.check.GetSymbolAtLocation(id))
+	return sym == nil || c.isPreludeSymbol(sym)
+}
+
+func (c *hirCompiler) isDiagnosedProhibitedOrUnsupportedCallee(expr *ast.Node) bool {
+	if expr == nil {
+		return false
+	}
+	cal := unwrapProhibitedCallee(expr)
+	if cal == nil {
+		return false
+	}
+	switch cal.Kind {
+	case ast.KindIdentifier:
+		switch cal.Text() {
+		case "eval", "Function", "Proxy", "Reflect":
+			return true
+		case "BigInt", "Symbol":
+			return c.isUnshadowedUnsupportedGlobal(cal, cal.Text())
+		}
+	case ast.KindPropertyAccessExpression:
+		pa := cal.AsPropertyAccessExpression()
+		recv := unwrapProhibitedCallee(pa.Expression)
+		if recv != nil && recv.Kind == ast.KindIdentifier {
+			switch recv.Text() {
+			case "Reflect", "Proxy":
+				return true
+			case "JSON", "Date", "BigInt", "Symbol", "Object", "Array", "Promise":
+				return c.isUnshadowedUnsupportedGlobal(recv, recv.Text())
+			}
+		}
+	}
+	return false
+}
+
+func (c *hirCompiler) validateUnsupportedStdlibRefs(files []*ast.SourceFile) {
+	if c == nil || c.check == nil {
+		return
+	}
+	for _, sf := range files {
+		if sf == nil || isTsfgPreludePath(sf.FileName()) || sf.IsDeclarationFile {
+			continue
+		}
+		var walk func(n *ast.Node) bool
+		walk = func(n *ast.Node) bool {
+			if n == nil || isAmbientNode(n) {
+				return false
+			}
+			switch n.Kind {
+			case ast.KindCallExpression:
+				ce := n.AsCallExpression()
+				cal := unwrapProhibitedCallee(ce.Expression)
+				if cal != nil && cal.Kind == ast.KindIdentifier {
+					if cal.Text() == "BigInt" && c.isUnshadowedUnsupportedGlobal(cal, "BigInt") {
+						c.addError("r01-unsupported-stdlib", "r01-stdlib", "semantic",
+							"JS `BigInt` is not supported in tsfg; use fixed-width i64/u64 scalars", sf, n)
+						return false
+					}
+					if cal.Text() == "Symbol" && c.isUnshadowedUnsupportedGlobal(cal, "Symbol") {
+						c.addError("r01-unsupported-stdlib", "r01-stdlib", "semantic",
+							"JS `Symbol` is not supported in tsfg", sf, n)
+						return false
+					}
+				}
+			case ast.KindNewExpression:
+				ne := n.AsNewExpression()
+				ctor := unwrapProhibitedCallee(ne.Expression)
+				if ctor != nil && ctor.Kind == ast.KindIdentifier {
+					if ctor.Text() == "Date" && c.isUnshadowedUnsupportedGlobal(ctor, "Date") {
+						c.addError("r01-unsupported-stdlib", "r01-stdlib", "semantic",
+							"JS `Date` is not supported in tsfg; pass timestamps explicitly from the host", sf, n)
+						return false
+					}
+					if ctor.Text() == "Promise" && c.isUnshadowedUnsupportedGlobal(ctor, "Promise") {
+						c.addError("r01-unsupported-async", "r01-async", "semantic",
+							"JS `Promise` runtime API is not supported in tsfg", sf, n)
+						return false
+					}
+				}
+			case ast.KindPropertyAccessExpression:
+				pa := n.AsPropertyAccessExpression()
+				recv := unwrapProhibitedCallee(pa.Expression)
+				if recv != nil && recv.Kind == ast.KindIdentifier {
+					propName, _ := safePropNameText(pa.Name())
+					switch recv.Text() {
+					case "JSON":
+						if c.isUnshadowedUnsupportedGlobal(recv, "JSON") {
+							c.addError("r01-unsupported-stdlib", "r01-stdlib", "semantic",
+								fmt.Sprintf("JS `JSON.%s` is not supported in tsfg", propName), sf, n)
+							return false
+						}
+					case "Date":
+						if c.isUnshadowedUnsupportedGlobal(recv, "Date") {
+							c.addError("r01-unsupported-stdlib", "r01-stdlib", "semantic",
+								fmt.Sprintf("JS `Date.%s` is not supported in tsfg; pass timestamps explicitly from the host", propName), sf, n)
+							return false
+						}
+					case "BigInt":
+						if c.isUnshadowedUnsupportedGlobal(recv, "BigInt") {
+							c.addError("r01-unsupported-stdlib", "r01-stdlib", "semantic",
+								fmt.Sprintf("JS `BigInt.%s` is not supported in tsfg; use fixed-width i64/u64 scalars", propName), sf, n)
+							return false
+						}
+					case "Symbol":
+						if c.isUnshadowedUnsupportedGlobal(recv, "Symbol") {
+							c.addError("r01-unsupported-stdlib", "r01-stdlib", "semantic",
+								fmt.Sprintf("JS `Symbol.%s` is not supported in tsfg", propName), sf, n)
+							return false
+						}
+					case "Object":
+						if propName != "setPrototypeOf" && c.isUnshadowedUnsupportedGlobal(recv, "Object") {
+							c.addError("r01-unsupported-stdlib", "r01-stdlib", "semantic",
+								fmt.Sprintf("JS `Object.%s` is not supported in tsfg", propName), sf, n)
+							return false
+						}
+					case "Array":
+						if c.isUnshadowedUnsupportedGlobal(recv, "Array") {
+							c.addError("r01-unsupported-stdlib", "r01-stdlib", "semantic",
+								fmt.Sprintf("JS `Array.%s` is not supported in tsfg", propName), sf, n)
+							return false
+						}
+					case "Promise":
+						if c.isUnshadowedUnsupportedGlobal(recv, "Promise") {
+							c.addError("r01-unsupported-async", "r01-async", "semantic",
+								fmt.Sprintf("JS `Promise.%s` is not supported in tsfg", propName), sf, n)
+							return false
+						}
+					}
+				}
+			case ast.KindIdentifier:
+				if isValueExprIdentifier(n) {
+					nm := n.Text()
+					if nm == "JSON" || nm == "Date" || nm == "BigInt" {
+						alreadyHandled := false
+						if p := n.Parent; p != nil {
+							switch p.Kind {
+							case ast.KindCallExpression:
+								alreadyHandled = p.AsCallExpression().Expression == n && nm == "BigInt"
+							case ast.KindNewExpression:
+								alreadyHandled = p.AsNewExpression().Expression == n && nm == "Date"
+							case ast.KindPropertyAccessExpression:
+								alreadyHandled = p.AsPropertyAccessExpression().Expression == n
+							}
+						}
+						if !alreadyHandled && c.isUnshadowedUnsupportedGlobal(n, nm) {
+							c.addError("r01-unsupported-stdlib", "r01-stdlib", "semantic",
+								fmt.Sprintf("JS global `%s` is not supported in tsfg", nm), sf, n)
+						}
+					}
+				}
+			}
+			n.ForEachChild(walk)
+			return false
+		}
+		sf.AsNode().ForEachChild(walk)
+	}
+}
+
 func isNullNarrowedOptionalChainDiag(ctx context.Context, prog *compiler.Program, sf *ast.SourceFile, d *ast.Diagnostic) bool {
 	if prog == nil || sf == nil || d == nil {
 		return false
@@ -1305,6 +1536,44 @@ func isNullNarrowedOptionalChainDiag(ctx context.Context, prog *compiler.Program
 	node := findNodeAtPosition(sf, d.Pos())
 	if node == nil {
 		return false
+	}
+	if d.Code() == 2349 || d.Code() == 2721 || d.Code() == 2722 {
+		var callNode *ast.Node
+		for cur := node; cur != nil; cur = cur.Parent {
+			if cur.Kind == ast.KindCallExpression {
+				callNode = cur
+				break
+			}
+		}
+		if callNode == nil {
+			return false
+		}
+		ce := callNode.AsCallExpression()
+		if ce.QuestionDotToken == nil && !ast.IsOptionalChain(callNode) {
+			return false
+		}
+		callee := ce.Expression
+		for callee != nil && callee.Kind == ast.KindParenthesizedExpression {
+			callee = callee.AsParenthesizedExpression().Expression
+		}
+		if callee == nil || callee.Kind != ast.KindIdentifier {
+			return false
+		}
+		chk, rel := prog.GetTypeCheckerForFileExclusive(ctx, sf)
+		defer rel()
+		sym := chk.GetSymbolAtLocation(callee)
+		if sym == nil {
+			return false
+		}
+		declT := chk.GetTypeOfSymbol(sym)
+		if declT == nil {
+			return false
+		}
+		nonNullDecl := chk.GetNonNullableType(declT)
+		if nonNullDecl == nil || nonNullDecl.Flags()&checker.TypeFlagsNever != 0 {
+			return false
+		}
+		return len(chk.GetSignaturesOfType(nonNullDecl, checker.SignatureKindCall)) > 0
 	}
 	var paNode *ast.Node
 	for cur := node; cur != nil; cur = cur.Parent {

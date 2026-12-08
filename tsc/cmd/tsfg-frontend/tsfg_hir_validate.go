@@ -591,13 +591,19 @@ func validateTsfgProhibitedAST(file *ast.SourceFile) []tsfgHirDiagnostic {
 			if ce.Expression != nil {
 				callee := unwrapProhibitedCallee(ce.Expression)
 				if callee.Kind == ast.KindImportKeyword {
+					isJsDyn := false
 					if ce.Arguments != nil && len(ce.Arguments.Nodes) > 0 &&
 						(ce.Arguments.Nodes[0].Kind == ast.KindStringLiteral || ce.Arguments.Nodes[0].Kind == ast.KindNoSubstitutionTemplateLiteral) {
 						spec := ce.Arguments.Nodes[0].Text()
 						if isJsFilePath(spec) {
+							isJsDyn = true
 							diags = append(diags, makeHirDiag("r01-forbid-js-import", "r01-forbid-js-import", "module",
 								fmt.Sprintf("JS dynamic import '%s' is forbidden in tsfg", spec), file, ce.Arguments.Nodes[0], 0))
 						}
+					}
+					if !isJsDyn {
+						diags = append(diags, makeHirDiag("r01-forbid-dynamic-import", "r01-dynamic", "module",
+							"dynamic `import(...)` is forbidden in tsfg; use static ES `import` declarations", file, n, 0))
 					}
 				} else if callee.Kind == ast.KindIdentifier && callee.Text() == "eval" {
 					diags = append(diags, makeHirDiag("r01-forbid-eval", "r01-forbid-eval", "semantic",
