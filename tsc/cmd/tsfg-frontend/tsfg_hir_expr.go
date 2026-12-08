@@ -3782,7 +3782,7 @@ func (c *hirCompiler) lowerIdentifierWithSym(sym *ast.Symbol, name string, node 
 			return true
 		}
 		switch n {
-		case "readSpan", "mutSpan", "stringView", "stringViewLossy", "stringFromUtf8",
+		case "readSpan", "mutSpan", "stringView", "stringViewLossy", "stringFromUtf8", "stringViewToString",
 			"gpuGlobalInvocationIdX", "gpuGlobalInvocationIdY", "gpuGlobalInvocationIdZ",
 			"isNaN", "isFinite":
 			return true
@@ -5923,6 +5923,18 @@ func (c *hirCompiler) lowerDestructuringAssignFromExpr(lhsNode *ast.Node, srcExp
 				if el.Kind == ast.KindOmittedExpression {
 					continue
 				}
+				if el.Kind == ast.KindSpreadElement {
+					se := el.AsSpreadElement()
+					restT := resolveArrayRestSliceType(valType, i)
+					fb.effects["alloc"] = true
+					sliceExpr := &tsfgHirExpr{
+						Kind: "arr_op", Op: "slice", Type: restT, Receiver: nestedLocal,
+						Args: []*tsfgHirExpr{{Kind: "int_lit", Type: "i32", IntVal: strconv.Itoa(i), Span: nodeHirSpan(sf, el)}},
+						Span: nodeHirSpan(sf, el),
+					}
+					assignTarget(se.Expression, sliceExpr, restT)
+					continue
+				}
 				elT := resolveIndexedSlotType(valType, i)
 				unwrappedEl := el
 				for unwrappedEl.Kind == ast.KindParenthesizedExpression {
@@ -7280,6 +7292,50 @@ func (c *hirCompiler) lowerNewExpr(node *ast.Node, expectedType string, scope *h
 			}
 			return &tsfgHirExpr{Kind: "set_op", Op: "new", Type: t, Span: sp}
 		}
+		if cname == "Error" {
+			fb.effects["alloc"] = true
+			fb.effects["managed_ref"] = true
+			errTD := c.ensureBuiltinErrorType(c.resolveSymbol(c.check.GetSymbolAtLocation(newCallee)))
+			msgExpr := &tsfgHirExpr{Kind: "str_lit", Type: "string", StrVal: "", Span: sp}
+			if ne.Arguments != nil && len(ne.Arguments.Nodes) > 0 {
+				rawMsg := c.lowerExpr(ne.Arguments.Nodes[0], "string", scope)
+				if removeNullishUnion(rawMsg.Type) != rawMsg.Type {
+					tmpM := fb.allocTemp("errmsg", rawMsg.Type, sp)
+					tmpRef := &tsfgHirExpr{Kind: "local", Type: rawMsg.Type, Name: tmpM, Span: sp}
+					msgExpr = &tsfgHirExpr{
+						Kind: "seq", Type: "string",
+						Args: []*tsfgHirExpr{
+							{Kind: "assign", Type: rawMsg.Type, Op: "=", Left: tmpRef, Right: rawMsg, Span: sp},
+							{
+								Kind: "ternary", Type: "string",
+								Cond: &tsfgHirExpr{
+									Kind: "binary", Op: "===", Type: "bool",
+									Left:  tmpRef,
+									Right: &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp},
+									Span:  sp,
+								},
+								Then: &tsfgHirExpr{Kind: "str_lit", Type: "string", StrVal: "", Span: sp},
+								Else: &tsfgHirExpr{Kind: "cast", Type: "string", Left: tmpRef, Span: sp},
+								Span: sp,
+							},
+						},
+						Span: sp,
+					}
+				} else {
+					c.checkScalarCompat("string", rawMsg.Type, fb.file, ne.Arguments.Nodes[0])
+					msgExpr = rawMsg
+				}
+			}
+			return &tsfgHirExpr{
+				Kind: "object_lit",
+				Type: errTD.ID,
+				Props: []tsfgHirObjProp{
+					{Key: "name", Value: &tsfgHirExpr{Kind: "str_lit", Type: "string", StrVal: "Error", Span: sp}},
+					{Key: "message", Value: msgExpr},
+				},
+				Span: sp,
+			}
+		}
 	}
 
 	classID := c.resolveNewClassID(node, scope)
@@ -7456,7 +7512,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 				}
 				return &tsfgHirExpr{Kind: "string_view", Op: op, Type: "StringView", Left: arg, Span: sp}
 			}
-		case "stringFromUtf8":
+		case "stringFromUtf8", "stringViewToString":
 			if ce.Arguments != nil && len(ce.Arguments.Nodes) == 1 {
 				fb.effects["alloc"] = true
 				arg := c.lowerExpr(ce.Arguments.Nodes[0], "StringView", scope)

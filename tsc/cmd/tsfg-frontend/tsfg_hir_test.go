@@ -1529,7 +1529,7 @@ export function nested(x: i8): i8 {
 			{"interface_implements_decl_mismatch", `interface I { m(x: f32): i8; } export class C implements I { m(x: i32): f64 { return 0.0; } }`, "r01-d-scalar-type"},
 			{"scalar_vs_union_eq_mismatch", `export function f(a: i32, b: f32 | undefined): bool { return a === b; }`, "r01-d-scalar-type"},
 			{"rest_param_rejected", `export function f(...args: i32[]): i32 { return args.length; }`, "r01-unsupported-rest"},
-			{"rest_destructure_rejected", `export function f(xs: i32[]): i32 { const [a, ...rest] = xs; return a + rest.length; }`, "r01-unsupported-rest"},
+			{"rest_destructure_rejected", `export function f(o: { a: i32; b: i32 }): i32 { const { a, ...rest } = o; return a + rest.b; }`, "r01-unsupported-rest"},
 			{"generic_system_rejected", `@component class P { x: f32 = 0; } @system export function s<T>(q: Query<[Write<P>]>): void { for (const [p] of q) { p.x = 1.0; } }`, "r10-kernel-illegal-effect"},
 			{"generic_gpu_rejected", `@gpu_kernel export function g<T>(buf: StorageBuffer<f32>): void { buf[0] = 1.0; }`, "r11-gpu-illegal-effect"},
 			{"generic_abi_rejected", `@abi export function ab<T>(x: T): T { return x; }`, "r04-abi-generic-forbidden"},

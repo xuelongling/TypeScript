@@ -98,6 +98,13 @@ interface StringView {
 declare function stringView(s: string): StringView;
 declare function stringViewLossy(s: string): StringView;
 declare function stringFromUtf8(v: StringView): string;
+declare function stringViewToString(v: StringView): string;
+
+declare class Error {
+  name: string;
+  message: string;
+  constructor(message?: string);
+}
 
 interface ReadonlyArray<T> {
   readonly length: u32;

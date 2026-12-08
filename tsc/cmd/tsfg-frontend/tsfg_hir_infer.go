@@ -61,7 +61,12 @@ func (c *hirCompiler) inferBodyReturnHirType(bodyNode *ast.Node, scope *hirScope
 					continue
 				}
 				be := el.AsBindingElement()
-				if be.Name() == nil || be.DotDotDotToken != nil {
+				if be.Name() == nil {
+					continue
+				}
+				if be.DotDotDotToken != nil {
+					restT := resolveArrayRestSliceType(srcType, i)
+					bindPat(be.Name(), restT, sc)
 					continue
 				}
 				elT := ""
@@ -1032,6 +1037,9 @@ func (c *hirCompiler) inferExprHirType(node *ast.Node, scope *hirScope) string {
 				el := c.resolveTypeNode(ne.TypeArguments.Nodes[0], fb.typeSubst, 0)
 				return "Set<" + el + ">"
 			}
+			if cname == "Error" {
+				return c.ensureBuiltinErrorType(c.resolveSymbol(c.check.GetSymbolAtLocation(ne.Expression))).ID
+			}
 		}
 		if classID := c.resolveNewClassID(node, scope); classID != "" {
 			return classID
@@ -1068,7 +1076,7 @@ func (c *hirCompiler) inferExprHirType(node *ast.Node, scope *hirScope) string {
 					}
 				case "stringView", "stringViewLossy":
 					return "StringView"
-				case "stringFromUtf8":
+				case "stringFromUtf8", "stringViewToString":
 					return "string"
 				case "gpuGlobalInvocationIdX", "gpuGlobalInvocationIdY", "gpuGlobalInvocationIdZ":
 					return "u32"

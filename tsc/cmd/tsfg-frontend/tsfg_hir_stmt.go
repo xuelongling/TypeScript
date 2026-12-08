@@ -1415,7 +1415,14 @@ func (c *hirCompiler) lowerBlockStmts(stmts []*ast.Node, scope *hirScope) []tsfg
 					continue
 				}
 				be := el.AsBindingElement()
-				if be.Name() == nil || be.DotDotDotToken != nil {
+				if be.Name() == nil {
+					continue
+				}
+				if be.DotDotDotToken != nil {
+					restT := resolveArrayRestSliceType(srcType, i)
+					if predeclareAllPat(be.Name(), restT, isMut, declNode) {
+						hasUnresolved = true
+					}
 					continue
 				}
 				elT := resolveIndexedSlotType(srcType, i)
@@ -3303,12 +3310,26 @@ func (c *hirCompiler) lowerDestructuringCore(pat *ast.Node, src *tsfgHirExpr, sr
 				continue
 			}
 			be := el.AsBindingElement()
-			if be.DotDotDotToken != nil {
-				c.addError("r01-unsupported-rest", "r01-destructuring", "lowering",
-					"rest destructuring (...rest) is not supported in tsfg; use .slice()", sf, el)
+			if be.Name() == nil {
 				continue
 			}
-			if be.Name() == nil {
+			if be.DotDotDotToken != nil {
+				elSp := nodeHirSpan(sf, el)
+				restT := resolveArrayRestSliceType(srcType, i)
+				scope.fn.effects["alloc"] = true
+				sliceExpr := &tsfgHirExpr{
+					Kind: "arr_op", Op: "slice", Type: restT, Receiver: src,
+					Args: []*tsfgHirExpr{{Kind: "int_lit", Type: "i32", IntVal: strconv.Itoa(i), Span: elSp}},
+					Span: elSp,
+				}
+				if be.Name().Kind == ast.KindIdentifier {
+					bindDestrLeaf(be.Name(), sliceExpr, el)
+				} else {
+					tmp := scope.fn.freshTemp("destr_rest")
+					scope.declare(nil, tmp, sliceExpr.Type, false)
+					out = append(out, tsfgHirStmt{Kind: "var", Name: tmp, Type: sliceExpr.Type, Expr: sliceExpr, Span: elSp})
+					out = append(out, c.lowerDestructuringCore(be.Name(), &tsfgHirExpr{Kind: "local", Type: sliceExpr.Type, Name: tmp, Span: sp}, sliceExpr.Type, isMut, scope, sf, targetMod)...)
+				}
 				continue
 			}
 			elType := resolveIndexedSlotType(srcType, i)
@@ -3376,6 +3397,26 @@ func (c *hirCompiler) lowerDestructuringCore(pat *ast.Node, src *tsfgHirExpr, sr
 	return out
 }
 
+
+func resolveArrayRestSliceType(srcType string, startIdx int) string {
+	clean := removeNullishUnion(srcType)
+	if tup := parseTupleTypes(clean); len(tup) > 0 {
+		if startIdx >= len(tup) {
+			return "Array<never>"
+		}
+		return "[" + strings.Join(tup[startIdx:], ",") + "]"
+	}
+	if elems := extractIndexableElems(clean); len(elems) > 0 {
+		if len(elems) == 1 {
+			return "Array<" + elems[0] + ">"
+		}
+		return "Array<" + canonicalUnion(elems) + ">"
+	}
+	if clean == "string" {
+		return "Array<string>"
+	}
+	return "Array<unknown>"
+}
 
 func (c *hirCompiler) lowerBoundedArrayDestrElem(src *tsfgHirExpr, srcType string, i int, elType string, hasDefault bool, elSp tsfgHirSpan) (*tsfgHirExpr, string) {
 	elemExpr := &tsfgHirExpr{

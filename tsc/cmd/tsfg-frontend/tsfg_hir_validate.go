@@ -387,8 +387,10 @@ func validateTsfgProhibitedAST(file *ast.SourceFile) []tsfgHirDiagnostic {
 			}
 		case ast.KindBindingElement:
 			if n.AsBindingElement().DotDotDotToken != nil {
-				diags = append(diags, makeHirDiag("r01-unsupported-rest", "r01-destructuring", "lowering",
-					"rest destructuring (...rest) is not supported in tsfg; use explicit slice() or indexing", file, n, 0))
+				if n.Parent == nil || n.Parent.Kind != ast.KindArrayBindingPattern {
+					diags = append(diags, makeHirDiag("r01-unsupported-rest", "r01-destructuring", "lowering",
+						"object rest destructuring (...rest) is not supported in tsfg", file, n, 0))
+				}
 			}
 		case ast.KindArrowFunction:
 			if af := n.AsArrowFunction(); af.TypeParameters != nil && len(af.TypeParameters.Nodes) > 0 {

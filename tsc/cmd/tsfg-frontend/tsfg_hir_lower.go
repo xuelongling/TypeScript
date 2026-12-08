@@ -2367,6 +2367,35 @@ func (c *hirCompiler) emptyObjectTypeID() string {
 	return c.internStructLit(nil)
 }
 
+func (c *hirCompiler) ensureBuiltinErrorType(sym *ast.Symbol) *tsfgHirTypeDecl {
+	const errID = "class:tsfg:Error"
+	if existing, ok := c.typeByID[errID]; ok {
+		if sym != nil {
+			c.typeBySym[sym] = existing
+		}
+		return existing
+	}
+	td := &tsfgHirTypeDecl{
+		ID:            errID,
+		Name:          "Error",
+		Kind:          "class",
+		ModulePath:    tsfgUnifiedPreludePath,
+		NumericTypeID: c.nextTypeID,
+		LayoutHash:    sha256Prefixed("tsfg.layout.v1\x00", "class:tsfg:Error{name:string;message:string}"),
+		Fields: []tsfgHirField{
+			{Name: "name", Type: "string", Index: 0},
+			{Name: "message", Type: "string", Index: 1},
+		},
+	}
+	c.nextTypeID++
+	c.typeByID[errID] = td
+	if sym != nil {
+		c.typeBySym[sym] = td
+	}
+	c.types = append(c.types, td)
+	return td
+}
+
 func isAmbientNode(n *ast.Node) bool {
 	if n == nil {
 		return false
@@ -2964,6 +2993,10 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 			case "Map":
 				if len(typeArgs) == 2 {
 					return "Map<" + typeArgs[0] + "," + typeArgs[1] + ">"
+				}
+			case "Error":
+				if trSym := c.resolveSymbol(c.check.GetSymbolAtLocation(tr.TypeName)); trSym != nil && c.isPreludeSymbol(trSym) {
+					return c.ensureBuiltinErrorType(trSym).ID
 				}
 			case "ReadonlyMap":
 				if len(typeArgs) == 2 {
@@ -7651,6 +7684,8 @@ func (c *hirCompiler) resolveCheckerType(t *checker.Type, checkerSubst map[*chec
 			switch sym.Name {
 			case "StringView":
 				return "StringView"
+			case "Error":
+				return c.ensureBuiltinErrorType(sym).ID
 			case "Function", "CallableFunction", "NewableFunction":
 				return "Function"
 			case "ReadSpan":
