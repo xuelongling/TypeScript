@@ -4210,6 +4210,9 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 		if rhsNode != nil && rhsNode.Kind == ast.KindIdentifier && c.isPreludeBuiltin(rhsNode) {
 			if rhsName := rhsNode.Text(); rhsName == "Map" || rhsName == "Set" {
 				return &tsfgHirExpr{Kind: "instanceof", Type: "bool", Left: lhs, Target: "builtin:" + rhsName, Span: sp}
+			} else if rhsName == "Error" {
+				errTD := c.ensureBuiltinErrorType(c.resolveSymbol(c.check.GetSymbolAtLocation(rhsNode)))
+				return &tsfgHirExpr{Kind: "instanceof", Type: "bool", Left: lhs, Target: errTD.ID, Span: sp}
 			}
 		}
 		c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
@@ -6766,6 +6769,12 @@ func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, s
 		}
 	}
 
+	if baseType == "unknown" {
+		c.addError("r01-unknown-narrowing", "r01-types", "types",
+			fmt.Sprintf("cannot access property '%s' on unnarrowed 'unknown' value; narrow with 'instanceof' or 'typeof' first", prop), fb.file, node)
+		return &tsfgHirExpr{Kind: "undef", Type: "never", Span: sp}
+	}
+
 	fType, fIdx := c.resolveNarrowedMemberField(baseType, prop, pa.Expression, fb.typeSubst, fb.checkerSubst)
 	if fType == "unknown" {
 		fType = c.resolveCheckerType(c.check.GetTypeAtLocation(node), fb.checkerSubst, 0)
@@ -7296,45 +7305,10 @@ func (c *hirCompiler) lowerNewExpr(node *ast.Node, expectedType string, scope *h
 			fb.effects["alloc"] = true
 			fb.effects["managed_ref"] = true
 			errTD := c.ensureBuiltinErrorType(c.resolveSymbol(c.check.GetSymbolAtLocation(newCallee)))
-			msgExpr := &tsfgHirExpr{Kind: "str_lit", Type: "string", StrVal: "", Span: sp}
-			if ne.Arguments != nil && len(ne.Arguments.Nodes) > 0 {
-				rawMsg := c.lowerExpr(ne.Arguments.Nodes[0], "string", scope)
-				if removeNullishUnion(rawMsg.Type) != rawMsg.Type {
-					tmpM := fb.allocTemp("errmsg", rawMsg.Type, sp)
-					tmpRef := &tsfgHirExpr{Kind: "local", Type: rawMsg.Type, Name: tmpM, Span: sp}
-					msgExpr = &tsfgHirExpr{
-						Kind: "seq", Type: "string",
-						Args: []*tsfgHirExpr{
-							{Kind: "assign", Type: rawMsg.Type, Op: "=", Left: tmpRef, Right: rawMsg, Span: sp},
-							{
-								Kind: "ternary", Type: "string",
-								Cond: &tsfgHirExpr{
-									Kind: "binary", Op: "===", Type: "bool",
-									Left:  tmpRef,
-									Right: &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp},
-									Span:  sp,
-								},
-								Then: &tsfgHirExpr{Kind: "str_lit", Type: "string", StrVal: "", Span: sp},
-								Else: &tsfgHirExpr{Kind: "cast", Type: "string", Left: tmpRef, Span: sp},
-								Span: sp,
-							},
-						},
-						Span: sp,
-					}
-				} else {
-					c.checkScalarCompat("string", rawMsg.Type, fb.file, ne.Arguments.Nodes[0])
-					msgExpr = rawMsg
-				}
-			}
-			return &tsfgHirExpr{
-				Kind: "object_lit",
-				Type: errTD.ID,
-				Props: []tsfgHirObjProp{
-					{Key: "name", Value: &tsfgHirExpr{Kind: "str_lit", Type: "string", StrVal: "Error", Span: sp}},
-					{Key: "message", Value: msgExpr},
-				},
-				Span: sp,
-			}
+			ctorFn := c.fnByID[errTD.ConstructorID]
+			fb.directCalls[errTD.ConstructorID] = true
+			args := c.lowerCallArgs(ne.Arguments, ctorFn, 1, scope, sp)
+			return &tsfgHirExpr{Kind: "new", Type: errTD.ID, Target: errTD.ConstructorID, OwnerType: errTD.ID, Args: args, Span: sp}
 		}
 	}
 

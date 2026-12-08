@@ -2369,18 +2369,21 @@ func (c *hirCompiler) emptyObjectTypeID() string {
 
 func (c *hirCompiler) ensureBuiltinErrorType(sym *ast.Symbol) *tsfgHirTypeDecl {
 	const errID = "class:tsfg:Error"
+	const ctorID = "ctor:tsfg:Error"
 	if existing, ok := c.typeByID[errID]; ok {
 		if sym != nil {
 			c.typeBySym[sym] = existing
 		}
 		return existing
 	}
+	sp := tsfgHirSpan{File: tsfgUnifiedPreludePath}
 	td := &tsfgHirTypeDecl{
 		ID:            errID,
 		Name:          "Error",
 		Kind:          "class",
 		ModulePath:    tsfgUnifiedPreludePath,
 		NumericTypeID: c.nextTypeID,
+		ConstructorID: ctorID,
 		LayoutHash:    sha256Prefixed("tsfg.layout.v1\x00", "class:tsfg:Error{name:string;message:string}"),
 		Fields: []tsfgHirField{
 			{Name: "name", Type: "string", Index: 0},
@@ -2393,6 +2396,62 @@ func (c *hirCompiler) ensureBuiltinErrorType(sym *ast.Symbol) *tsfgHirTypeDecl {
 		c.typeBySym[sym] = td
 	}
 	c.types = append(c.types, td)
+	if _, hasCtor := c.fnByID[ctorID]; !hasCtor {
+		msgParam := &tsfgHirExpr{Kind: "local", Type: "string|undefined", Name: "message", Span: sp}
+		msgInit := &tsfgHirExpr{
+			Kind: "ternary", Type: "string",
+			Cond: &tsfgHirExpr{
+				Kind: "binary", Op: "===", Type: "bool",
+				Left:  msgParam,
+				Right: &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp},
+				Span:  sp,
+			},
+			Then: &tsfgHirExpr{Kind: "str_lit", Type: "string", StrVal: "", Span: sp},
+			Else: &tsfgHirExpr{Kind: "cast", Type: "string", Left: msgParam, Span: sp},
+			Span: sp,
+		}
+		ctorFn := &tsfgHirFunction{
+			ID:         ctorID,
+			Name:       "Error#constructor",
+			Kind:       "constructor",
+			ModulePath: tsfgUnifiedPreludePath,
+			OwnerClass: errID,
+			Params: []tsfgHirParam{
+				{Name: "this", Type: errID, Span: sp},
+				{Name: "message", Type: "string|undefined", Span: sp},
+			},
+			ReturnType:        "void",
+			SignatureKey:      "Error#constructor(class:tsfg:Error,string|undefined)->void",
+			SignatureHash:     sha256Prefixed("tsfg.sig.v1\x00", "Error#constructor(class:tsfg:Error,string|undefined)->void"),
+			CaptureLayoutHash: sha256Prefixed("tsfg.capture.v1\x00top-level:0"),
+			Body: []tsfgHirStmt{
+				{
+					Kind: "expr",
+					Expr: &tsfgHirExpr{
+						Kind: "prop_set", Type: "string", Op: "=", Name: "name", OwnerType: errID, FieldIndex: 0,
+						Receiver: &tsfgHirExpr{Kind: "this", Type: errID, Span: sp},
+						Right:    &tsfgHirExpr{Kind: "str_lit", Type: "string", StrVal: "Error", Span: sp},
+						Span:     sp,
+					},
+					Span: sp,
+				},
+				{
+					Kind: "expr",
+					Expr: &tsfgHirExpr{
+						Kind: "prop_set", Type: "string", Op: "=", Name: "message", OwnerType: errID, FieldIndex: 1,
+						Receiver: &tsfgHirExpr{Kind: "this", Type: errID, Span: sp},
+						Right:    msgInit,
+						Span:     sp,
+					},
+					Span: sp,
+				},
+			},
+			Effects: []string{"managed_ref"},
+			Span:    sp,
+		}
+		c.fnByID[ctorID] = ctorFn
+		c.functions = append(c.functions, ctorFn)
+	}
 	return td
 }
 
@@ -9866,6 +9925,12 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 									td.Methods = append(td.Methods, bm)
 								}
 							}
+						}
+					} else if c.isPreludeSymbol(sym) && sym.Name == "Error" {
+						baseTD := c.ensureBuiltinErrorType(sym)
+						td.BaseClass = baseTD.ID
+						for _, bf := range baseTD.Fields {
+							td.Fields = append(td.Fields, bf)
 						}
 					}
 				} else if hc.Token == ast.KindImplementsKeyword {

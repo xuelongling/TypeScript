@@ -5391,8 +5391,17 @@ func (c *hirCompiler) checkAsNonScalarCast(targetType, actual string, sf *ast.So
 			return
 		}
 		if c.isUnsafeScalarDowncast(targetType, actual, 0) {
-			c.addError("r01-d-scalar-type", "r01-conversions", "types",
-				fmt.Sprintf("'as %s' cannot cast '%s' into layout '%s' without matching members", targetType, actual, targetType), sf, node)
+			displayTarget := targetType
+			if tdT := c.typeByID[targetType]; tdT != nil && tdT.Name != "" {
+				displayTarget = tdT.Name
+			}
+			if actual == "unknown" {
+				c.addError("r01-d-scalar-type", "r01-conversions", "types",
+					fmt.Sprintf("'as %s' cannot cast 'unknown' to '%s'; narrow with 'instanceof %s' or a type guard first", displayTarget, displayTarget, displayTarget), sf, node)
+			} else {
+				c.addError("r01-d-scalar-type", "r01-conversions", "types",
+					fmt.Sprintf("'as %s' cannot cast '%s' into layout '%s' without matching members", displayTarget, actual, displayTarget), sf, node)
+			}
 			return
 		}
 		// Valid runtime-checked nominal class downcast (`Base as Sub` or `NonEmptyIface as Impl`):
