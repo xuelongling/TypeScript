@@ -981,6 +981,9 @@ func compileTsfgHirWithProgram(ctx context.Context, prog *compiler.Program, file
 						rootSyntaxBroken = true
 					}
 				}
+				if d.Code() == 2339 && isNullNarrowedOptionalChainDiag(ctx, prog, sf, d) {
+					continue
+				}
 				c.addUpstreamDiag(d, "types")
 			}
 		}
@@ -1293,6 +1296,56 @@ func (c *hirCompiler) isNodeSyntaxClean(sf *ast.SourceFile, node *ast.Node) bool
 		return true
 	}
 	return nodeCleanOfSyntaxDiags(sf, node, synDs)
+}
+
+func isNullNarrowedOptionalChainDiag(ctx context.Context, prog *compiler.Program, sf *ast.SourceFile, d *ast.Diagnostic) bool {
+	if prog == nil || sf == nil || d == nil {
+		return false
+	}
+	node := findNodeAtPosition(sf, d.Pos())
+	if node == nil {
+		return false
+	}
+	var paNode *ast.Node
+	for cur := node; cur != nil; cur = cur.Parent {
+		if cur.Kind == ast.KindPropertyAccessExpression {
+			paNode = cur
+			break
+		}
+	}
+	if paNode == nil {
+		return false
+	}
+	pa := paNode.AsPropertyAccessExpression()
+	if pa.QuestionDotToken == nil && !ast.IsOptionalChain(paNode) {
+		return false
+	}
+	propName, ok := safePropNameText(pa.Name())
+	if !ok || propName == "" {
+		return false
+	}
+	recv := pa.Expression
+	for recv != nil && recv.Kind == ast.KindParenthesizedExpression {
+		recv = recv.AsParenthesizedExpression().Expression
+	}
+	if recv == nil || recv.Kind != ast.KindIdentifier {
+		return false
+	}
+	chk, rel := prog.GetTypeCheckerForFileExclusive(ctx, sf)
+	defer rel()
+	sym := chk.GetSymbolAtLocation(recv)
+	if sym == nil {
+		return false
+	}
+	declT := chk.GetTypeOfSymbol(sym)
+	if declT == nil {
+		return false
+	}
+	nonNullDecl := chk.GetNonNullableType(declT)
+	if nonNullDecl == nil || nonNullDecl.Flags()&checker.TypeFlagsNever != 0 {
+		return false
+	}
+	return chk.GetPropertyOfType(nonNullDecl, propName) != nil
 }
 
 func (c *hirCompiler) addUpstreamDiag(d *ast.Diagnostic, phase string) {

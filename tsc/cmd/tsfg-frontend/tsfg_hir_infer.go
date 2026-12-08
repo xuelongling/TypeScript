@@ -854,6 +854,9 @@ func (c *hirCompiler) inferExprHirType(node *ast.Node, scope *hirScope) string {
 				baseT = removeNullishUnion(baseT)
 			}
 			baseT = c.narrowUnionTypeByCFA(baseT, pa.Expression, fb.typeSubst, fb.checkerSubst)
+			if opt && (baseT == "" || baseT == "never" || baseT == "null" || baseT == "undefined") {
+				return "undefined"
+			}
 			if pname == "length" {
 				allIdx, allStr := allArmsIndexableLength(baseT)
 				if allStr {

@@ -6356,6 +6356,14 @@ func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, s
 		baseType = removeNullishUnion(baseType)
 	}
 	baseType = c.narrowUnionTypeByCFA(baseType, pa.Expression, fb.typeSubst, fb.checkerSubst)
+	if optional && (baseType == "" || baseType == "never" || baseType == "null" || baseType == "undefined") {
+		return &tsfgHirExpr{
+			Kind: "seq",
+			Type: "undefined",
+			Args: []*tsfgHirExpr{recv, {Kind: "undef", Type: "undefined", Span: sp}},
+			Span: sp,
+		}
+	}
 	if recvOverride == nil && c.symMayBeMutatedByInterveningCall(pa.Expression) {
 		if !optional && removeNullishUnion(recv.Type) != recv.Type {
 			c.addError("r01-d-scalar-type", "r01-conversions", "types",
@@ -6932,6 +6940,14 @@ func (c *hirCompiler) lowerElemAccessWithRecv(node *ast.Node, scope *hirScope, s
 		baseType = removeNullishUnion(baseType)
 	}
 	baseType = c.narrowUnionTypeByCFA(baseType, ea.Expression, scope.fn.typeSubst, scope.fn.checkerSubst)
+	if optional && (baseType == "" || baseType == "never" || baseType == "null" || baseType == "undefined") {
+		return &tsfgHirExpr{
+			Kind: "seq",
+			Type: "undefined",
+			Args: []*tsfgHirExpr{recv, {Kind: "undef", Type: "undefined", Span: sp}},
+			Span: sp,
+		}
+	}
 	if recvOverride == nil && !optional && removeNullishUnion(recv.Type) != recv.Type && c.symMayBeMutatedByInterveningCall(ea.Expression) {
 		c.addError("r01-d-scalar-type", "r01-conversions", "types",
 			fmt.Sprintf("cannot index nullable captured/global '%s' after an intervening call; re-check nullability or bind to a local const", recv.Type), sf, node)
