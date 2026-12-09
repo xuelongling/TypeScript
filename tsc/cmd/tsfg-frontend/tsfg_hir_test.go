@@ -5468,8 +5468,8 @@ export function mixUnknownBranch(flag: bool, u: unknown) {
 			{"set_add_unknown_iface", []inputFile{{Path: "/src/bad.ts", Content: `export function f(s: Set<i8>): void { const b: { add(v: unknown): unknown } = s; b.add(1.5 as f32); }`}}, "r01-d-scalar-type"},
 			{"array_map_unknown_cb_iface", []inputFile{{Path: "/src/bad.ts", Content: `export function f(a: i8[]): f32[] { const b: { map(cb: (x: unknown) => f32): f32[] } = a; return b.map((x: unknown): f32 => 1.5 as f32); }`}}, "r01-d-scalar-type"},
 			{"array_unknown_as_map_i8_cb", []inputFile{{Path: "/src/bad.ts", Content: `export function f(a: unknown[]): f32[] { return (a as { map(cb: (x: i8) => f32): f32[] }).map((x: i8): f32 => toF32(x)); }`}}, "r01-d-scalar-type"},
-			{"fake_set_i8_to_set_unknown", []inputFile{{Path: "/src/bad.ts", Content: `class FakeSet { size: i32 = 0; add(v: i8): this { return this; } has(v: i8): bool { return false; } delete(v: i8): bool { return false; } clear(): void {} } export function f(): void { const s: Set<unknown> = new FakeSet(); s.add(1.5 as f32); }`}}, "TS2741"},
-			{"fake_map_i8_to_map_unknown", []inputFile{{Path: "/src/bad.ts", Content: `class FakeMap { size: i32 = 0; get(k: string): i8 | undefined { return undefined; } set(k: string, v: i8): this { return this; } has(k: string): bool { return false; } delete(k: string): bool { return false; } clear(): void {} } export function f(): void { const m: Map<string, unknown> = new FakeMap(); m.set("k", 1.5 as f32); }`}}, "TS2741"},
+			{"fake_set_i8_to_set_unknown", []inputFile{{Path: "/src/bad.ts", Content: `class FakeSet { size: i32 = 0; add(v: i8): this { return this; } has(v: i8): bool { return false; } delete(v: i8): bool { return false; } clear(): void {} } export function f(): void { const s: Set<unknown> = new FakeSet(); s.add(1.5 as f32); }`}}, "TS2739"},
+			{"fake_map_i8_to_map_unknown", []inputFile{{Path: "/src/bad.ts", Content: `class FakeMap { size: i32 = 0; get(k: string): i8 | undefined { return undefined; } set(k: string, v: i8): this { return this; } has(k: string): bool { return false; } delete(k: string): bool { return false; } clear(): void {} } export function f(): void { const m: Map<string, unknown> = new FakeMap(); m.set("k", 1.5 as f32); }`}}, "TS2739"},
 			{"array_mutable_length_unknown", []inputFile{{Path: "/src/bad.ts", Content: `export function f(a: i8[]): void { const b: { length: unknown } = a; b.length = "bad"; }`}}, "r01-d-scalar-type"},
 
 			// HIGH-2: Generic class variance shortcut skipping nested mutable containers & bivariant methods
@@ -5667,12 +5667,12 @@ export function validCovariantGenericMethodReturn(): unknown {
 			{
 				"fake_set_str_to_set_unknown",
 				[]inputFile{{Path: "/src/bad.ts", Content: `class FakeSetStr { readonly size: i32 = 0; add(x: string): Set<string> { return new Set<string>(); } has(x: string): bool { return false; } delete(x: string): bool { return false; } clear(): void {} } export function f(): void { const s: Set<unknown> = new FakeSetStr(); s.add(1 as i8); }`}},
-				"TS2741",
+				"TS2739",
 			},
 			{
 				"fake_map_str_to_map_unknown",
 				[]inputFile{{Path: "/src/bad.ts", Content: `class FakeMapStr { readonly size: i32 = 0; get(k: string): string | undefined { return undefined; } set(k: string, v: string): Map<string, string> { return new Map<string, string>(); } has(k: string): bool { return false; } delete(k: string): bool { return false; } clear(): void {} } export function f(): void { const m: Map<string, unknown> = new FakeMapStr(); m.set("a", 1 as i8); }`}},
-				"TS2741",
+				"TS2739",
 			},
 			{
 				"str_consumer_to_consumer_unknown",

@@ -7812,10 +7812,16 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 				paramTypes = []string{"i32"}
 			case "slice":
 				paramTypes = []string{"i32|undefined", "i32|undefined"}
+			case "charAt":
+				paramTypes = []string{"i32|undefined"}
 			case "substring":
 				paramTypes = []string{"i32", "i32|undefined"}
 			case "indexOf", "lastIndexOf", "startsWith", "endsWith", "includes":
 				paramTypes = []string{"string", "i32|undefined"}
+			case "padStart", "padEnd":
+				paramTypes = []string{"i32", "string|undefined"}
+			case "replace", "replaceAll":
+				paramTypes = []string{"string", "string"}
 			case "concat":
 				variadicType = "string"
 			case "trim", "toUpperCase", "toLowerCase":
@@ -7846,6 +7852,8 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 					hint := argExp
 					if hint == "i32|undefined" {
 						hint = "i32"
+					} else if hint == "string|undefined" {
+						hint = "string"
 					}
 					ae := c.lowerExpr(a, hint, scope)
 					if argExp != "" {
@@ -8000,11 +8008,23 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 						}
 						args = append(args, ae)
 					}
+				case "sort":
+					for i, a := range ce.Arguments.Nodes {
+						argExp := ""
+						if i == 0 {
+							argExp = formatFnSigType([]string{elemType, elemType}, "")
+						}
+						ae := c.lowerExpr(a, argExp, scope)
+						if i == 0 && ae.Type != "undefined" && ae.Kind != "undef" {
+							c.checkScalarCompat(argExp, ae.Type, fb.file, a)
+						}
+						args = append(args, ae)
+					}
 				default:
 					for i, a := range ce.Arguments.Nodes {
 						if a.Kind == ast.KindSpreadElement {
 							argExpr := c.lowerExpr(a, "", scope)
-							if mname == "push" || mname == "unshift" || mname == "concat" {
+							if mname == "push" || mname == "unshift" || mname == "concat" || (mname == "splice" && i >= 2) {
 								for _, se := range spreadElemTypes(argExpr.Type) {
 									if mname == "concat" {
 										for _, part := range splitUnionTopLevel(removeNullishUnion(se)) {
@@ -8030,9 +8050,15 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 						}
 						argExp := ""
 						argHint := ""
-						if mname == "push" || mname == "unshift" {
+						if mname == "push" || mname == "unshift" || (mname == "splice" && i >= 2) {
 							argExp = elemType
 							argHint = elemType
+						} else if mname == "splice" && i == 0 {
+							argExp = "i32"
+							argHint = "i32"
+						} else if mname == "splice" && i == 1 {
+							argExp = "i32|undefined"
+							argHint = "i32"
 						} else if (mname == "includes" || mname == "indexOf") && i == 0 {
 							argExp = elemType
 							argHint = elemType
@@ -8060,7 +8086,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 									checkPushElem(part, a)
 								}
 							}
-						} else if mname == "push" || mname == "unshift" {
+						} else if mname == "push" || mname == "unshift" || (mname == "splice" && i >= 2) {
 							checkPushElem(argExpr.Type, a)
 						} else if argExp != "" {
 							c.checkScalarCompat(argExp, argExpr.Type, fb.file, a)
@@ -8076,7 +8102,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 				retT = "u32"
 			case "pop", "shift", "find":
 				retT = addUndefinedUnion(elemType)
-			case "slice", "concat", "reverse", "filter", "splice":
+			case "slice", "concat", "reverse", "filter", "splice", "sort":
 				fb.effects["alloc"] = true
 				if len(arrArmElems) > 1 {
 					retT = baseType
@@ -8130,7 +8156,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 				return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
 			}
 			switch mname {
-			case "get", "set", "has", "delete", "clear":
+			case "get", "set", "has", "delete", "clear", "keys", "values", "entries":
 			default:
 				c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
 					fmt.Sprintf("unsupported builtin Map method '%s'", mname), fb.file, node)
@@ -8152,6 +8178,15 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 				retT = baseType
 			case "has", "delete":
 				retT = "bool"
+			case "keys":
+				fb.effects["alloc"] = true
+				retT = "Array<" + kType + ">"
+			case "values":
+				fb.effects["alloc"] = true
+				retT = "Array<" + vType + ">"
+			case "entries":
+				fb.effects["alloc"] = true
+				retT = "Array<[" + kType + "," + vType + "]>"
 			}
 			if isOpt {
 				retT = addUndefinedUnion(retT)
@@ -8172,7 +8207,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 				return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
 			}
 			switch mname {
-			case "add", "has", "delete", "clear":
+			case "add", "has", "delete", "clear", "keys", "values", "entries":
 			default:
 				c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
 					fmt.Sprintf("unsupported builtin Set method '%s'", mname), fb.file, node)
@@ -8190,6 +8225,12 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 				retT = baseType
 			case "has", "delete":
 				retT = "bool"
+			case "keys", "values":
+				fb.effects["alloc"] = true
+				retT = "Array<" + elemType + ">"
+			case "entries":
+				fb.effects["alloc"] = true
+				retT = "Array<[" + elemType + "," + elemType + "]>"
 			}
 			if isOpt {
 				retT = addUndefinedUnion(retT)

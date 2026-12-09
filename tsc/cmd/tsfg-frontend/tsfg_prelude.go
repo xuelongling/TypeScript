@@ -75,6 +75,7 @@ interface Boolean {
 interface String {
   readonly length: i32;
   readonly [index: number]: string;
+  charAt(pos?: i32): string;
   charCodeAt(index: i32): i32;
   slice(start?: i32, end?: i32): string;
   substring(start: i32, end?: i32): string;
@@ -84,6 +85,10 @@ interface String {
   endsWith(searchString: string, endPosition?: i32): boolean;
   includes(searchString: string, position?: i32): boolean;
   repeat(count: i32): string;
+  padStart(maxLength: i32, fillString?: string): string;
+  padEnd(maxLength: i32, fillString?: string): string;
+  replace(searchValue: string, replaceValue: string): string;
+  replaceAll(searchValue: string, replaceValue: string): string;
   trim(): string;
   toUpperCase(): string;
   toLowerCase(): string;
@@ -133,8 +138,10 @@ interface Array<T> {
   shift(): T | undefined;
   unshift(...items: T[]): u32;
   slice(start?: i32, end?: i32): T[];
+  splice(start: i32, deleteCount?: i32, ...items: T[]): T[];
   concat(...items: (T | ReadonlyArray<T>)[]): T[];
   reverse(): T[];
+  sort(compareFn?: (a: T, b: T) => number): T[];
   indexOf(searchElement: T, fromIndex?: i32): i32;
   includes(searchElement: T, fromIndex?: i32): boolean;
   map<U>(callbackfn: (value: T, index: i32) => U): U[];
@@ -172,6 +179,9 @@ interface ReadonlyMap<K, V> {
   readonly size: i32;
   get(key: K): V | undefined;
   has(key: K): boolean;
+  keys(): K[];
+  values(): V[];
+  entries(): [K, V][];
   [Symbol.iterator](): Iterator<[K, V]>;
 }
 declare class Map<K, V> {
@@ -182,12 +192,18 @@ declare class Map<K, V> {
   has(key: K): boolean;
   delete(key: K): boolean;
   clear(): void;
+  keys(): K[];
+  values(): V[];
+  entries(): [K, V][];
   [Symbol.iterator](): Iterator<[K, V]>;
 }
 
 interface ReadonlySet<T> {
   readonly size: i32;
   has(value: T): boolean;
+  keys(): T[];
+  values(): T[];
+  entries(): [T, T][];
   [Symbol.iterator](): Iterator<T>;
 }
 declare class Set<T> {
@@ -197,6 +213,9 @@ declare class Set<T> {
   has(value: T): boolean;
   delete(value: T): boolean;
   clear(): void;
+  keys(): T[];
+  values(): T[];
+  entries(): [T, T][];
   [Symbol.iterator](): Iterator<T>;
 }
 
