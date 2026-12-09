@@ -3,6 +3,12 @@
 // Consumed directly by the unified C++ MLIR Core IR (`tsfg-core-ir.exe --tsfg-unified-v1`).
 package main
 
+type inputFile struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+	SHA256  string `json:"sha256,omitempty"`
+}
+
 type tsfgHirRequest struct {
 	RootFile string      `json:"rootFile"`
 	Files    []inputFile `json:"files"`

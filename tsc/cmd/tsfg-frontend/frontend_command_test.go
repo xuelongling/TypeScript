@@ -27,15 +27,32 @@ func (s *frontendCommandUnusedIO) Write([]byte) (int, error) {
 	return 0, errors.New("unexpected output emission")
 }
 
-func TestFrontendCommandRejectsArgvBeforeIO(t *testing.T) {
+func TestFrontendCommandRejectsInvalidAndLegacyArgvBeforeIO(t *testing.T) {
 	t.Parallel()
 	for _, args := range [][]string{
-		{""}, {"unknown"}, {"--"}, {"--help"},
-		{"--generic-package-io-v1=true"}, {"--generic-package-io-v2"},
-		{"--GENERIC-PACKAGE-IO-V1"}, {" --generic-package-io-v1"},
-		{"--generic-package-io-v1 "}, {"--generic-package-io-v1", "extra"},
-		{"extra", "--generic-package-io-v1"},
-		{"--generic-package-io-v1", "--generic-package-io-v1"},
+		nil,
+		{},
+		{""},
+		{"unknown"},
+		{"--"},
+		{"--help"},
+		{"--tsfg-hir-v1", "--serve"},
+		{"--tsfg-lsp-v1", "extra"},
+		{"--array-facts-io-v8"},
+		{"--array-facts-io-v9"},
+		{"--array-facts-io-v10"},
+		{"--array-facts-io-v11"},
+		{"--program-facts-io-v2"},
+		{"--program-facts-io-v3"},
+		{"--exception-facts-io-v1"},
+		{"--exception-facts-io-v2"},
+		{"--nullable-facts-io-v3"},
+		{"--nullable-facts-io-v4"},
+		{"--system-query-facts-io-v6"},
+		{"--module-callable-facts-io-v2"},
+		{"--string-facts-io-v1"},
+		{"--string-facts-io-v2"},
+		{"--generic-package-io-v1"},
 	} {
 		t.Run(strings.Join(args, "/"), func(t *testing.T) {
 			t.Parallel()
@@ -43,80 +60,86 @@ func TestFrontendCommandRejectsArgvBeforeIO(t *testing.T) {
 			cancel()
 			streams := &frontendCommandUnusedIO{}
 			err := runFrontendCommand(ctx, args, streams, streams)
-			if err == nil || err.Error() != "tsfg-frontend accepts one JSON request on stdin" || streams.reads != 0 || streams.writes != 0 {
-				t.Fatalf("argv must fail with unchanged usage before context/input/output: err=%v streams=%+v", err, streams)
+			if err == nil || err.Error() != "tsfg-frontend requires --tsfg-hir-v1 or --tsfg-lsp-v1 [--serve]" || streams.reads != 0 || streams.writes != 0 {
+				t.Fatalf("argv must fail before context/input/output: err=%v streams=%+v", err, streams)
 			}
 		})
 	}
 }
 
-func frontendCommandLegacyInputForTest(t *testing.T, source string) []byte {
-	t.Helper()
+func TestFrontendCommandDispatchesTsfgHirV1(t *testing.T) {
+	t.Parallel()
+	req := tsfgHirRequest{
+		RootFile: "/src/main.ts",
+		Files: []inputFile{
+			{Path: "/src/main.ts", Content: "export function answer(): i32 { return 42; }"},
+		},
+	}
 	var input bytes.Buffer
-	if err := json.NewLegacyEncoder(&input).Encode(scalarRequest(source)); err != nil {
+	if err := json.NewLegacyEncoder(&input).Encode(req); err != nil {
 		t.Fatal(err)
 	}
-	return input.Bytes()
-}
-
-func TestFrontendCommandDefaultPreservesLegacyAnalysis(t *testing.T) {
-	t.Parallel()
-	for _, args := range [][]string{nil, {}} {
-		// The legacy command consumes one JSON value and has no context policy.
-		ctx, cancel := context.WithCancel(t.Context())
-		cancel()
-		input := append(frontendCommandLegacyInputForTest(t, "export function answer(): bool { return true; }"), []byte(" {}")...)
-		var output bytes.Buffer
-		if err := runFrontendCommand(ctx, args, bytes.NewReader(input), &output); err != nil {
-			t.Fatal(err)
-		}
-		var result response
-		if err := json.NewLegacyDecoder(&output).Decode(&result); err != nil {
-			t.Fatal(err)
-		}
-		if result.Status != "ok" || len(result.Diagnostics) != 0 || len(result.Functions) != 1 {
-			t.Fatalf("default command lost real legacy analysis: %+v", result)
-		}
-		fn := result.Functions[0]
-		if fn.Name != "answer" || fn.ReturnType != "bool" || len(fn.Body) != 1 || fn.Body[0].Kind != "return" || fn.Body[0].Expression == nil || fn.Body[0].Expression.Boolean == nil || !*fn.Body[0].Expression.Boolean {
-			t.Fatalf("default command changed owned boolean facts: %+v", fn)
-		}
-	}
-}
-
-func TestFrontendCommandDefaultPreservesLegacyDiagnostics(t *testing.T) {
-	t.Parallel()
-	source := "/* 😀 */ export function answer(): i32 { const v: i32 = true; return v; }"
 	var output bytes.Buffer
-	if err := runFrontendCommand(t.Context(), nil, bytes.NewReader(frontendCommandLegacyInputForTest(t, source)), &output); err != nil {
+	if err := runFrontendCommand(t.Context(), []string{"--tsfg-hir-v1"}, &input, &output); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.HasSuffix(output.Bytes(), []byte("\n")) || bytes.Contains(output.Bytes(), []byte(`"family"`)) {
-		t.Fatal("legacy newline/response envelope changed")
+	var resp tsfgHirResponse
+	if err := json.Unmarshal(output.Bytes(), &resp); err != nil {
+		t.Fatalf("decode HIR output: %v", err)
 	}
-	var result response
-	if err := json.NewLegacyDecoder(&output).Decode(&result); err != nil {
-		t.Fatal(err)
-	}
-	if result.Status != "error" || len(result.Functions) != 0 || len(result.Diagnostics) != 1 {
-		t.Fatalf("default command lost official failure: %+v", result)
-	}
-	d := result.Diagnostics[0]
-	if d.UpstreamCode != 2322 || d.Code != "r01-d-scalar-type" || d.File != "/src/main.ts" || d.Primary.SourceID != d.File || sourceText(t, source, d.Range) != "v" {
-		t.Fatalf("default command changed diagnostic identity or source range: %+v", d)
+	if resp.Status != "ok" || len(resp.Diagnostics) != 0 || resp.Program == nil || len(resp.Program.Functions) == 0 {
+		t.Fatalf("unexpected HIR response: status=%s diags=%+v prog=%v", resp.Status, resp.Diagnostics, resp.Program != nil)
 	}
 }
 
-func TestFrontendCommandDefaultPreservesLegacyDecodeError(t *testing.T) {
+func TestFrontendCommandDispatchesTsfgLspV1(t *testing.T) {
 	t.Parallel()
-	var output bytes.Buffer
-	err := runFrontendCommand(t.Context(), nil, strings.NewReader(`{"unexpected":true}`), &output)
-	if err == nil || err.Error() != `json: unknown field "unexpected"` || output.Len() != 0 {
-		t.Fatalf("default command changed legacy decode failure: err=%v output=%q", err, output.String())
+	req := tsfgLspRequest{
+		Action: "diagnostics",
+		File:   "/src/main.ts",
+		Files: map[string]string{
+			"/src/main.ts": "export function ok(): i32 { return 1; }",
+		},
 	}
-	input := genericIOCanonicalForTest(t, genericIOExportInputForTest())
-	err = runFrontendCommand(t.Context(), nil, bytes.NewReader(input), &output)
-	if err == nil || !strings.Contains(err.Error(), "unknown field") || output.Len() != 0 {
-		t.Fatalf("default command unexpectedly auto-selected package mode: err=%v output=%q", err, output.String())
+	var input bytes.Buffer
+	if err := json.NewLegacyEncoder(&input).Encode(req); err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	if err := runFrontendCommand(t.Context(), []string{"--tsfg-lsp-v1"}, &input, &output); err != nil {
+		t.Fatal(err)
+	}
+	var resp tsfgLspResponse
+	if err := json.Unmarshal(output.Bytes(), &resp); err != nil {
+		t.Fatalf("decode LSP output: %v", err)
+	}
+	if resp.Status != "ok" || len(resp.Diagnostics) != 0 {
+		t.Fatalf("unexpected LSP response: %+v", resp)
+	}
+}
+
+func TestFrontendCommandDispatchesTsfgLspV1Serve(t *testing.T) {
+	t.Parallel()
+	req := tsfgLspRequest{
+		Action: "diagnostics",
+		File:   "/src/main.ts",
+		Files: map[string]string{
+			"/src/main.ts": "export function ok(): i32 { return 1; }",
+		},
+	}
+	var input bytes.Buffer
+	if err := json.NewLegacyEncoder(&input).Encode(req); err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	if err := runFrontendCommand(t.Context(), []string{"--tsfg-lsp-v1", "--serve"}, &input, &output); err != nil {
+		t.Fatal(err)
+	}
+	var resp tsfgLspResponse
+	if err := json.Unmarshal(bytes.TrimSpace(output.Bytes()), &resp); err != nil {
+		t.Fatalf("decode LSP serve output: %v", err)
+	}
+	if resp.Status != "ok" || len(resp.Diagnostics) != 0 {
+		t.Fatalf("unexpected LSP serve response: %+v", resp)
 	}
 }
