@@ -49,4 +49,4 @@ cmd/tsfg-frontend
 2. **Single source of truth for type parsing**: All union splitting, generic unwrapping, tuple/fn-signature parsing, span detection, and display normalization flow through `internal/tsfg/types`.
 3. **Thin CLI boundary**: `tsc/cmd/tsfg-frontend/` holds no compiler or LSP logic—only flag dispatch (`native.go`, `frontend_command.go`) and integration tests (`hir_core_test.go`, `frontend_command_test.go`, `regressions_*_test.go`).
 4. **File-size cap**: All production and test `.go` files under `tsc/cmd/tsfg-frontend/` and `tsc/internal/tsfg/` remain `<= 1,500` LOC.
-5. **Minimal upstream diff**: Upstream `tsc/internal/**` remains untouched outside `tsc/internal/checker/tsfg_instantiation.go` and its narrow hooks in `checker.go`.
+5. **Minimal upstream diff**: Upstream `tsc/internal/**` remains untouched outside `tsc/internal/checker/tsfg_instantiation.go`, its narrow hooks in `tsc/internal/checker/checker.go`, and the narrow `IsOwnedTsfgFunctionDecorator` / `TsfgPreludePath` prelude hooks in `tsc/internal/compiler/program.go`.

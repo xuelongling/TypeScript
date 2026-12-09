@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/microsoft/typescript-go/internal/ast"
@@ -71,18 +72,55 @@ func isMapOrSetType(ty string) bool {
 	return false
 }
 
-// isValueStructType reports whether ty is a non-primitive @value or @component struct type.
-func (c *hirCompiler) isValueStructType(ty string) bool {
+// canonicalValueStructID returns the underlying @value/@component TypeDecl ID for ty, or "".
+func (c *hirCompiler) canonicalValueStructID(ty string) string {
 	if ty == "" {
-		return false
+		return ""
+	}
+	if base := c.readonlyViewBase[ty]; base != "" && base != ty {
+		return c.canonicalValueStructID(base)
 	}
 	clean := strings.TrimPrefix(strings.TrimPrefix(ty, "ro:deep:"), "ro:")
 	if td := c.typeByID[clean]; td != nil {
-		return td.Kind == "value" || td.Kind == "component"
+		if td.Kind == "value" || td.Kind == "component" {
+			return td.ID
+		}
+		return ""
 	}
-	if base := c.readonlyViewBase[clean]; base != "" {
-		if td := c.typeByID[base]; td != nil {
-			return td.Kind == "value" || td.Kind == "component"
+	if base := c.readonlyViewBase[clean]; base != "" && base != clean {
+		return c.canonicalValueStructID(base)
+	}
+	return ""
+}
+
+// isValueStructType reports whether ty is a non-primitive @value or @component struct type.
+func (c *hirCompiler) isValueStructType(ty string) bool {
+	return c.canonicalValueStructID(ty) != ""
+}
+
+// requiresValueBox reports whether passing, returning, casting, or storing a
+// @value/@component struct expression of type srcTy into a target of type
+// targetTy requires heap boxing (value_box).
+func (c *hirCompiler) requiresValueBox(srcTy, targetTy string) bool {
+	srcID := c.canonicalValueStructID(srcTy)
+	if srcID == "" {
+		return false
+	}
+	if targetTy == "" || targetTy == "void" || targetTy == "never" {
+		return false
+	}
+	if dstID := c.canonicalValueStructID(targetTy); dstID != "" {
+		return dstID != srcID
+	}
+	if c.isManagedHeapRefType(targetTy) {
+		return true
+	}
+	parts := types.SplitUnionTopLevel(targetTy)
+	if len(parts) > 1 {
+		for _, p := range parts {
+			if c.canonicalValueStructID(p) != srcID {
+				return true
+			}
 		}
 	}
 	return false
@@ -93,6 +131,9 @@ func (c *hirCompiler) isManagedHeapRefType(ty string) bool {
 	if ty == "" || ty == "void" || ty == "never" || ty == "null" || ty == "undefined" ||
 		ty == "bool" || ty == "boolean" || ty == "StringView" || prelude.ScalarTypes[ty] {
 		return false
+	}
+	if base := c.readonlyViewBase[ty]; base != "" && base != ty {
+		return c.isManagedHeapRefType(base)
 	}
 	parts := types.SplitUnionTopLevel(ty)
 	if len(parts) > 1 {
@@ -122,7 +163,7 @@ func (c *hirCompiler) isManagedHeapRefType(ty string) bool {
 	if _, _, ok := types.ParseFnSigType(clean); ok {
 		return true
 	}
-	if base := c.readonlyViewBase[clean]; base != "" {
+	if base := c.readonlyViewBase[clean]; base != "" && base != clean {
 		clean = base
 	}
 	if td := c.typeByID[clean]; td != nil {
@@ -131,19 +172,37 @@ func (c *hirCompiler) isManagedHeapRefType(ty string) bool {
 	return !c.isValuePlaneType(clean)
 }
 
-func (c *hirCompiler) resolveFieldTypeOnReceiver(recvType, fieldName string) string {
+func (c *hirCompiler) resolveFieldTypesOnReceiver(recvType, fieldName string) []string {
 	if recvType == "" || fieldName == "" {
-		return ""
+		return nil
 	}
+	var out []string
 	for _, arm := range types.SplitUnionTopLevel(types.RemoveNullishUnion(recvType)) {
-		clean := strings.TrimPrefix(strings.TrimPrefix(arm, "ro:deep:"), "ro:")
-		if base := c.readonlyViewBase[clean]; base != "" {
+		clean := arm
+		if base := c.readonlyViewBase[clean]; base != "" && base != clean {
 			clean = base
 		}
+		clean = strings.TrimPrefix(strings.TrimPrefix(clean, "ro:deep:"), "ro:")
+		if base := c.readonlyViewBase[clean]; base != "" && base != clean {
+			clean = base
+		}
+		foundField := false
 		for td := c.typeByID[clean]; td != nil; {
 			for _, f := range td.Fields {
 				if f.Name == fieldName {
-					return f.Type
+					out = append(out, f.Type)
+					foundField = true
+					break
+				}
+			}
+			if foundField {
+				break
+			}
+			if setter := c.findMethod(td, fieldName, "setter"); setter != nil {
+				if ps, _ := c.resolveMethodSlotSig(*setter); len(ps) > 0 && ps[0] != "" {
+					out = append(out, ps[0])
+					foundField = true
+					break
 				}
 			}
 			if td.BaseClass == "" {
@@ -152,33 +211,271 @@ func (c *hirCompiler) resolveFieldTypeOnReceiver(recvType, fieldName string) str
 			td = c.typeByID[td.BaseClass]
 		}
 	}
-	return ""
+	return out
 }
 
-func (c *hirCompiler) resolveContainerElemType(recvType string) string {
+func (c *hirCompiler) resolveContainerElemTypes(recvType string, idxExpr *schema.Expr) []string {
 	if recvType == "" {
-		return ""
+		return nil
 	}
+	constIdx := -1
+	hasConstIdx := false
+	for idxExpr != nil && idxExpr.Kind == "cast" {
+		idxExpr = idxExpr.Left
+	}
+	if idxExpr != nil && idxExpr.Kind == "int_lit" {
+		if n, err := strconv.Atoi(idxExpr.IntVal); err == nil {
+			constIdx = n
+			hasConstIdx = true
+		}
+	}
+	var out []string
 	for _, arm := range types.SplitUnionTopLevel(types.RemoveNullishUnion(recvType)) {
-		clean := strings.TrimPrefix(strings.TrimPrefix(arm, "ro:deep:"), "ro:")
+		clean := arm
+		if base := c.readonlyViewBase[clean]; base != "" && base != clean {
+			clean = base
+		}
+		clean = strings.TrimPrefix(strings.TrimPrefix(clean, "ro:deep:"), "ro:")
 		if el, ok := types.ParseGenericArg(clean, "Array"); ok {
-			return el
+			out = append(out, el)
+			continue
 		}
 		if el, ok := types.ParseGenericArg(clean, "ReadonlyArray"); ok {
-			return el
+			out = append(out, el)
+			continue
 		}
 		if el, ok := types.ParseGenericArg(clean, "Span"); ok {
-			return el
+			out = append(out, el)
+			continue
 		}
 		if el, ok := types.ParseGenericArg(clean, "ReadSpan"); ok {
-			return el
+			out = append(out, el)
+			continue
+		}
+		if tup := types.ParseTupleTypes(clean); len(tup) > 0 {
+			if hasConstIdx && constIdx >= 0 && constIdx < len(tup) {
+				out = append(out, tup[constIdx])
+			} else {
+				out = append(out, tup...)
+			}
 		}
 	}
-	return ""
+	return out
+}
+
+func (c *hirCompiler) buildExternParamTypes() map[string][]string {
+	out := map[string][]string{}
+	for _, ambDecl := range c.ambientFuncDecls {
+		if ambDecl == nil || ambDecl.Kind != ast.KindFunctionDeclaration {
+			continue
+		}
+		fd := ambDecl.AsFunctionDeclaration()
+		if fd.Name() == nil || (fd.TypeParameters != nil && len(fd.TypeParameters.Nodes) > 0) {
+			continue
+		}
+		ambSF := ast.GetSourceFileOfNode(ambDecl)
+		if ambSF == nil {
+			continue
+		}
+		name := fd.Name().Text()
+		if ns := qualifiedDeclPrefix(ambDecl); ns != "" {
+			name = ns + "." + name
+		}
+		ambID := fmt.Sprintf("extern:%s:%s", ambSF.FileName(), name)
+		var pTypes []string
+		for _, p := range schema.RuntimeParamNodes(fd.Parameters) {
+			pd := p.AsParameterDeclaration()
+			pt := ""
+			if pd.Type != nil {
+				pt = c.resolveTypeNode(pd.Type, nil, 0)
+			}
+			if pd.QuestionToken != nil || pd.Initializer != nil {
+				pt = types.AddUndefinedUnion(pt)
+			}
+			pTypes = append(pTypes, pt)
+		}
+		out[ambID] = pTypes
+	}
+	for _, td := range c.types {
+		if td == nil {
+			continue
+		}
+		for _, m := range td.Methods {
+			if strings.HasPrefix(m.FunctionID, "extern:") && len(m.ParamTypes) > 0 {
+				if _, exists := out[m.FunctionID]; !exists {
+					out[m.FunctionID] = m.ParamTypes
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (c *hirCompiler) resolveCallParamTypeLists(e *schema.Expr, externParams map[string][]string) [][]string {
+	if e == nil || len(e.Args) == 0 {
+		return nil
+	}
+	paramsFromFn := func(fn *schema.Function, skipThis bool) []string {
+		if fn == nil {
+			return nil
+		}
+		offset := 0
+		if skipThis && len(fn.Params) > 0 && fn.Params[0].Name == "this" {
+			offset = 1
+		}
+		if offset >= len(fn.Params) {
+			return nil
+		}
+		ps := make([]string, len(fn.Params)-offset)
+		for i := offset; i < len(fn.Params); i++ {
+			ps[i-offset] = fn.Params[i].Type
+		}
+		return ps
+	}
+	var lists [][]string
+	switch e.Kind {
+	case "call":
+		if callee := c.fnByID[e.Target]; callee != nil {
+			if ps := paramsFromFn(callee, false); len(ps) > 0 {
+				lists = append(lists, ps)
+			}
+		} else if ps := externParams[e.Target]; len(ps) > 0 {
+			lists = append(lists, ps)
+		}
+	case "super_ctor":
+		if callee := c.fnByID[e.Target]; callee != nil {
+			if ps := paramsFromFn(callee, false); len(ps) > 0 {
+				lists = append(lists, ps)
+			}
+		}
+	case "new":
+		if callee := c.fnByID[e.Target]; callee != nil {
+			if ps := paramsFromFn(callee, true); len(ps) > 0 {
+				lists = append(lists, ps)
+			}
+		}
+	case "method_call", "super_method":
+		if callee := c.fnByID[e.Target]; callee != nil {
+			if ps := paramsFromFn(callee, true); len(ps) > 0 {
+				lists = append(lists, ps)
+			}
+		} else if ps := externParams[e.Target]; len(ps) > 0 {
+			lists = append(lists, ps)
+		}
+		if len(lists) == 0 {
+			ownerTy := e.OwnerType
+			if ownerTy == "" && e.Receiver != nil {
+				ownerTy = e.Receiver.Type
+			}
+			for _, arm := range types.SplitUnionTopLevel(types.RemoveNullishUnion(ownerTy)) {
+				clean := arm
+				if base := c.readonlyViewBase[clean]; base != "" && base != clean {
+					clean = base
+				}
+				clean = strings.TrimPrefix(strings.TrimPrefix(clean, "ro:deep:"), "ro:")
+				if base := c.readonlyViewBase[clean]; base != "" && base != clean {
+					clean = base
+				}
+				td := c.typeByID[clean]
+				if td == nil {
+					continue
+				}
+				if ms := c.findMethod(td, e.Name, "method"); ms != nil {
+					if ps, _ := c.resolveMethodSlotSig(*ms); len(ps) > 0 {
+						lists = append(lists, ps)
+					}
+					continue
+				}
+				if len(e.Args) == 1 {
+					if ss := c.findMethod(td, e.Name, "setter"); ss != nil {
+						if ps, _ := c.resolveMethodSlotSig(*ss); len(ps) > 0 {
+							lists = append(lists, ps)
+						}
+						continue
+					}
+				}
+				if found, _, _, _, arms, _, _, _ := c.resolveCallableMemberField(td, e.Name); found {
+					for _, armSig := range arms {
+						if len(armSig.Params) > 0 {
+							lists = append(lists, armSig.Params)
+						}
+					}
+				}
+			}
+		}
+	case "call_indirect", "opt_call":
+		if e.Target != "" && e.Receiver == nil {
+			if callee := c.fnByID[e.Target]; callee != nil {
+				if ps := paramsFromFn(callee, false); len(ps) > 0 {
+					lists = append(lists, ps)
+				}
+			} else if ps := externParams[e.Target]; len(ps) > 0 {
+				lists = append(lists, ps)
+			}
+		}
+		if e.Receiver != nil {
+			for _, arm := range types.SplitUnionTopLevel(types.RemoveNullishUnion(e.Receiver.Type)) {
+				if ps, _, ok := types.ParseFnSigType(arm); ok && len(ps) > 0 {
+					lists = append(lists, ps)
+					continue
+				}
+				clean := arm
+				if base := c.readonlyViewBase[clean]; base != "" && base != clean {
+					clean = base
+				}
+				clean = strings.TrimPrefix(strings.TrimPrefix(clean, "ro:deep:"), "ro:")
+				if td := c.typeByID[clean]; td != nil {
+					if cs := c.findMethod(td, "__call__", "call_sig"); cs != nil && len(cs.ParamTypes) > 0 {
+						lists = append(lists, cs.ParamTypes)
+					}
+				}
+			}
+		}
+	}
+	return lists
+}
+
+func (c *hirCompiler) callArgsRequireValueBox(e *schema.Expr, externParams map[string][]string) bool {
+	paramLists := c.resolveCallParamTypeLists(e, externParams)
+	for _, paramTypes := range paramLists {
+		paramIdx := 0
+		for _, arg := range e.Args {
+			if arg == nil {
+				paramIdx++
+				continue
+			}
+			if arg.Kind == "spread" {
+				if sTuple := types.ParseTupleTypes(types.RemoveNullishUnion(arg.Type)); len(sTuple) > 0 {
+					for _, se := range sTuple {
+						if paramIdx < len(paramTypes) && c.requiresValueBox(se, paramTypes[paramIdx]) {
+							return true
+						}
+						paramIdx++
+					}
+				} else if sElems := spreadElemTypes(arg.Type); len(sElems) > 0 {
+					for j := paramIdx; j < len(paramTypes); j++ {
+						for _, se := range sElems {
+							if c.requiresValueBox(se, paramTypes[j]) {
+								return true
+							}
+						}
+					}
+					paramIdx = len(paramTypes)
+				}
+				continue
+			}
+			if paramIdx < len(paramTypes) && c.requiresValueBox(arg.Type, paramTypes[paramIdx]) {
+				return true
+			}
+			paramIdx++
+		}
+	}
+	return false
 }
 
 func (c *hirCompiler) collectDirectGuardEffects() map[string]map[string]directEffectHit {
 	directHits := map[string]map[string]directEffectHit{}
+	externParams := c.buildExternParamTypes()
 	recordHit := func(fnID, tag, reason string, sp, fallback schema.Span) {
 		if sp.File == "" {
 			sp = fallback
@@ -252,11 +549,11 @@ func (c *hirCompiler) collectDirectGuardEffects() map[string]map[string]directEf
 					recordHit(hf.ID, effectHeapAlloc, "for_of_map_set", st.Span, hf.Span)
 				}
 			case "var":
-				if st.Expr != nil && c.isValueStructType(st.Expr.Type) && c.isManagedHeapRefType(st.Type) {
+				if st.Expr != nil && c.requiresValueBox(st.Expr.Type, st.Type) {
 					recordHit(hf.ID, effectHeapAlloc, "value_box", st.Span, hf.Span)
 				}
 			case "return":
-				if st.Expr != nil && c.isValueStructType(st.Expr.Type) && c.isManagedHeapRefType(hf.ReturnType) {
+				if st.Expr != nil && c.requiresValueBox(st.Expr.Type, hf.ReturnType) {
 					recordHit(hf.ID, effectHeapAlloc, "value_box", st.Span, hf.Span)
 				}
 			}
@@ -274,6 +571,9 @@ func (c *hirCompiler) collectDirectGuardEffects() map[string]map[string]directEf
 						reason = "new_error"
 					}
 					recordHit(hf.ID, effectHeapAlloc, reason, e.Span, hf.Span)
+				}
+				if c.callArgsRequireValueBox(e, externParams) {
+					recordHit(hf.ID, effectHeapAlloc, "value_box", e.Span, hf.Span)
 				}
 			case "array_lit":
 				reason := "array_literal"
@@ -312,17 +612,48 @@ func (c *hirCompiler) collectDirectGuardEffects() map[string]map[string]directEf
 				if callee := c.fnByID[e.Target]; callee != nil && len(callee.Captures) > 0 {
 					recordHit(hf.ID, effectHeapAlloc, "alloc_closure", e.Span, hf.Span)
 				}
+				if c.callArgsRequireValueBox(e, externParams) {
+					recordHit(hf.ID, effectHeapAlloc, "value_box", e.Span, hf.Span)
+				}
 			case "method_call", "super_method", "super_ctor":
 				if strings.HasPrefix(e.Target, "extern:") {
 					recordHit(hf.ID, effectHostIO, "host_io", e.Span, hf.Span)
 				}
+				if c.callArgsRequireValueBox(e, externParams) {
+					recordHit(hf.ID, effectHeapAlloc, "value_box", e.Span, hf.Span)
+				}
+			case "call_indirect", "opt_call":
+				if strings.HasPrefix(e.Target, "extern:") {
+					recordHit(hf.ID, effectHostIO, "host_io", e.Span, hf.Span)
+				}
+				if c.callArgsRequireValueBox(e, externParams) {
+					recordHit(hf.ID, effectHeapAlloc, "value_box", e.Span, hf.Span)
+				}
 			case "arr_op":
 				switch e.Op {
-				case "push", "unshift", "splice", "slice", "concat", "map", "filter", "join", "set_length":
+				case "push", "unshift", "splice", "slice", "concat", "map", "filter", "join", "set_length", "sort":
 					recordHit(hf.ID, effectHeapAlloc, "array_"+e.Op, e.Span, hf.Span)
 				case "fill":
-					if len(e.Args) > 0 && e.Args[0] != nil && c.isManagedHeapRefType(e.Args[0].Type) {
-						recordHit(hf.ID, effectGcTouch, "obj_set_ref", e.Span, hf.Span)
+					if len(e.Args) > 0 && e.Args[0] != nil {
+						argTy := e.Args[0].Type
+						boxed := false
+						managedTarget := false
+						if e.Receiver != nil {
+							for _, et := range c.resolveContainerElemTypes(e.Receiver.Type, nil) {
+								if c.requiresValueBox(argTy, et) {
+									boxed = true
+								}
+								if c.isManagedHeapRefType(et) {
+									managedTarget = true
+								}
+							}
+						}
+						if boxed {
+							recordHit(hf.ID, effectHeapAlloc, "value_box", e.Span, hf.Span)
+						}
+						if managedTarget || c.isManagedHeapRefType(argTy) {
+							recordHit(hf.ID, effectGcTouch, "obj_set_ref", e.Span, hf.Span)
+						}
 					}
 				}
 			case "map_op":
@@ -353,33 +684,86 @@ func (c *hirCompiler) collectDirectGuardEffects() map[string]map[string]directEf
 					recordHit(hf.ID, effectHeapAlloc, "string_from_view", e.Span, hf.Span)
 				}
 			case "prop_set":
-				if e.Receiver != nil && !c.isValuePlaneType(e.Receiver.Type) {
-					fieldTy := c.resolveFieldTypeOnReceiver(e.Receiver.Type, e.Name)
+				if e.Receiver != nil {
+					fieldTypes := c.resolveFieldTypesOnReceiver(e.Receiver.Type, e.Name)
+					if len(fieldTypes) == 0 && e.OwnerType != "" {
+						fieldTypes = c.resolveFieldTypesOnReceiver(e.OwnerType, e.Name)
+					}
 					rhsTy := ""
 					if e.Right != nil {
 						rhsTy = e.Right.Type
 					}
-					if c.isManagedHeapRefType(fieldTy) || c.isManagedHeapRefType(rhsTy) {
+					boxed := false
+					managedTarget := false
+					for _, ft := range fieldTypes {
+						if c.requiresValueBox(rhsTy, ft) {
+							boxed = true
+						}
+						if c.isManagedHeapRefType(ft) {
+							managedTarget = true
+						}
+					}
+					if !boxed && len(fieldTypes) == 0 && e.Type != "" && c.requiresValueBox(rhsTy, e.Type) {
+						boxed = true
+					}
+					if boxed {
+						recordHit(hf.ID, effectHeapAlloc, "value_box", e.Span, hf.Span)
+					}
+					if !c.isValuePlaneType(e.Receiver.Type) && (managedTarget || c.isManagedHeapRefType(rhsTy)) {
 						recordHit(hf.ID, effectGcTouch, "obj_set_ref", e.Span, hf.Span)
 					}
 				}
 			case "elem_set":
 				if e.Receiver != nil {
-					elemTy := c.resolveContainerElemType(e.Receiver.Type)
-					rhsTy := ""
-					if e.Right != nil {
-						rhsTy = e.Right.Type
+					var idxExpr *schema.Expr
+					if len(e.Args) >= 1 {
+						idxExpr = e.Args[0]
 					}
-					if c.isManagedHeapRefType(elemTy) || c.isManagedHeapRefType(rhsTy) {
+					rhsExpr := e.Right
+					if rhsExpr == nil && len(e.Args) >= 2 {
+						rhsExpr = e.Args[len(e.Args)-1]
+					}
+					elemTypes := c.resolveContainerElemTypes(e.Receiver.Type, idxExpr)
+					rhsTy := ""
+					if rhsExpr != nil {
+						rhsTy = rhsExpr.Type
+					}
+					boxed := false
+					managedTarget := false
+					for _, et := range elemTypes {
+						if c.requiresValueBox(rhsTy, et) {
+							boxed = true
+						}
+						if c.isManagedHeapRefType(et) {
+							managedTarget = true
+						}
+					}
+					if !boxed && len(elemTypes) == 0 && e.Type != "" && c.requiresValueBox(rhsTy, e.Type) {
+						boxed = true
+					}
+					if boxed {
+						recordHit(hf.ID, effectHeapAlloc, "value_box", e.Span, hf.Span)
+					}
+					if managedTarget || c.isManagedHeapRefType(rhsTy) {
 						recordHit(hf.ID, effectGcTouch, "obj_set_ref", e.Span, hf.Span)
 					}
 				}
 			case "cast":
-				if e.Left != nil && c.isValueStructType(e.Left.Type) && c.isManagedHeapRefType(e.Type) {
+				if e.Left != nil && c.requiresValueBox(e.Left.Type, e.Type) {
 					recordHit(hf.ID, effectHeapAlloc, "value_box", e.Span, hf.Span)
 				}
 			case "assign":
-				if e.Left != nil && e.Right != nil && c.isValueStructType(e.Right.Type) && c.isManagedHeapRefType(e.Left.Type) {
+				if e.Left != nil && e.Right != nil && c.requiresValueBox(e.Right.Type, e.Left.Type) {
+					recordHit(hf.ID, effectHeapAlloc, "value_box", e.Span, hf.Span)
+				}
+			case "ternary":
+				if (e.Then != nil && c.requiresValueBox(e.Then.Type, e.Type)) ||
+					(e.Else != nil && c.requiresValueBox(e.Else.Type, e.Type)) {
+					recordHit(hf.ID, effectHeapAlloc, "value_box", e.Span, hf.Span)
+				}
+			case "nullish":
+				if (e.Left != nil && c.requiresValueBox(e.Left.Type, e.Type)) ||
+					(e.Right != nil && c.requiresValueBox(e.Right.Type, e.Type)) {
 					recordHit(hf.ID, effectHeapAlloc, "value_box", e.Span, hf.Span)
 				}
 			case "seq":

@@ -212,6 +212,10 @@ func TestEffectGuardsAllHiddenAllocSources(t *testing.T) {
 			src:  `@no_alloc export function f(xs: i32[]): u32 { return xs.filter((v: i32): bool => v > (0 as i32)).length; }`,
 		},
 		{
+			name: "array_sort",
+			src:  `@no_alloc export function f(xs: i32[]): u32 { return xs.sort().length; }`,
+		},
+		{
 			name: "new_map",
 			src:  `@no_alloc export function f(): i32 { const m = new Map<i32, i32>(); return m.size; }`,
 		},
@@ -368,6 +372,24 @@ func TestEffectGuardsNoGcAndNoHostIO(t *testing.T) {
 		d, ok := findDiagByCode(resp.Diagnostics, "r03-effect-no-gc")
 		if !ok || !strings.Contains(d.Message, "throw") {
 			t.Fatalf("expected r03-effect-no-gc for throw, got %+v", resp.Diagnostics)
+		}
+	})
+
+	t.Run("no_alloc_and_no_gc_reject_array_sort", func(t *testing.T) {
+		src := strings.Join([]string{
+			`@no_alloc`,
+			`export function sortNoAlloc(xs: i32[]): u32 { return xs.sort().length; }`,
+			`@no_gc`,
+			`export function sortNoGc(xs: i32[]): u32 { return xs.sort().length; }`,
+		}, "\n")
+		resp := compileTestFiles(t, "/src/sort.ts", map[string]string{"/src/sort.ts": src})
+		dAlloc, okAlloc := findDiagByCode(resp.Diagnostics, "r03-effect-no-alloc")
+		if !okAlloc || !strings.Contains(dAlloc.Message, "sortNoAlloc") || !strings.Contains(dAlloc.Message, "array_sort") {
+			t.Fatalf("expected r03-effect-no-alloc with array_sort on sortNoAlloc, got %+v", resp.Diagnostics)
+		}
+		dGc, okGc := findDiagByCode(resp.Diagnostics, "r03-effect-no-gc")
+		if !okGc || !strings.Contains(dGc.Message, "sortNoGc") || !strings.Contains(dGc.Message, "array_sort") {
+			t.Fatalf("expected r03-effect-no-gc with array_sort on sortNoGc, got %+v", resp.Diagnostics)
 		}
 	})
 
@@ -688,6 +710,141 @@ func TestEcsQueryRowNonEscape(t *testing.T) {
 			resp := compileTestFiles(t, "/src/ecs_bad.ts", map[string]string{"/src/ecs_bad.ts": tc.src})
 			if !hasDiagCode(resp.Diagnostics, "r10-query-row-escape") {
 				t.Fatalf("case %s: expected r10-query-row-escape, got %+v", tc.name, resp.Diagnostics)
+			}
+		})
+	}
+}
+
+func TestEffectGuardsValueBoxingCallsAndStores(t *testing.T) {
+	header := strings.Join([]string{
+		`interface HasX { x: f32; }`,
+		`@value`,
+		`class Vec2 implements HasX {`,
+		`  x: f32 = 1.0 as f32;`,
+		`  y: f32 = 2.0 as f32;`,
+		`  constructor(x: f32, y: f32) { this.x = x; this.y = y; }`,
+		`}`,
+		`interface Sink {`,
+		`  acceptUnknown(v: unknown): void;`,
+		`  acceptHasX(v: HasX): f32;`,
+		`}`,
+		`class BoxedHolder {`,
+		`  u: unknown = null;`,
+		`  h: HasX;`,
+		`  maybe: Vec2 | null = null;`,
+		`  constructor(h: HasX) { this.h = h; }`,
+		`  storeHasX(v: HasX): void { this.h = v; }`,
+		`}`,
+		`function takeUnknown(v: unknown): void { void v; }`,
+		`function takeHasX(v: HasX): f32 { return v.x; }`,
+		`function takeMaybeVec(v: Vec2 | null): f32 { return v !== null ? v.x : (0.0 as f32); }`,
+		`function takeVecOrI32(v: Vec2 | i32): i32 { void v; return 1 as i32; }`,
+	}, "\n")
+
+	t.Run("unboxed_value_calls_and_stores_stay_pure", func(t *testing.T) {
+		src := header + "\n" + strings.Join([]string{
+			`class PlainHolder {`,
+			`  v: Vec2;`,
+			`  constructor(v: Vec2) { this.v = v; }`,
+			`}`,
+			`function readVec(v: Vec2): f32 { return v.x; }`,
+			`function readROVec(v: Readonly<Vec2>): f32 { return v.x; }`,
+			`@no_alloc`,
+			`@no_gc`,
+			`@no_host_io`,
+			`export function pureValueUse(h: PlainHolder, sp: Span<Vec2>): f32 {`,
+			`  const v = new Vec2(3.0 as f32, 4.0 as f32);`,
+			`  h.v = v;`,
+			`  if (sp.length > (0 as u32)) { sp[0 as u32] = v; }`,
+			`  return readVec(v) + readROVec(v);`,
+			`}`,
+		}, "\n")
+		resp := compileTestFiles(t, "/src/vbox_ok.ts", map[string]string{"/src/vbox_ok.ts": src})
+		if resp.Status != "ok" || len(resp.Diagnostics) > 0 {
+			t.Fatalf("expected unboxed @value calls/stores to stay pure, got %+v", resp.Diagnostics)
+		}
+	})
+
+	boxCases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "call_arg_unknown",
+			body: `export function f(v: Vec2): void { takeUnknown(v); }`,
+		},
+		{
+			name: "call_arg_interface",
+			body: `export function f(v: Vec2): f32 { return takeHasX(v); }`,
+		},
+		{
+			name: "call_arg_nullable_union",
+			body: `export function f(v: Vec2): f32 { return takeMaybeVec(v); }`,
+		},
+		{
+			name: "call_arg_mixed_union",
+			body: `export function f(v: Vec2): i32 { return takeVecOrI32(v); }`,
+		},
+		{
+			name: "interface_method_arg_unknown",
+			body: `export function f(s: Sink, v: Vec2): void { s.acceptUnknown(v); }`,
+		},
+		{
+			name: "interface_method_arg_interface",
+			body: `export function f(s: Sink, v: Vec2): f32 { return s.acceptHasX(v); }`,
+		},
+		{
+			name: "class_method_arg_interface",
+			body: `export function f(h: BoxedHolder, v: Vec2): void { h.storeHasX(v); }`,
+		},
+		{
+			name: "indirect_call_arg_unknown",
+			body: `export function f(cb: (x: unknown) => void, v: Vec2): void { cb(v); }`,
+		},
+		{
+			name: "prop_set_unknown",
+			body: `export function f(h: BoxedHolder, v: Vec2): void { h.u = v; }`,
+		},
+		{
+			name: "prop_set_interface",
+			body: `export function f(h: BoxedHolder, v: Vec2): void { h.h = v; }`,
+		},
+		{
+			name: "prop_set_union",
+			body: `export function f(h: BoxedHolder, v: Vec2): void { h.maybe = v; }`,
+		},
+		{
+			name: "elem_set_unknown_array",
+			body: `export function f(arr: unknown[], v: Vec2): void { arr[0 as u32] = v; }`,
+		},
+		{
+			name: "elem_set_interface_array",
+			body: `export function f(arr: HasX[], v: Vec2): void { arr[0 as u32] = v; }`,
+		},
+		{
+			name: "elem_set_union_array",
+			body: `export function f(arr: (Vec2 | null)[], v: Vec2): void { arr[0 as u32] = v; }`,
+		},
+		{
+			name: "elem_set_unknown_span",
+			body: `export function f(sp: Span<unknown>, v: Vec2): void { sp[0 as u32] = v; }`,
+		},
+		{
+			name: "elem_set_interface_tuple",
+			body: `export function f(tup: [HasX, i32], v: Vec2): void { tup[0 as u32] = v; }`,
+		},
+	}
+
+	for _, tc := range boxCases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := header + "\n@no_alloc\n@no_gc\n" + tc.body
+			resp := compileTestFiles(t, "/src/vbox_bad.ts", map[string]string{"/src/vbox_bad.ts": src})
+			dAlloc, okAlloc := findDiagByCode(resp.Diagnostics, "r03-effect-no-alloc")
+			if !okAlloc || !strings.Contains(dAlloc.Message, "value_box") {
+				t.Fatalf("case %s: expected r03-effect-no-alloc with value_box, got %+v", tc.name, resp.Diagnostics)
+			}
+			if !hasDiagCode(resp.Diagnostics, "r03-effect-no-gc") {
+				t.Fatalf("case %s: expected r03-effect-no-gc alongside value_box, got %+v", tc.name, resp.Diagnostics)
 			}
 		})
 	}
