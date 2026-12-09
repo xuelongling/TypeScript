@@ -278,7 +278,7 @@ func (c *hirCompiler) isSpanInHeapContainer(ty string, memo map[string]bool) boo
 
 func isStructuralArrayMutOp(op string) bool {
 	switch op {
-	case "push", "pop", "shift", "unshift", "splice":
+	case "push", "pop", "shift", "unshift", "splice", "reverse", "sort", "fill":
 		return true
 	}
 	return false

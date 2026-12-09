@@ -7984,7 +7984,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 						}
 						args = append(args, ae)
 					}
-				case "filter", "find", "every", "some":
+				case "filter", "find", "findIndex", "every", "some":
 					for i, a := range ce.Arguments.Nodes {
 						argExp := ""
 						if i == 0 {
@@ -8040,7 +8040,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 										checkPushElem(se, a)
 									}
 								}
-							} else if (mname == "includes" || mname == "indexOf") && i == 0 {
+							} else if (mname == "includes" || mname == "indexOf" || mname == "lastIndexOf") && i == 0 {
 								if se := spreadElemTypes(argExpr.Type); len(se) > 0 {
 									c.checkScalarCompat(elemType, se[0], fb.file, a)
 								}
@@ -8050,7 +8050,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 						}
 						argExp := ""
 						argHint := ""
-						if mname == "push" || mname == "unshift" || (mname == "splice" && i >= 2) {
+						if mname == "push" || mname == "unshift" || (mname == "splice" && i >= 2) || (mname == "fill" && i == 0) {
 							argExp = elemType
 							argHint = elemType
 						} else if mname == "splice" && i == 0 {
@@ -8059,10 +8059,13 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 						} else if mname == "splice" && i == 1 {
 							argExp = "i32|undefined"
 							argHint = "i32"
-						} else if (mname == "includes" || mname == "indexOf") && i == 0 {
+						} else if mname == "fill" && (i == 1 || i == 2) {
+							argExp = "i32|undefined"
+							argHint = "i32"
+						} else if (mname == "includes" || mname == "indexOf" || mname == "lastIndexOf") && i == 0 {
 							argExp = elemType
 							argHint = elemType
-						} else if (mname == "includes" || mname == "indexOf") && i == 1 {
+						} else if (mname == "includes" || mname == "indexOf" || mname == "lastIndexOf") && i == 1 {
 							argExp = "i32|undefined"
 							argHint = "i32"
 						} else if mname == "slice" && i < 2 {
@@ -8086,7 +8089,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 									checkPushElem(part, a)
 								}
 							}
-						} else if mname == "push" || mname == "unshift" || (mname == "splice" && i >= 2) {
+						} else if mname == "push" || mname == "unshift" || (mname == "splice" && i >= 2) || (mname == "fill" && i == 0) {
 							checkPushElem(argExpr.Type, a)
 						} else if argExp != "" {
 							c.checkScalarCompat(argExp, argExpr.Type, fb.file, a)
@@ -8102,7 +8105,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 				retT = "u32"
 			case "pop", "shift", "find":
 				retT = addUndefinedUnion(elemType)
-			case "slice", "concat", "reverse", "filter", "splice", "sort":
+			case "slice", "concat", "reverse", "filter", "splice", "sort", "fill":
 				fb.effects["alloc"] = true
 				if len(arrArmElems) > 1 {
 					retT = baseType
@@ -8122,7 +8125,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 						retT = cbRet
 					}
 				}
-			case "indexOf":
+			case "indexOf", "lastIndexOf", "findIndex":
 				retT = "i32"
 			case "includes", "every", "some":
 				retT = "bool"
