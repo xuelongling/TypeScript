@@ -888,7 +888,7 @@ func (c *hirCompiler) lowerIdentifierWithSym(sym *ast.Symbol, name string, node 
 		switch n {
 		case "readSpan", "mutSpan", "stringView", "stringViewLossy", "stringFromUtf8", "stringViewToString",
 			"gpuGlobalInvocationIdX", "gpuGlobalInvocationIdY", "gpuGlobalInvocationIdZ",
-			"isNaN", "isFinite":
+			"isNaN", "isFinite", "assertNever":
 			return true
 		}
 		return false

@@ -21,6 +21,11 @@ func TestSourceAndPathHelpers(t *testing.T) {
 		"declare function checked_i32_from_f64(",
 		"declare function wrap_u8_from_i32(",
 		"declare function reinterpret_u32_from_f32(",
+		"declare function no_alloc<F>(target: F, context?: unknown): void;",
+		"declare function no_gc<F>(target: F, context?: unknown): void;",
+		"declare function no_host_io<F>(target: F, context?: unknown): void;",
+		"declare function must_use<F>(target: F, context?: unknown): void;",
+		"declare function assertNever(value: never, message?: string): never;",
 	} {
 		if !strings.Contains(src, want) {
 			t.Errorf("Source() missing expected declaration %q", want)

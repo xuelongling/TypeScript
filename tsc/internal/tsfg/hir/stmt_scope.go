@@ -182,6 +182,10 @@ func stmtsAlwaysTerminate(stmts []schema.Stmt) bool {
 		switch st.Kind {
 		case "return", "throw":
 			return true
+		case "expr":
+			if st.Expr != nil && st.Expr.Kind == "call" && st.Expr.Type == "never" {
+				return true
+			}
 		case "block", "labeled":
 			if stmtsAlwaysTerminate(st.Body) && (st.Label == "" || !schema.StmtsContainsMatchingBreak(st.Body, st.Label, false)) {
 				return true

@@ -543,7 +543,212 @@ func (c *Checker) CheckSpanBorrowSafety() {
 
 		// Run intraprocedural points-to + backward last-use-point liveness + active-borrow conflict check.
 		c.checkFunctionActiveBorrows(hf, summaries, transitiveCaptures, lex, syncClosureIDs, syncParentCtx, emitConflict, emitEscape)
+
+		// Enforce S5 strict lexical non-escape whitelist on @system ecs_for_query component row bindings.
+		c.checkEcsQueryRowEscapes(hf, transitiveCaptures)
 	}
+}
+
+func (c *Checker) checkEcsQueryRowEscapes(hf *schema.Function, transitiveCaptures map[string][]schema.Capture) {
+	if hf == nil {
+		return
+	}
+	hasQueryLoop := false
+	schema.WalkStmts(hf.Body, func(st *schema.Stmt) {
+		if st.Kind == "ecs_for_query" {
+			hasQueryLoop = true
+		}
+	}, nil)
+	if !hasQueryLoop {
+		return
+	}
+
+	emitRowEscape := func(msg string, sp schema.Span) {
+		if sp.File == "" {
+			sp = hf.Span
+		}
+		c.host.AppendDiag(schema.Diagnostic{
+			Code:     "r10-query-row-escape",
+			RuleID:   "r01-kernel",
+			Phase:    "semantic",
+			Severity: "error",
+			Message:  msg,
+			Span:     sp,
+		})
+	}
+
+	cloneRows := func(src map[string]bool) map[string]bool {
+		dst := make(map[string]bool, len(src))
+		for k, v := range src {
+			dst[k] = v
+		}
+		return dst
+	}
+
+	reportedClosures := map[string]bool{}
+
+	var checkExpr func(e *schema.Expr, rows map[string]bool)
+	checkExpr = func(e *schema.Expr, rows map[string]bool) {
+		if e == nil || len(rows) == 0 {
+			return
+		}
+		isRowRef := func(sub *schema.Expr) (string, bool) {
+			if sub == nil {
+				return "", false
+			}
+			if (sub.Kind == "local" || (sub.Kind == "env_var" && sub.EnvDepth == 0)) && rows[sub.Name] {
+				return sub.Name, true
+			}
+			return "", false
+		}
+
+		switch e.Kind {
+		case "prop_get":
+			// Whitelist: direct field read `c0.x`.
+			if _, ok := isRowRef(e.Receiver); ok {
+				return
+			}
+			checkExpr(e.Receiver, rows)
+			return
+		case "prop_set":
+			// Whitelist: direct field write `c0.x = expr` / `c0.x += expr` (Write<T> mutability enforced by type checker).
+			if _, ok := isRowRef(e.Receiver); ok {
+				checkExpr(e.Right, rows)
+				return
+			}
+			checkExpr(e.Receiver, rows)
+			checkExpr(e.Right, rows)
+			return
+		case "local", "env_var":
+			if name, ok := isRowRef(e); ok {
+				emitRowEscape(
+					fmt.Sprintf("ECS query row binding '%s' cannot escape direct field read/write inside query loop", name),
+					e.Span,
+				)
+			}
+			return
+		case "closure":
+			if e.Target != "" {
+				for _, cv := range transitiveCaptures[e.Target] {
+					if rows[cv.Name] {
+						reportedClosures[e.Target] = true
+						emitRowEscape(
+							fmt.Sprintf("closure cannot capture ECS query row binding '%s'; query component references cannot escape the query loop", cv.Name),
+							e.Span,
+						)
+					}
+				}
+			}
+			return
+		case "call":
+			if e.Target != "" && !reportedClosures[e.Target] {
+				for _, cv := range transitiveCaptures[e.Target] {
+					if rows[cv.Name] {
+						reportedClosures[e.Target] = true
+						emitRowEscape(
+							fmt.Sprintf("call to nested function '%s' captures ECS query row binding '%s'; query component references cannot escape the query loop", e.Name, cv.Name),
+							e.Span,
+						)
+					}
+				}
+			}
+		}
+
+		checkExpr(e.Left, rows)
+		checkExpr(e.Right, rows)
+		checkExpr(e.Cond, rows)
+		checkExpr(e.Then, rows)
+		checkExpr(e.Else, rows)
+		checkExpr(e.Receiver, rows)
+		for _, a := range e.Args {
+			checkExpr(a, rows)
+		}
+		for _, p := range e.Props {
+			checkExpr(p.Value, rows)
+		}
+	}
+
+	var checkStmts func(stmts []schema.Stmt, rows map[string]bool)
+	var checkStmt func(st *schema.Stmt, rows map[string]bool)
+	checkStmts = func(stmts []schema.Stmt, rows map[string]bool) {
+		cur := cloneRows(rows)
+		for i := range stmts {
+			checkStmt(&stmts[i], cur)
+		}
+	}
+	checkStmt = func(st *schema.Stmt, rows map[string]bool) {
+		if st == nil {
+			return
+		}
+		switch st.Kind {
+		case "ecs_for_query":
+			checkExpr(st.Expr, rows)
+			loopRows := cloneRows(rows)
+			for _, iv := range st.IterVars {
+				if iv != "" {
+					loopRows[iv] = true
+				}
+			}
+			checkStmts(st.Body, loopRows)
+		case "var":
+			checkExpr(st.Expr, rows)
+			if st.Name != "" {
+				delete(rows, st.Name)
+			}
+		case "expr", "return", "throw":
+			checkExpr(st.Expr, rows)
+		case "if":
+			checkExpr(st.Cond, rows)
+			checkStmts(st.Then, rows)
+			checkStmts(st.Else, rows)
+		case "while", "do_while":
+			checkExpr(st.Cond, rows)
+			checkStmts(st.Body, rows)
+		case "for":
+			loopRows := cloneRows(rows)
+			if st.Init != nil {
+				checkStmt(st.Init, loopRows)
+			}
+			checkExpr(st.Cond, loopRows)
+			checkExpr(st.Update, loopRows)
+			checkStmts(st.Body, loopRows)
+		case "for_of":
+			checkExpr(st.Expr, rows)
+			loopRows := cloneRows(rows)
+			if st.Name != "" {
+				delete(loopRows, st.Name)
+			}
+			for _, iv := range st.IterVars {
+				if iv != "" {
+					delete(loopRows, iv)
+				}
+			}
+			checkStmts(st.Body, loopRows)
+		case "block", "labeled":
+			checkStmts(st.Body, rows)
+		case "switch":
+			checkExpr(st.Expr, rows)
+			swRows := cloneRows(rows)
+			for i := range st.Cases {
+				checkExpr(st.Cases[i].Test, swRows)
+				for j := range st.Cases[i].Body {
+					checkStmt(&st.Cases[i].Body[j], swRows)
+				}
+			}
+		case "try":
+			checkStmts(st.Body, rows)
+			if st.HasCatch {
+				catchRows := cloneRows(rows)
+				if st.CatchVar != "" {
+					delete(catchRows, st.CatchVar)
+				}
+				checkStmts(st.CatchBody, catchRows)
+			}
+			checkStmts(st.Finally, rows)
+		}
+	}
+
+	checkStmts(hf.Body, map[string]bool{})
 }
 
 func (c *Checker) computeTransitiveClosureCaptures() map[string][]schema.Capture {

@@ -186,6 +186,24 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 				c.checkScalarCompat("f64", arg.Type, fb.file, ce.Arguments.Nodes[0])
 				return &schema.Expr{Kind: "math_op", Op: "isFinite", Type: "bool", Args: []*schema.Expr{arg}, Span: sp}
 			}
+		case "assertNever":
+			if ce.Arguments != nil && (len(ce.Arguments.Nodes) == 1 || len(ce.Arguments.Nodes) == 2) {
+				valArg := c.lowerExpr(ce.Arguments.Nodes[0], "never", scope)
+				args := []*schema.Expr{valArg}
+				if len(ce.Arguments.Nodes) == 2 {
+					msgArg := c.lowerExpr(ce.Arguments.Nodes[1], "string", scope)
+					c.checkScalarCompat("string|undefined", msgArg.Type, fb.file, ce.Arguments.Nodes[1])
+					args = append(args, msgArg)
+				}
+				return &schema.Expr{
+					Kind:   "call",
+					Type:   "never",
+					Name:   "assertNever",
+					Target: "builtin:assertNever",
+					Args:   args,
+					Span:   sp,
+				}
+			}
 		}
 	}
 

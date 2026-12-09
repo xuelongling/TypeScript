@@ -745,6 +745,10 @@ func blockMustTerminateWithLabels(stmts []schema.Stmt, innerLabels map[string]bo
 		switch st.Kind {
 		case "return", "throw", "continue":
 			return true
+		case "expr":
+			if st.Expr != nil && st.Expr.Kind == "call" && st.Expr.Type == "never" {
+				return true
+			}
 		case "break":
 			if st.Label == "" || !innerLabels[st.Label] {
 				return true

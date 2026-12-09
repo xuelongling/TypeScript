@@ -43,6 +43,11 @@ var tsfgLspBuiltinCompletions = []CompletionItem{
 	{Label: "@system", Kind: 14, Detail: "ECS parallel system decorator"},
 	{Label: "@gpu_kernel", Kind: 14, Detail: "Vulkan 1.3 SPIR-V compute kernel decorator"},
 	{Label: "@abi", Kind: 14, Detail: "Native C/Zig ABI boundary decorator"},
+	{Label: "@no_alloc", Kind: 14, Detail: "Forbid heap allocations (direct & transitive)"},
+	{Label: "@no_gc", Kind: 14, Detail: "Forbid heap allocations, GC write barriers, and throws"},
+	{Label: "@no_host_io", Kind: 14, Detail: "Forbid console and host I/O calls (direct & transitive)"},
+	{Label: "@must_use", Kind: 14, Detail: "Require callers to use return value (or void discard)"},
+	{Label: "assertNever", Kind: 3, Detail: "Exhaustiveness check trapping unreachable branch"},
 }
 
 func lspCompletion(hir *tsfghir.Compiler, prog *compiler.Program, check *checker.Checker, sf *ast.SourceFile, line, character int) []CompletionItem {

@@ -98,17 +98,36 @@ func lspHover(hir *tsfghir.Compiler, check *checker.Checker, sf *ast.SourceFile,
 		}
 		prefix := ""
 		if decl != nil {
-			switch {
-			case lspHasDec(check, decl, "component", "tsfgComponent"):
-				prefix = "@component "
-			case lspHasDec(check, decl, "value", "tsfgValue"):
-				prefix = "@value "
-			case lspHasDec(check, decl, "system"):
-				prefix = "@system "
-			case lspHasDec(check, decl, "gpu_kernel"):
-				prefix = "@gpu_kernel "
-			case lspHasDec(check, decl, "abi"):
-				prefix = "@abi "
+			var tags []string
+			if lspHasDec(check, decl, "component", "tsfgComponent") {
+				tags = append(tags, "@component")
+			}
+			if lspHasDec(check, decl, "value", "tsfgValue") {
+				tags = append(tags, "@value")
+			}
+			if lspHasDec(check, decl, "system") {
+				tags = append(tags, "@system")
+			}
+			if lspHasDec(check, decl, "gpu_kernel") {
+				tags = append(tags, "@gpu_kernel")
+			}
+			if lspHasDec(check, decl, "abi") {
+				tags = append(tags, "@abi")
+			}
+			if lspHasDec(check, decl, "no_alloc") {
+				tags = append(tags, "@no_alloc")
+			}
+			if lspHasDec(check, decl, "no_gc") {
+				tags = append(tags, "@no_gc")
+			}
+			if lspHasDec(check, decl, "no_host_io") {
+				tags = append(tags, "@no_host_io")
+			}
+			if lspHasDec(check, decl, "must_use") {
+				tags = append(tags, "@must_use")
+			}
+			if len(tags) > 0 {
+				prefix = strings.Join(tags, " ") + " "
 			}
 		}
 		name := lspCleanSymbolName(sym, decl, node)
@@ -206,7 +225,7 @@ func lspHover(hir *tsfghir.Compiler, check *checker.Checker, sf *ast.SourceFile,
 				detail = fmt.Sprintf("type %s", name)
 			}
 		case decl != nil && decl.Kind == ast.KindMethodDeclaration:
-			detail = fmt.Sprintf("(method) %s: %s", name, typeStr)
+			detail = fmt.Sprintf("%s(method) %s: %s", prefix, name, typeStr)
 		case decl != nil && (decl.Kind == ast.KindPropertyDeclaration || decl.Kind == ast.KindGetAccessor):
 			detail = fmt.Sprintf("(property) %s: %s", name, typeStr)
 		case decl != nil && decl.Kind == ast.KindParameter:
@@ -225,9 +244,26 @@ func lspHover(hir *tsfghir.Compiler, check *checker.Checker, sf *ast.SourceFile,
 		detail = lspFormatType(check, t)
 	}
 
+	effectSummary := ""
+	if sym != nil && hir != nil {
+		decl := sym.ValueDeclaration
+		if decl == nil && len(sym.Declarations) > 0 {
+			decl = sym.Declarations[0]
+		}
+		if decl != nil && (decl.Kind == ast.KindFunctionDeclaration || decl.Kind == ast.KindMethodDeclaration) {
+			if sum, ok := hir.LspFunctionEffectSummary(decl); ok && sum != "" {
+				effectSummary = sum
+			}
+		}
+	}
+
+	contents := "```ts\n" + detail + "\n```"
+	if effectSummary != "" {
+		contents += "\n\nEffects: " + effectSummary
+	}
 	r := lspRangeFromNode(sf, node)
 	return &Hover{
-		Contents: "```ts\n" + detail + "\n```",
+		Contents: contents,
 		Range:    &r,
 	}
 }

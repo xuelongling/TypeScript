@@ -1294,12 +1294,18 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 				}
 			}
 			fnID := fmt.Sprintf("%s:%s:%s#%s", prefix, sf.FileName(), td.Name, mname)
+			var markers []string
+			if kind == "static_method" {
+				mDecs, _ := extractOwnedDecorators(c.check, member)
+				markers = extractFunctionMarkers(mDecs)
+			}
 			hf := &schema.Function{
 				ID:         fnID,
 				Name:       td.Name + "#" + mname,
 				Kind:       kind,
 				ModulePath: sf.FileName(),
 				OwnerClass: td.ID,
+				Markers:    markers,
 				Span:       schema.NodeSpan(sf, member),
 			}
 			if kind != "static_method" && kind != "static_getter" && kind != "static_setter" {

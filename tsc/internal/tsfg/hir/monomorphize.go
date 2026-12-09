@@ -515,11 +515,13 @@ func (c *hirCompiler) monomorphizeFunctionWithSlot(sym *ast.Symbol, decl *ast.No
 			return fnID
 		}
 		c.monoFnCache[key] = fnID
+		fDecs, _ := extractOwnedDecorators(c.check, decl)
 		hf := &schema.Function{
 			ID:         fnID,
 			Name:       specName,
 			Kind:       "function",
 			ModulePath: sf.FileName(),
+			Markers:    extractFunctionMarkers(fDecs),
 			Span:       schema.NodeSpan(sf, decl),
 		}
 		if isAmbDecl {
@@ -592,12 +594,18 @@ func (c *hirCompiler) monomorphizeFunctionWithSlot(sym *ast.Symbol, decl *ast.No
 			return fnID
 		}
 		c.monoFnCache[key] = fnID
+		var mMarkers []string
+		if schema.HasStaticModifier(decl) {
+			mDecs, _ := extractOwnedDecorators(c.check, decl)
+			mMarkers = extractFunctionMarkers(mDecs)
+		}
 		hf := &schema.Function{
 			ID:         fnID,
 			Name:       ownerName + "#" + mname,
 			Kind:       "method",
 			ModulePath: sf.FileName(),
 			OwnerClass: ownerID,
+			Markers:    mMarkers,
 			Span:       schema.NodeSpan(sf, decl),
 		}
 		if isAmbDecl {

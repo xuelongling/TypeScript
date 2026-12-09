@@ -147,6 +147,7 @@ type hirCompiler struct {
 	lspActiveTemplates     map[string]bool
 	lspHitActiveTemplate   int
 	lspQueryActive         bool
+	lspEffectsReady        bool
 	inferringPreScan       bool
 	fnExprBySym      map[*ast.Symbol]*schema.Function
 	pendingNestedFns map[*ast.Symbol]*pendingHoistedFn

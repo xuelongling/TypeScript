@@ -348,46 +348,9 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *schema.Program {
 		}
 	}
 
-	// 2. Transitive fixed-point effect propagation across ALL functions, methods, AND closures (ADR-0018)!
-	effSets := map[string]map[string]bool{}
-	for id, hf := range c.fnByID {
-		if strings.HasPrefix(id, "extern:") {
-			effSets[id] = map[string]bool{"host_call": true}
-		} else if hf != nil && len(hf.Effects) > 0 {
-			s := map[string]bool{}
-			for _, e := range hf.Effects {
-				s[e] = true
-			}
-			effSets[id] = s
-		}
-	}
-	for _, hf := range c.functions {
-		s := map[string]bool{}
-		for _, e := range hf.Effects {
-			s[e] = true
-		}
-		effSets[hf.ID] = s
-		for _, dc := range hf.DirectCalls {
-			if strings.HasPrefix(dc, "extern:") {
-				s["host_call"] = true
-			}
-		}
-	}
-	changed := true
-	for changed {
-		changed = false
-		for _, hf := range c.functions {
-			cur := effSets[hf.ID]
-			for _, calleeID := range hf.DirectCalls {
-				for e := range effSets[calleeID] {
-					if !cur[e] {
-						cur[e] = true
-						changed = true
-					}
-				}
-			}
-		}
-	}
+	// 2. Transitive fixed-point effect propagation across ALL functions, methods, AND closures (ADR-0018 & S2)!
+	directGuardHits := c.collectDirectGuardEffects()
+	effSets := c.propagateTransitiveEffects(directGuardHits)
 	for _, hf := range c.functions {
 		var list []string
 		for e := range effSets[hf.ID] {
@@ -514,6 +477,10 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *schema.Program {
 			}
 		}
 	}
+
+	// 2c. Enforce S2 static effect guards (@no_alloc, @no_gc, @no_host_io) and S5 @must_use return-value checks.
+	c.enforceEffectGuardMarkers(directGuardHits)
+	c.checkMustUseIgnored()
 
 	// 3. Topological module initialization order (dependencies before importers)
 	var initOrder []string

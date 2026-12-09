@@ -946,13 +946,15 @@ func TestTsfgReview33AdversarialRegressions(t *testing.T) {
 			})
 		}
 
-		// Positive control: Read<Pos> pure method & Readonly<Pos> helper succeed AND iterTypes emits ro:... for Read
+		// Positive control: Readonly<Pos> pure method/helper succeed, Read<Pos> + Write<Vel> direct field access succeeds,
+		// AND iterTypes emits ro:... for Read (while passing row binding `p` to a helper is rejected by S5 r10-query-row-escape).
 		posSrc := strings.Join([]string{
 			`@component class Pos { x: f32 = 0.0; getX(): f32 { return this.x; } }`,
 			`@component class Vel { vx: f32 = 1.0; }`,
 			`function readHelper(p: Readonly<Pos>): f32 { return p.getX(); }`,
+			`export function readPos(p: Readonly<Pos>): f32 { return readHelper(p); }`,
 			`@system export function step(q: Query<[Read<Pos>, Write<Vel>]>): void {`,
-			`  for (const [p, v] of q) { v.vx += readHelper(p); }`,
+			`  for (const [p, v] of q) { v.vx += p.x; }`,
 			`}`,
 		}, "\n")
 		posResp := compileHirTest(t, inputFile{Path: "/src/pos.ts", Content: posSrc})
@@ -966,6 +968,24 @@ func TestTsfgReview33AdversarialRegressions(t *testing.T) {
 		its := stepFn.Body[0].IterTypes
 		if len(its) != 2 || !strings.HasPrefix(its[0], "ro:") || strings.HasPrefix(its[1], "ro:") {
 			t.Fatalf("expected iterTypes=[ro:Pos, Vel], got %+v", its)
+		}
+		escSrc := strings.Join([]string{
+			`@component class Pos { x: f32 = 0.0; getX(): f32 { return this.x; } }`,
+			`@component class Vel { vx: f32 = 1.0; }`,
+			`function readHelper(p: Readonly<Pos>): f32 { return p.getX(); }`,
+			`@system export function step(q: Query<[Read<Pos>, Write<Vel>]>): void {`,
+			`  for (const [p, v] of q) { v.vx += readHelper(p); }`,
+			`}`,
+		}, "\n")
+		escResp := compileHirTest(t, inputFile{Path: "/src/esc.ts", Content: escSrc})
+		hasEsc := false
+		for _, d := range escResp.Diagnostics {
+			if d.Code == "r10-query-row-escape" {
+				hasEsc = true
+			}
+		}
+		if escResp.Status == "ok" || !hasEsc {
+			t.Fatalf("expected r10-query-row-escape when passing query row binding to helper, got %+v", escResp.Diagnostics)
 		}
 	})
 

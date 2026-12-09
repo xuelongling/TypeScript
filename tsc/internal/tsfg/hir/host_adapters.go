@@ -138,6 +138,9 @@ func (c *Compiler) LspInferExprType(sf *ast.SourceFile, expr *ast.Node) string {
 func (c *Compiler) LspInferBodyReturn(sf *ast.SourceFile, decl *ast.Node) string {
 	return c.lspInferBodyReturn(sf, decl)
 }
+func (c *Compiler) LspFunctionEffectSummary(decl *ast.Node) (string, bool) {
+	return c.lspFunctionEffectSummary(decl)
+}
 func (c *Compiler) TypeByID(id string) *schema.TypeDecl         { return c.typeByID[id] }
 func (c *Compiler) TypeBySym(sym *ast.Symbol) *schema.TypeDecl  { return c.typeBySym[sym] }
 func (c *Compiler) ClassDeclByTypeID(id string) *ast.Node       { return c.classDeclByTypeID[id] }

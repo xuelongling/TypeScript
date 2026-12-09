@@ -456,11 +456,17 @@ func (c *hirCompiler) indexStatements(sf *ast.SourceFile, stmts []*ast.Node, nsP
 									kind = "static_setter"
 								}
 								fnID := fmt.Sprintf("%s:%s:%s#%s", prefix, sf.FileName(), fullName, mname)
+								var markers []string
+								if kind == "static_method" {
+									mDecs, _ := extractOwnedDecorators(c.check, m)
+									markers = extractFunctionMarkers(mDecs)
+								}
 								hf := &schema.Function{
 									ID:         fnID,
 									Name:       fullName + "#" + mname,
 									Kind:       kind,
 									ModulePath: sf.FileName(),
+									Markers:    markers,
 									Span:       schema.NodeSpan(sf, m),
 								}
 								c.fnByID[fnID] = hf
@@ -633,6 +639,7 @@ func (c *hirCompiler) indexStatements(sf *ast.SourceFile, stmts []*ast.Node, nsP
 				ModulePath: sf.FileName(),
 				Exported:   hasExportModifier(stmt) && nsPrefix == "",
 				IsAbi:      hasDecorator(decs, "abi"),
+				Markers:    extractFunctionMarkers(decs),
 				Span:       schema.NodeSpan(sf, stmt),
 			}
 			c.fnByID[fnID] = hf

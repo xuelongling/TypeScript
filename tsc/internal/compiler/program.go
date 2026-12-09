@@ -2228,8 +2228,8 @@ func (p *Program) TsfgPreludePath() string {
 }
 
 // IsOwnedTsfgFunctionDecorator returns true if decl is one of the admitted
-// compile-time function markers (`system`, `gpu_kernel`, `abi`) declared inside
-// the program's owned prelude file.
+// compile-time function markers (`system`, `gpu_kernel`, `abi`, `no_alloc`,
+// `no_gc`, `no_host_io`, `must_use`) declared inside the program's owned prelude file.
 func (p *Program) IsOwnedTsfgFunctionDecorator(decl *ast.Node) bool {
 	if p.opts.OwnedSystemDeclarationPath == "" || decl == nil {
 		return false
@@ -2242,7 +2242,7 @@ func (p *Program) IsOwnedTsfgFunctionDecorator(decl *ast.Node) bool {
 		return false
 	}
 	switch decl.Name().Text() {
-	case "system", "gpu_kernel", "abi":
+	case "system", "gpu_kernel", "abi", "no_alloc", "no_gc", "no_host_io", "must_use":
 		return true
 	default:
 		return false

@@ -394,6 +394,11 @@ declare function abi(Target: unknown, context?: unknown): void;
 declare function system(Target: unknown, context?: unknown): void;
 declare function gpu_kernel(optionsOrTarget?: unknown, context?: unknown): void;
 declare function gpu_kernel(options: { readonly workgroupSize?: u32 }): (Target: unknown, context?: unknown) => void;
+declare function no_alloc<F>(target: F, context?: unknown): void;
+declare function no_gc<F>(target: F, context?: unknown): void;
+declare function no_host_io<F>(target: F, context?: unknown): void;
+declare function must_use<F>(target: F, context?: unknown): void;
+declare function assertNever(value: never, message?: string): never;
 `
 
 var ScalarTypes = map[string]bool{

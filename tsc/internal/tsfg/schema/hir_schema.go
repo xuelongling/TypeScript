@@ -147,6 +147,7 @@ type Function struct {
 	Captures          []Capture  `json:"captures,omitempty"`
 	NeedsEnv          bool       `json:"needsEnv,omitempty"`
 	OwnEnvSlots       []Capture  `json:"ownEnvSlots,omitempty"`
+	Markers           []string   `json:"markers,omitempty"`
 	Effects           []string   `json:"effects"`
 	DirectCalls       []string   `json:"directCalls,omitempty"`
 	SignatureKey      string     `json:"signatureKey"`
