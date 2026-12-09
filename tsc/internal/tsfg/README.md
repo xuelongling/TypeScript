@@ -2,7 +2,7 @@
 
 # `tsc/internal/tsfg/` — Unified TypeScript 7.0.2 Frontend Architecture
 
-This tree houses the first-party Go frontend implementation backing `tsfg-frontend.exe` (`--tsfg-hir-v1`, `--tsfg-lsp-v1 [--serve]`, and `--tsfg-prelude-v1`). The CLI binary entrypoint under `tsc/cmd/tsfg-frontend/` is a thin transport adapter (52 prod LOC) that dispatches argv/stdin/stdout into these packages. Every `.go` file across `tsc/cmd/tsfg-frontend/` and `tsc/internal/tsfg/` adheres to the hard cap of `<= 1,500` lines.
+This tree houses the first-party Go frontend implementation backing `tsfg-frontend.exe` (`--tsfg-hir-v1`, `--tsfg-lsp-v1 [--serve]`, `--tsfg-prelude-v1`, and `--tsfg-module-graph-v1`). The CLI binary entrypoint under `tsc/cmd/tsfg-frontend/` is a thin transport adapter (56 prod LOC) that dispatches argv/stdin/stdout into these packages. Every `.go` file across `tsc/cmd/tsfg-frontend/` and `tsc/internal/tsfg/` adheres to the hard cap of `<= 1,500` lines.
 
 ## Package Dependency DAG (Strictly Acyclic)
 
@@ -26,6 +26,8 @@ cmd/tsfg-frontend
       ├── internal/tsfg/schema
       ├── internal/tsfg/types
       └── internal/tsfg/prelude
+ ├── internal/tsfg/prelude
+ └── internal/tsfg/modulegraph
 ```
 
 ## Package & File Layout
@@ -39,6 +41,7 @@ cmd/tsfg-frontend
 | `internal/tsfg/borrow` | `model.go`, `targets.go`, `escape_check.go`, `dataflow.go`, `liveness.go`, `conflict_check.go` | Static `ReadSpan<T>` / `Span<T>` / `StringView` non-escape analysis, call-target resolution, interprocedural borrow summaries, backward real-last-use-point liveness, and forward active-borrow conflict checking (ADR-0020) via `Host`. |
 | `internal/tsfg/hir` | `session.go`, `diagnostics.go`, `validate.go`, `host_adapters.go`, `module_graph.go`, `monomorphize.go`, `layout_class.go`, `layout_members.go`, `type_{resolve,utility,readonly_layout,named,conditional,mapped,literals}.go`, `infer_{body,expr}.go`, `narrowing_{call,cfa}.go`, `expr_{primary,ops,literals,member,elem_new,call,call_helpers}.go`, `stmt_{scope,fn_body,control}.go`, `field_closure_index.go`, `finalize.go`, `readonly_mut_{setup,pass,check}.go`, `ctor_super_cfg.go`, `lsp_resolver.go` | Official TS 7.0.2 `Program` construction, prohibited-AST validation, generic monomorphization, class/interface/closure layout, CFA narrowing, statement/expression lowering, type inference, readonly-receiver mutation analysis, derived-ctor `super()` CFG verification, and `tsfg.hir.v1` emission. |
 | `internal/tsfg/lsp` | `server.go`, `type_format.go`, `type_display.go`, `hot_reload_diff.go`, `hover_def.go`, `completion.go` | Persistent (`--serve`) and one-shot `--tsfg-lsp-v1` language service providing merged diagnostics, hover, go-to-definition, completion, document symbols, signature help, references, and hot-reload ABI signature diffing. |
+| `internal/tsfg/modulegraph` | `modulegraph.go`, `modulegraph_test.go` | Official TS 7.0.2 AST-based transitive `.ts` module graph collector (`--tsfg-module-graph-v1`) enforcing `r01-forbid-js-import`, `r05-module-escape`, and `r05-module-not-found` without regex scraping. |
 
 ## Invariants
 

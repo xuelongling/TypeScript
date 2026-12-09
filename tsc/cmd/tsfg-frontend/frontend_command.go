@@ -1,7 +1,7 @@
 // Copyright xuelongling. Licensed under the Apache License, Version 2.0.
 // SPDX-License-Identifier: Apache-2.0
 
-// Command selection for tsfg-frontend unified CLI modes (--tsfg-hir-v1, --tsfg-lsp-v1, --tsfg-prelude-v1).
+// Command selection for tsfg-frontend unified CLI modes (--tsfg-hir-v1, --tsfg-lsp-v1, --tsfg-prelude-v1, --tsfg-module-graph-v1).
 package main
 
 import (
@@ -11,6 +11,7 @@ import (
 
 	"github.com/microsoft/typescript-go/internal/tsfg/hir"
 	"github.com/microsoft/typescript-go/internal/tsfg/lsp"
+	"github.com/microsoft/typescript-go/internal/tsfg/modulegraph"
 	"github.com/microsoft/typescript-go/internal/tsfg/prelude"
 )
 
@@ -28,5 +29,8 @@ func runFrontendCommand(ctx context.Context, args []string, input io.Reader, out
 		_, err := io.WriteString(output, prelude.Source())
 		return err
 	}
-	return errors.New("tsfg-frontend requires --tsfg-hir-v1, --tsfg-lsp-v1 [--serve], or --tsfg-prelude-v1")
+	if len(args) == 1 && args[0] == "--tsfg-module-graph-v1" {
+		return modulegraph.RunV1(ctx, input, output)
+	}
+	return errors.New("tsfg-frontend requires --tsfg-hir-v1, --tsfg-lsp-v1 [--serve], --tsfg-prelude-v1, or --tsfg-module-graph-v1")
 }

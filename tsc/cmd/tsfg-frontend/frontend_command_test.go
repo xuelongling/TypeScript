@@ -7,10 +7,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/microsoft/typescript-go/internal/json"
+	"github.com/microsoft/typescript-go/internal/tsfg/modulegraph"
 	"github.com/microsoft/typescript-go/internal/tsfg/prelude"
 )
 
@@ -61,7 +64,7 @@ func TestFrontendCommandRejectsInvalidAndLegacyArgvBeforeIO(t *testing.T) {
 			cancel()
 			streams := &frontendCommandUnusedIO{}
 			err := runFrontendCommand(ctx, args, streams, streams)
-			if err == nil || err.Error() != "tsfg-frontend requires --tsfg-hir-v1, --tsfg-lsp-v1 [--serve], or --tsfg-prelude-v1" || streams.reads != 0 || streams.writes != 0 {
+			if err == nil || err.Error() != "tsfg-frontend requires --tsfg-hir-v1, --tsfg-lsp-v1 [--serve], --tsfg-prelude-v1, or --tsfg-module-graph-v1" || streams.reads != 0 || streams.writes != 0 {
 				t.Fatalf("argv must fail before context/input/output: err=%v streams=%+v", err, streams)
 			}
 		})
@@ -157,5 +160,29 @@ func TestFrontendCommandDispatchesTsfgPreludeV1(t *testing.T) {
 	}
 	if output.String() != prelude.Source() || !strings.Contains(output.String(), "declare function checked_i32_from_f64(") {
 		t.Fatalf("--tsfg-prelude-v1 output mismatch (len=%d)", output.Len())
+	}
+}
+
+func TestFrontendCommandDispatchesTsfgModuleGraphV1(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	rootFile := filepath.Join(dir, "main.ts")
+	if err := os.WriteFile(rootFile, []byte(`export const fake: string = "import './nope'"; export function ok(): i32 { return 1; }`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var input bytes.Buffer
+	if err := json.NewLegacyEncoder(&input).Encode(modulegraph.Request{ProjectRoot: dir, RootFile: rootFile}); err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	if err := runFrontendCommand(t.Context(), []string{"--tsfg-module-graph-v1"}, &input, &output); err != nil {
+		t.Fatal(err)
+	}
+	var resp modulegraph.Response
+	if err := json.Unmarshal(output.Bytes(), &resp); err != nil {
+		t.Fatalf("decode module-graph output: %v", err)
+	}
+	if resp.Status != "ok" || resp.RootVirtualPath != "/src/main.ts" || len(resp.Files) != 1 {
+		t.Fatalf("unexpected module-graph response: %+v", resp)
 	}
 }
