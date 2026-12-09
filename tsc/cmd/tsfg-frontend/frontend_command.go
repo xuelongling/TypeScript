@@ -8,17 +8,20 @@ import (
 	"context"
 	"errors"
 	"io"
+
+	"github.com/microsoft/typescript-go/internal/tsfg/hir"
+	"github.com/microsoft/typescript-go/internal/tsfg/lsp"
 )
 
 func runFrontendCommand(ctx context.Context, args []string, input io.Reader, output io.Writer) error {
 	if len(args) == 1 && args[0] == "--tsfg-hir-v1" {
-		return runTsfgHirV1(ctx, input, output)
+		return hir.RunV1(ctx, input, output)
 	}
 	if len(args) == 1 && args[0] == "--tsfg-lsp-v1" {
-		return runTsfgLspV1(ctx, input, output, false)
+		return lsp.RunV1(ctx, input, output, false)
 	}
 	if len(args) == 2 && args[0] == "--tsfg-lsp-v1" && args[1] == "--serve" {
-		return runTsfgLspV1(ctx, input, output, true)
+		return lsp.RunV1(ctx, input, output, true)
 	}
 	return errors.New("tsfg-frontend requires --tsfg-hir-v1 or --tsfg-lsp-v1 [--serve]")
 }

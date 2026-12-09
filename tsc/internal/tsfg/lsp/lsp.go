@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Real TypeScript 7.0.2 Language Service Backend (`--tsfg-lsp-v1`) for tsfg-lsp.
-package main
+package lsp
 
 import (
 	"bufio"
@@ -16,68 +16,73 @@ import (
 	"github.com/microsoft/typescript-go/internal/compiler"
 	"github.com/microsoft/typescript-go/internal/json"
 	"github.com/microsoft/typescript-go/internal/scanner"
+	"github.com/microsoft/typescript-go/internal/tsfg/compat"
+	tsfghir "github.com/microsoft/typescript-go/internal/tsfg/hir"
+	"github.com/microsoft/typescript-go/internal/tsfg/prelude"
+	"github.com/microsoft/typescript-go/internal/tsfg/schema"
+	tsfgtypes "github.com/microsoft/typescript-go/internal/tsfg/types"
 )
 
-type tsfgLspPosition struct {
+type Position struct {
 	Line      int `json:"line"`
 	Character int `json:"character"`
 }
 
-type tsfgLspRange struct {
-	Start tsfgLspPosition `json:"start"`
-	End   tsfgLspPosition `json:"end"`
+type Range struct {
+	Start Position `json:"start"`
+	End   Position `json:"end"`
 }
 
-type tsfgLspLocation struct {
+type Location struct {
 	File  string       `json:"file"`
-	Range tsfgLspRange `json:"range"`
+	Range Range `json:"range"`
 }
 
-type tsfgLspDiagnostic struct {
+type Diagnostic struct {
 	Code     string       `json:"code"`
 	RuleID   string       `json:"ruleId,omitempty"`
 	Message  string       `json:"message"`
-	Range    tsfgLspRange `json:"range"`
+	Range    Range `json:"range"`
 	Severity int          `json:"severity"` // 1=Error, 2=Warning, 3=Info
 	Source   string       `json:"source"`
 }
 
-type tsfgLspHover struct {
+type Hover struct {
 	Contents string        `json:"contents"`
-	Range    *tsfgLspRange `json:"range,omitempty"`
+	Range    *Range `json:"range,omitempty"`
 }
 
-type tsfgLspCompletionItem struct {
+type CompletionItem struct {
 	Label  string `json:"label"`
 	Kind   int    `json:"kind"`
 	Detail string `json:"detail,omitempty"`
 }
 
-type tsfgLspDocumentSymbol struct {
+type DocumentSymbol struct {
 	Name           string                  `json:"name"`
 	Detail         string                  `json:"detail,omitempty"`
 	Kind           int                     `json:"kind"`
-	Range          tsfgLspRange            `json:"range"`
-	SelectionRange tsfgLspRange            `json:"selectionRange"`
-	Children       []tsfgLspDocumentSymbol `json:"children,omitempty"`
+	Range          Range            `json:"range"`
+	SelectionRange Range            `json:"selectionRange"`
+	Children       []DocumentSymbol `json:"children,omitempty"`
 }
 
-type tsfgLspParamInfo struct {
+type ParamInfo struct {
 	Label string `json:"label"`
 }
 
-type tsfgLspSignatureInfo struct {
+type SignatureInfo struct {
 	Label      string             `json:"label"`
-	Parameters []tsfgLspParamInfo `json:"parameters"`
+	Parameters []ParamInfo `json:"parameters"`
 }
 
-type tsfgLspSignatureHelp struct {
-	Signatures      []tsfgLspSignatureInfo `json:"signatures"`
+type SignatureHelp struct {
+	Signatures      []SignatureInfo `json:"signatures"`
 	ActiveSignature int                    `json:"activeSignature"`
 	ActiveParameter int                    `json:"activeParameter"`
 }
 
-type tsfgLspRequest struct {
+type Request struct {
 	Action         string            `json:"action"` // "diagnostics", "hover", "definition", "completion", "documentSymbol", "signatureHelp", "references"
 	File           string            `json:"file"`
 	Files          map[string]string `json:"files"`
@@ -86,20 +91,20 @@ type tsfgLspRequest struct {
 	PrevSignatures map[string]string `json:"prevSignatures,omitempty"`
 }
 
-type tsfgLspResponse struct {
+type Response struct {
 	Status        string                  `json:"status"`
-	Diagnostics   []tsfgLspDiagnostic     `json:"diagnostics,omitempty"`
-	Hover         *tsfgLspHover           `json:"hover,omitempty"`
-	Definition    *tsfgLspLocation        `json:"definition,omitempty"`
-	Completions   []tsfgLspCompletionItem `json:"completions,omitempty"`
-	Symbols       []tsfgLspDocumentSymbol `json:"symbols,omitempty"`
-	SignatureHelp *tsfgLspSignatureHelp   `json:"signatureHelp,omitempty"`
-	References    []tsfgLspLocation       `json:"references,omitempty"`
+	Diagnostics   []Diagnostic     `json:"diagnostics,omitempty"`
+	Hover         *Hover           `json:"hover,omitempty"`
+	Definition    *Location        `json:"definition,omitempty"`
+	Completions   []CompletionItem `json:"completions,omitempty"`
+	Symbols       []DocumentSymbol `json:"symbols,omitempty"`
+	SignatureHelp *SignatureHelp   `json:"signatureHelp,omitempty"`
+	References    []Location       `json:"references,omitempty"`
 	Signatures    map[string]string       `json:"signatures,omitempty"`
 	Error         string                  `json:"error,omitempty"`
 }
 
-func lspWriteJSON(output io.Writer, resp tsfgLspResponse) error {
+func lspWriteJSON(output io.Writer, resp Response) error {
 	encoded, err := json.Marshal(resp, json.Deterministic(true))
 	if err != nil {
 		return err
@@ -110,9 +115,9 @@ func lspWriteJSON(output io.Writer, resp tsfgLspResponse) error {
 }
 
 func lspHasDec(check *checker.Checker, node *ast.Node, names ...string) bool {
-	decs, _ := extractOwnedDecorators(check, node)
+	decs, _ := tsfghir.ExtractOwnedDecorators(check, node)
 	for _, n := range names {
-		if hasDecorator(decs, n) {
+		if tsfghir.HasDecorator(decs, n) {
 			return true
 		}
 	}
@@ -123,7 +128,7 @@ func lspPropNameText(node *ast.Node) string {
 	if node == nil {
 		return ""
 	}
-	if s, ok := safePropNameText(node); ok {
+	if s, ok := schema.SafePropNameText(node); ok {
 		return s
 	}
 	return "<computed>"
@@ -151,18 +156,18 @@ func readBoundedLine(reader *bufio.Reader, maxBytes int) ([]byte, bool, error) {
 	}
 }
 
-func runTsfgLspV1(ctx context.Context, input io.Reader, output io.Writer, serve bool) error {
+func RunV1(ctx context.Context, input io.Reader, output io.Writer, serve bool) error {
 	if !serve {
-		raw, err := io.ReadAll(io.LimitReader(input, tsfgMaxHirRequestBytes+1))
+		raw, err := io.ReadAll(io.LimitReader(input, tsfghir.MaxHirRequestBytes+1))
 		if err != nil {
-			return lspWriteJSON(output, tsfgLspResponse{Status: "error", Error: fmt.Sprintf("failed to read stdin: %v", err)})
+			return lspWriteJSON(output, Response{Status: "error", Error: fmt.Sprintf("failed to read stdin: %v", err)})
 		}
-		if len(raw) > tsfgMaxHirRequestBytes {
-			return lspWriteJSON(output, tsfgLspResponse{Status: "error", Error: fmt.Sprintf("request exceeds maximum size of %d bytes", tsfgMaxHirRequestBytes)})
+		if len(raw) > tsfghir.MaxHirRequestBytes {
+			return lspWriteJSON(output, Response{Status: "error", Error: fmt.Sprintf("request exceeds maximum size of %d bytes", tsfghir.MaxHirRequestBytes)})
 		}
-		var req tsfgLspRequest
+		var req Request
 		if err := json.Unmarshal(raw, &req); err != nil {
-			return lspWriteJSON(output, tsfgLspResponse{Status: "error", Error: err.Error()})
+			return lspWriteJSON(output, Response{Status: "error", Error: err.Error()})
 		}
 		resp := handleTsfgLspRequest(ctx, &req)
 		return lspWriteJSON(output, resp)
@@ -171,17 +176,17 @@ func runTsfgLspV1(ctx context.Context, input io.Reader, output io.Writer, serve 
 	// Persistent line-delimited JSON server mode with strictly bounded per-line memory.
 	reader := bufio.NewReaderSize(input, 64*1024)
 	for {
-		line, tooLong, err := readBoundedLine(reader, tsfgMaxHirRequestBytes)
+		line, tooLong, err := readBoundedLine(reader, tsfghir.MaxHirRequestBytes)
 		if tooLong {
-			if werr := lspWriteJSON(output, tsfgLspResponse{Status: "error", Error: fmt.Sprintf("request exceeds maximum size of %d bytes", tsfgMaxHirRequestBytes)}); werr != nil {
+			if werr := lspWriteJSON(output, Response{Status: "error", Error: fmt.Sprintf("request exceeds maximum size of %d bytes", tsfghir.MaxHirRequestBytes)}); werr != nil {
 				return werr
 			}
 		} else if len(line) > 0 {
 			trimmed := strings.TrimSpace(string(line))
 			if trimmed != "" {
-				var req tsfgLspRequest
+				var req Request
 				if jerr := json.Unmarshal([]byte(trimmed), &req); jerr != nil {
-					if werr := lspWriteJSON(output, tsfgLspResponse{Status: "error", Error: jerr.Error()}); werr != nil {
+					if werr := lspWriteJSON(output, Response{Status: "error", Error: jerr.Error()}); werr != nil {
 						return werr
 					}
 				} else {
@@ -201,39 +206,44 @@ func runTsfgLspV1(ctx context.Context, input io.Reader, output io.Writer, serve 
 	}
 }
 
-func handleTsfgLspRequest(ctx context.Context, req *tsfgLspRequest) tsfgLspResponse {
+// HandleRequest executes a single LSP request against a fresh TypeScript 7.0.2 Program.
+func HandleRequest(ctx context.Context, req *Request) Response {
+	return handleTsfgLspRequest(ctx, req)
+}
+
+func handleTsfgLspRequest(ctx context.Context, req *Request) Response {
 	if len(req.Files) == 0 {
-		return tsfgLspResponse{Status: "error", Error: "files map is empty"}
+		return Response{Status: "error", Error: "files map is empty"}
 	}
-	hirFiles := make([]inputFile, 0, len(req.Files))
+	hirFiles := make([]schema.InputFile, 0, len(req.Files))
 	var paths []string
 	for k := range req.Files {
 		paths = append(paths, k)
 	}
 	sort.Strings(paths)
 	for _, k := range paths {
-		hirFiles = append(hirFiles, inputFile{Path: k, Content: req.Files[k]})
+		hirFiles = append(hirFiles, schema.InputFile{Path: k, Content: req.Files[k]})
 	}
 	targetFile := req.File
 	if req.File != "" {
-		if !isInvalidVirtualFilePath(req.File) {
-			targetFile = normalizeVirtualPath(req.File)
+		if !tsfghir.IsInvalidVirtualFilePath(req.File) {
+			targetFile = tsfghir.NormalizeVirtualPath(req.File)
 		}
 	} else if len(paths) > 0 {
-		if !isInvalidVirtualFilePath(paths[0]) {
-			targetFile = normalizeVirtualPath(paths[0])
+		if !tsfghir.IsInvalidVirtualFilePath(paths[0]) {
+			targetFile = tsfghir.NormalizeVirtualPath(paths[0])
 		} else {
 			targetFile = paths[0]
 		}
 	}
 
-	prog, fileMap, preDiags := buildTsfgProgram(tsfgHirRequest{
+	prog, fileMap, preDiags := tsfghir.BuildProgram(schema.Request{
 		RootFile: targetFile,
 		Files:    hirFiles,
 	})
-	sf := lookupFileMap(fileMap, targetFile)
-	if sf == nil && req.File == "" && len(paths) > 0 && !isInvalidVirtualFilePath(paths[0]) {
-		sf = lookupFileMap(fileMap, normalizeVirtualPath(paths[0]))
+	sf := tsfghir.LookupFileMap(fileMap, targetFile)
+	if sf == nil && req.File == "" && len(paths) > 0 && !tsfghir.IsInvalidVirtualFilePath(paths[0]) {
+		sf = tsfghir.LookupFileMap(fileMap, tsfghir.NormalizeVirtualPath(paths[0]))
 	}
 	if sf != nil {
 		targetFile = sf.FileName()
@@ -245,14 +255,14 @@ func handleTsfgLspRequest(ctx context.Context, req *tsfgLspRequest) tsfgLspRespo
 		if diagFile == resolvedTarget || (req.File != "" && diagFile == req.File) {
 			return true
 		}
-		if !isInvalidVirtualFilePath(diagFile) && !isInvalidVirtualFilePath(resolvedTarget) {
-			np := normalizeVirtualPath(diagFile)
-			if sameVirtualPath(np, resolvedTarget) {
+		if !tsfghir.IsInvalidVirtualFilePath(diagFile) && !tsfghir.IsInvalidVirtualFilePath(resolvedTarget) {
+			np := tsfghir.NormalizeVirtualPath(diagFile)
+			if tsfghir.SameVirtualPath(np, resolvedTarget) {
 				return true
 			}
-			if isWindowsDrivePath(resolvedTarget) && !isWindowsDrivePath(np) {
-				winNp := normalizeVirtualPath(resolvedTarget[:2] + "/" + strings.TrimPrefix(np, "/"))
-				if sameVirtualPath(winNp, resolvedTarget) {
+			if prelude.IsWindowsDrivePath(resolvedTarget) && !prelude.IsWindowsDrivePath(np) {
+				winNp := tsfghir.NormalizeVirtualPath(resolvedTarget[:2] + "/" + strings.TrimPrefix(np, "/"))
+				if tsfghir.SameVirtualPath(winNp, resolvedTarget) {
 					return true
 				}
 			}
@@ -264,39 +274,39 @@ func handleTsfgLspRequest(ctx context.Context, req *tsfgLspRequest) tsfgLspRespo
 		reqFilePresent := req.File == ""
 		if !reqFilePresent {
 			for _, k := range paths {
-				if k == req.File || (!isInvalidVirtualFilePath(k) && !isInvalidVirtualFilePath(req.File) && sameVirtualPath(normalizeVirtualPath(k), targetFile)) {
+				if k == req.File || (!tsfghir.IsInvalidVirtualFilePath(k) && !tsfghir.IsInvalidVirtualFilePath(req.File) && tsfghir.SameVirtualPath(tsfghir.NormalizeVirtualPath(k), targetFile)) {
 					reqFilePresent = true
 					break
 				}
 			}
 		}
 		if reqFilePresent && isDiagAction && len(preDiags) > 0 {
-			var diags []tsfgLspDiagnostic
+			var diags []Diagnostic
 			for _, pd := range preDiags {
 				if req.File != "" && !preDiagMatchesTarget(pd.Span.File, targetFile) {
 					continue
 				}
-				diags = append(diags, tsfgLspDiagnostic{
+				diags = append(diags, Diagnostic{
 					Code: pd.Code, RuleID: pd.RuleID, Message: pd.Message, Severity: 1, Source: "tsfg-lsp",
 				})
 			}
 			if len(diags) > 0 {
-				return tsfgLspResponse{Status: "ok", Diagnostics: diags}
+				return Response{Status: "ok", Diagnostics: diags}
 			}
 		}
-		return tsfgLspResponse{Status: "error", Error: "failed to resolve target file in TypeScript program"}
+		return Response{Status: "error", Error: "failed to resolve target file in TypeScript program"}
 	}
 	switch req.Action {
 	case "", "diagnostics":
-		// Reuse the single already-built Program via compileTsfgHirWithProgram so IDE diagnostics
+		// Reuse the single already-built Program via tsfghir.CompileWithProgram so IDE diagnostics
 		// are 100% identical to the real compiler without constructing a duplicate Program!
-		hirResp := compileTsfgHirWithProgram(ctx, prog, fileMap, tsfgHirRequest{
+		hirResp := tsfghir.CompileWithProgram(ctx, prog, fileMap, schema.Request{
 			RootFile: targetFile,
 			Files:    hirFiles,
 		}, true)
-		var diags []tsfgLspDiagnostic
+		var diags []Diagnostic
 		seenDiag := map[string]bool{}
-		addDiag := func(d tsfgLspDiagnostic) {
+		addDiag := func(d Diagnostic) {
 			k := fmt.Sprintf("%s:%d:%d:%s", d.Code, d.Range.Start.Line, d.Range.Start.Character, d.Message)
 			if seenDiag[k] {
 				return
@@ -308,7 +318,7 @@ func handleTsfgLspRequest(ctx context.Context, req *tsfgLspRequest) tsfgLspRespo
 			if !preDiagMatchesTarget(pd.Span.File, sf.FileName()) {
 				continue
 			}
-			addDiag(tsfgLspDiagnostic{
+			addDiag(Diagnostic{
 				Code: pd.Code, RuleID: pd.RuleID, Message: pd.Message, Range: lspRangeFromSpan(pd.Span), Severity: 1, Source: "tsfg-lsp",
 			})
 		}
@@ -320,7 +330,7 @@ func handleTsfgLspRequest(ctx context.Context, req *tsfgLspRequest) tsfgLspRespo
 			if hd.Severity == "warning" {
 				sev = 2
 			}
-			addDiag(tsfgLspDiagnostic{
+			addDiag(Diagnostic{
 				Code: hd.Code, RuleID: hd.RuleID, Message: hd.Message, Range: lspRangeFromSpan(hd.Span), Severity: sev, Source: "tsfg-lsp",
 			})
 		}
@@ -328,12 +338,12 @@ func handleTsfgLspRequest(ctx context.Context, req *tsfgLspRequest) tsfgLspRespo
 		defer release()
 		anySyntaxBroken := false
 		for _, pf := range prog.GetSourceFiles() {
-			if pf != nil && !isTsfgPreludePath(pf.FileName()) && len(prog.GetSyntacticDiagnostics(ctx, pf)) > 0 {
+			if pf != nil && !prelude.IsPath(pf.FileName()) && len(prog.GetSyntacticDiagnostics(ctx, pf)) > 0 {
 				anySyntaxBroken = true
 				break
 			}
 		}
-		hir := newLspHirResolver(ctx, prog, fileMap, check, hirFiles, targetFile, false)
+		hir := tsfghir.NewLspResolver(ctx, prog, fileMap, check, hirFiles, targetFile, false)
 		sigs, hrWarnings := lspCollectHotReloadSignatures(hir, check, sf, prog.GetSyntacticDiagnostics(ctx, sf), anySyntaxBroken, req.PrevSignatures, hirResp.Program)
 		for _, w := range hrWarnings {
 			addDiag(w)
@@ -347,56 +357,56 @@ func handleTsfgLspRequest(ctx context.Context, req *tsfgLspRequest) tsfgLspRespo
 			}
 			return diags[i].Code < diags[j].Code
 		})
-		return tsfgLspResponse{Status: "ok", Diagnostics: diags, Signatures: sigs}
+		return Response{Status: "ok", Diagnostics: diags, Signatures: sigs}
 	case "hover":
 		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
 		defer release()
-		hir := newLspHirResolver(ctx, prog, fileMap, check, hirFiles, targetFile, false)
-		return tsfgLspResponse{Status: "ok", Hover: lspHover(hir, check, sf, req.Line, req.Character)}
+		hir := tsfghir.NewLspResolver(ctx, prog, fileMap, check, hirFiles, targetFile, false)
+		return Response{Status: "ok", Hover: lspHover(hir, check, sf, req.Line, req.Character)}
 	case "definition":
 		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
 		defer release()
-		return tsfgLspResponse{Status: "ok", Definition: lspDefinition(check, sf, req.Line, req.Character)}
+		return Response{Status: "ok", Definition: lspDefinition(check, sf, req.Line, req.Character)}
 	case "completion":
 		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
 		defer release()
-		hir := newLspHirResolver(ctx, prog, fileMap, check, hirFiles, targetFile, false)
-		return tsfgLspResponse{Status: "ok", Completions: lspCompletion(hir, prog, check, sf, req.Line, req.Character)}
+		hir := tsfghir.NewLspResolver(ctx, prog, fileMap, check, hirFiles, targetFile, false)
+		return Response{Status: "ok", Completions: lspCompletion(hir, prog, check, sf, req.Line, req.Character)}
 	case "documentSymbol":
 		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
 		defer release()
-		hir := newLspHirResolver(ctx, prog, fileMap, check, hirFiles, targetFile, false)
-		return tsfgLspResponse{Status: "ok", Symbols: lspDocumentSymbols(hir, check, sf)}
+		hir := tsfghir.NewLspResolver(ctx, prog, fileMap, check, hirFiles, targetFile, false)
+		return Response{Status: "ok", Symbols: lspDocumentSymbols(hir, check, sf)}
 	case "signatureHelp":
 		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
 		defer release()
-		hir := newLspHirResolver(ctx, prog, fileMap, check, hirFiles, targetFile, false)
-		return tsfgLspResponse{Status: "ok", SignatureHelp: lspSignatureHelp(hir, check, sf, req.Line, req.Character)}
+		hir := tsfghir.NewLspResolver(ctx, prog, fileMap, check, hirFiles, targetFile, false)
+		return Response{Status: "ok", SignatureHelp: lspSignatureHelp(hir, check, sf, req.Line, req.Character)}
 	case "references":
 		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
 		defer release()
-		return tsfgLspResponse{Status: "ok", References: lspReferences(prog, check, sf, req.Line, req.Character)}
+		return Response{Status: "ok", References: lspReferences(prog, check, sf, req.Line, req.Character)}
 	default:
-		return tsfgLspResponse{Status: "error", Error: "unknown LSP action: " + req.Action}
+		return Response{Status: "error", Error: "unknown LSP action: " + req.Action}
 	}
 }
 
-func lspRangeFromSpan(sp tsfgHirSpan) tsfgLspRange {
+func lspRangeFromSpan(sp schema.Span) Range {
 	endCol := sp.EndCol
 	if sp.EndLine == sp.StartLine && endCol <= sp.StartCol {
 		endCol = sp.StartCol + 1
 	}
-	return tsfgLspRange{
-		Start: tsfgLspPosition{Line: sp.StartLine, Character: sp.StartCol},
-		End:   tsfgLspPosition{Line: sp.EndLine, Character: endCol},
+	return Range{
+		Start: Position{Line: sp.StartLine, Character: sp.StartCol},
+		End:   Position{Line: sp.EndLine, Character: endCol},
 	}
 }
 
-func lspRangeFromNode(sf *ast.SourceFile, node *ast.Node) tsfgLspRange {
+func lspRangeFromNode(sf *ast.SourceFile, node *ast.Node) Range {
 	if sf == nil || node == nil {
-		return tsfgLspRange{}
+		return Range{}
 	}
-	return lspRangeFromSpan(nodeHirSpan(sf, node))
+	return lspRangeFromSpan(schema.NodeSpan(sf, node))
 }
 
 func lspOffsetFromLineChar(sf *ast.SourceFile, line, character int) int {
@@ -463,528 +473,6 @@ func lspOffsetFromLineChar(sf *ast.SourceFile, line, character int) int {
 	return pos
 }
 
-func lspSplitTopLevel(s string, sep byte) []string {
-	var parts []string
-	depth := 0
-	start := 0
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '<', '(', '[', '{':
-			depth++
-		case '>':
-			if i > 0 && (s[i-1] == '-' || s[i-1] == '=') {
-				continue // skip `->` and `=>` arrows
-			}
-			if depth > 0 {
-				depth--
-			}
-		case ')', ']', '}':
-			if depth > 0 {
-				depth--
-			}
-		default:
-			if s[i] == sep && depth == 0 {
-				parts = append(parts, strings.TrimSpace(s[start:i]))
-				start = i + 1
-			}
-		}
-	}
-	parts = append(parts, strings.TrimSpace(s[start:]))
-	return parts
-}
-
-func lspStripOuterParens(s string) string {
-	for len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' {
-		depth := 0
-		matchedEnd := false
-		for i := 0; i < len(s); i++ {
-			switch s[i] {
-			case '(', '<', '[', '{':
-				depth++
-			case '>':
-				if i > 0 && (s[i-1] == '-' || s[i-1] == '=') {
-					continue
-				}
-				depth--
-			case ')', ']', '}':
-				depth--
-				if depth == 0 && i == len(s)-1 {
-					matchedEnd = true
-				}
-			}
-			if depth == 0 && i < len(s)-1 {
-				break
-			}
-		}
-		if !matchedEnd {
-			break
-		}
-		s = strings.TrimSpace(s[1 : len(s)-1])
-	}
-	return s
-}
-
-func lspNormalizeTypeText(s string) string {
-	return lspNormalizeTypeTextDepth(s, 0, false)
-}
-
-func lspIsParamNameLhs(lhs string) bool {
-	lhs = strings.TrimSpace(lhs)
-	lhs = strings.TrimPrefix(lhs, "...")
-	lhs = strings.TrimSpace(lhs)
-	lhs = strings.TrimSuffix(lhs, "?")
-	lhs = strings.TrimSpace(lhs)
-	if lhs == "" {
-		return false
-	}
-	if (strings.HasPrefix(lhs, "{") && strings.HasSuffix(lhs, "}")) || (strings.HasPrefix(lhs, "[") && strings.HasSuffix(lhs, "]")) {
-		return true
-	}
-	for i := 0; i < len(lhs); i++ {
-		ch := lhs[i]
-		if i == 0 && ch >= '0' && ch <= '9' {
-			return false
-		}
-		if !lspIsWordByte(ch) {
-			return false
-		}
-	}
-	return true
-}
-
-func lspStripParamNamePrefix(p string, allowInternalTokens bool) (string, bool) {
-	p = strings.TrimSpace(p)
-	if colon := lspFindTopLevelColon(p); colon >= 0 && (!allowInternalTokens || !lspIsInternalHirTypeToken(p, colon)) {
-		lhs := strings.TrimSpace(p[:colon])
-		if lspIsParamNameLhs(lhs) {
-			isOpt := strings.HasSuffix(lhs, "?")
-			return strings.TrimSpace(p[colon+1:]), isOpt
-		}
-	}
-	return p, false
-}
-
-func lspNormalizeHotReloadParam(p string) string {
-	p, isOpt := lspStripParamNamePrefix(p, true)
-	if isOpt {
-		p = lspNormalizeTypeTextDepth(p, 0, true) + "|undefined"
-	}
-	return lspNormalizeTypeTextDepth(p, 0, true)
-}
-
-func lspSplitGenericSigPrefix(sig string) (string, string) {
-	sig = strings.TrimSpace(sig)
-	if !strings.HasPrefix(sig, "<") {
-		return "", sig
-	}
-	depth := 0
-	for i := 0; i < len(sig); i++ {
-		switch sig[i] {
-		case '<':
-			depth++
-		case '>':
-			if i > 0 && sig[i-1] == '=' {
-				continue
-			}
-			depth--
-			if depth == 0 {
-				return strings.TrimSpace(sig[:i+1]), strings.TrimSpace(sig[i+1:])
-			}
-		}
-	}
-	return "", sig
-}
-
-func lspNormalizeHotReloadSig(sig string) string {
-	tpPrefix, rest := lspSplitGenericSigPrefix(sig)
-	ps, rt, ok := lspParseSigParts(rest)
-	if !ok {
-		return lspNormalizeTypeTextDepth(sig, 0, true)
-	}
-	normPs := make([]string, len(ps))
-	for i, p := range ps {
-		normPs[i] = lspNormalizeHotReloadParam(p)
-	}
-	return tpPrefix + formatFnSigType(normPs, lspNormalizeTypeTextDepth(rt, 0, true))
-}
-
-func lspNormalizeTypeTextDepth(s string, depth int, allowInternalTokens bool) string {
-	s = strings.TrimSpace(s)
-	if s == "" || depth > 12 {
-		return s
-	}
-	s = lspStripOuterParens(s)
-	// Parse TS arrow function types (`(x: i32) => i8 | undefined`, `(x: i32) => i8[]`) and HIR `fn(...)`
-	// BEFORE union `|` splitting and trailing `[]` because `=>` has lower precedence than `|` and `[]` in TS!
-	if strings.HasPrefix(s, "fn(") {
-		if ps, rt, ok := parseFnSigType(s); ok {
-			for i, p := range ps {
-				ps[i] = lspNormalizeTypeTextDepth(p, depth+1, allowInternalTokens)
-			}
-			return formatFnSigType(ps, lspNormalizeTypeTextDepth(rt, depth+1, allowInternalTokens))
-		}
-	}
-	if strings.HasPrefix(s, "(") {
-		if closeParen, arrowIdx := lspFindTopLevelArrow(s); closeParen > 0 && arrowIdx > closeParen {
-			paramsPart := strings.TrimSpace(s[1:closeParen])
-			retPart := strings.TrimSpace(s[arrowIdx+2:])
-			var pTypes []string
-			if paramsPart != "" {
-				for _, p := range lspSplitTopLevel(paramsPart, ',') {
-					p, isOpt := lspStripParamNamePrefix(p, allowInternalTokens)
-					if isOpt {
-						p = lspNormalizeTypeTextDepth(p, depth+1, allowInternalTokens) + "|undefined"
-					}
-					pTypes = append(pTypes, lspNormalizeTypeTextDepth(p, depth+1, allowInternalTokens))
-				}
-			}
-			return formatFnSigType(pTypes, lspNormalizeTypeTextDepth(retPart, depth+1, allowInternalTokens))
-		}
-	}
-	// Top-level union canonicalization (`T | undefined` / `undefined | T` -> sorted `T|undefined`).
-	if uParts := lspSplitTopLevel(s, '|'); len(uParts) > 1 {
-		seen := map[string]bool{}
-		normParts := make([]string, 0, len(uParts))
-		for _, p := range uParts {
-			np := lspNormalizeTypeTextDepth(p, depth+1, allowInternalTokens)
-			if np != "" && !seen[np] {
-				seen[np] = true
-				normParts = append(normParts, np)
-			}
-		}
-		sort.Strings(normParts)
-		return strings.Join(normParts, "|")
-	}
-	// Canonicalize `readonly T[]` as `ReadonlyArray<T>` and `readonly [A, B]` / HIR `ro:[A,B]` as `readonly [A,B]`
-	// (avoiding any colon in the canonical LSP tuple spelling so TS param `ro: [A, B]` never collides!).
-	if rest, isRO := lspTrimReadonlyKeyword(s); isRO {
-		norm := lspNormalizeTypeTextDepth(rest, depth+1, allowInternalTokens)
-		if el, ok := parseGenericTypeArg(norm, "Array"); ok {
-			return "ReadonlyArray<" + el + ">"
-		}
-		if strings.HasPrefix(norm, "[") && strings.HasSuffix(norm, "]") {
-			return "readonly " + norm
-		}
-		return norm
-	}
-	if strings.HasPrefix(s, "ro:[") && strings.HasSuffix(s, "]") {
-		return "readonly " + lspNormalizeTypeTextDepth(s[3:], depth+1, allowInternalTokens)
-	}
-	// Trailing `[]` array shorthand -> canonical `Array<T>` matching HIR (bare `[]` is an empty tuple!).
-	if len(s) > 2 && strings.HasSuffix(s, "[]") {
-		base := strings.TrimSpace(s[:len(s)-2])
-		return "Array<" + lspNormalizeTypeTextDepth(base, depth+1, allowInternalTokens) + ">"
-	}
-	// Tuple `[A, B]` / named tuple `[a: A, b?: B]` -> `[A,B]` / `[A,B|undefined]`.
-	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
-		inner := strings.TrimSpace(s[1 : len(s)-1])
-		if inner == "" {
-			return "[]"
-		}
-		elems := lspSplitTopLevel(inner, ',')
-		for i, el := range elems {
-			el, isOpt := lspStripParamNamePrefix(el, allowInternalTokens)
-			if !isOpt && strings.HasSuffix(el, "?") {
-				isOpt = true
-				el = strings.TrimSpace(el[:len(el)-1])
-			}
-			nel := lspNormalizeTypeTextDepth(el, depth+1, allowInternalTokens)
-			if isOpt {
-				nel = lspNormalizeTypeTextDepth(nel+"|undefined", depth+1, allowInternalTokens)
-			}
-			elems[i] = nel
-		}
-		return "[" + strings.Join(elems, ",") + "]"
-	}
-	// Generic `Name<A, B>` -> canonical `Name<A,B>` (preserving `ReadonlyArray<T>`).
-	if lt := strings.IndexByte(s, '<'); lt > 0 && strings.HasSuffix(s, ">") {
-		name := strings.TrimSpace(s[:lt])
-		if !strings.ContainsAny(name, " ([{|") {
-			inner := s[lt+1 : len(s)-1]
-			args := lspSplitTopLevel(inner, ',')
-			for i, a := range args {
-				args[i] = lspNormalizeTypeTextDepth(a, depth+1, allowInternalTokens)
-			}
-			return name + "<" + strings.Join(args, ",") + ">"
-		}
-	}
-	// Inline object type literal `{ b: number, a: boolean }` -> canonical sorted `{a:bool;b:f64}`.
-	if strings.HasPrefix(s, "{") && strings.HasSuffix(s, "}") {
-		inner := strings.TrimSpace(s[1 : len(s)-1])
-		if inner == "" {
-			return "{}"
-		}
-		var rawMembers []string
-		mDepth := 0
-		mStart := 0
-		for i := 0; i < len(inner); i++ {
-			switch inner[i] {
-			case '(', '<', '[', '{':
-				mDepth++
-			case '>':
-				if i > 0 && (inner[i-1] == '-' || inner[i-1] == '=') {
-					continue
-				}
-				if mDepth > 0 {
-					mDepth--
-				}
-			case ')', ']', '}':
-				if mDepth > 0 {
-					mDepth--
-				}
-			case ';', ',':
-				if mDepth == 0 {
-					if part := strings.TrimSpace(inner[mStart:i]); part != "" {
-						rawMembers = append(rawMembers, part)
-					}
-					mStart = i + 1
-				}
-			}
-		}
-		if tail := strings.TrimSpace(inner[mStart:]); tail != "" {
-			rawMembers = append(rawMembers, tail)
-		}
-		normParamList := func(pPart string) []string {
-			var pNorms []string
-			if pPart == "" {
-				return pNorms
-			}
-			for _, mp := range lspSplitTopLevel(pPart, ',') {
-				mp, mpOpt := lspStripParamNamePrefix(mp, allowInternalTokens)
-				np := lspNormalizeTypeTextDepth(mp, depth+1, allowInternalTokens)
-				if mpOpt {
-					np = lspNormalizeTypeTextDepth(np+"|undefined", depth+1, allowInternalTokens)
-				}
-				pNorms = append(pNorms, np)
-			}
-			return pNorms
-		}
-		getterTypes := map[string]string{}
-		setterTypes := map[string]string{}
-		normMembers := make([]string, 0, len(rawMembers))
-		for _, m := range rawMembers {
-			if m == "..." {
-				normMembers = append(normMembers, "...")
-				continue
-			}
-			if colon := lspFindTopLevelColon(m); colon > 0 {
-				lhs := strings.TrimSpace(m[:colon])
-				rhs := strings.TrimSpace(m[colon+1:])
-				if strings.HasPrefix(lhs, "get ") || strings.HasPrefix(lhs, "get\t") || strings.HasPrefix(lhs, "get\n") {
-					gRest := strings.TrimSpace(lhs[len("get"):])
-					if lp := strings.IndexByte(gRest, '('); lp > 0 && strings.HasSuffix(gRest, ")") {
-						gName := strings.TrimSpace(gRest[:lp])
-						if gName != "" {
-							getterTypes[gName] = lspNormalizeTypeTextDepth(rhs, depth+1, allowInternalTokens)
-							continue
-						}
-					}
-				}
-				if lp := strings.IndexByte(lhs, '('); lp >= 0 && strings.HasSuffix(lhs, ")") {
-					mName := strings.TrimSpace(lhs[:lp])
-					pPart := strings.TrimSpace(lhs[lp+1 : len(lhs)-1])
-					pNorms := normParamList(pPart)
-					retNorm := lspNormalizeTypeTextDepth(rhs, depth+1, allowInternalTokens)
-					normMembers = append(normMembers, mName+"("+strings.Join(pNorms, ",")+"):"+retNorm)
-					continue
-				}
-				roPrefix := ""
-				if rest, isRO := lspTrimReadonlyKeyword(lhs); isRO {
-					roPrefix = "readonly "
-					lhs = rest
-				}
-				optSuffix := ""
-				if strings.HasSuffix(lhs, "?") {
-					optSuffix = "?"
-					lhs = strings.TrimSpace(strings.TrimSuffix(lhs, "?"))
-				}
-				valNorm := lspNormalizeTypeTextDepth(rhs, depth+1, allowInternalTokens)
-				if optSuffix != "" {
-					valNorm = lspNormalizeTypeTextDepth(valNorm+"|undefined", depth+1, allowInternalTokens)
-				}
-				normMembers = append(normMembers, roPrefix+lhs+optSuffix+":"+valNorm)
-				continue
-			}
-			if strings.HasPrefix(m, "set ") || strings.HasPrefix(m, "set\t") || strings.HasPrefix(m, "set\n") {
-				sRest := strings.TrimSpace(m[len("set"):])
-				if lp := strings.IndexByte(sRest, '('); lp > 0 && strings.HasSuffix(sRest, ")") {
-					sName := strings.TrimSpace(sRest[:lp])
-					pPart := strings.TrimSpace(sRest[lp+1 : len(sRest)-1])
-					pNorms := normParamList(pPart)
-					if sName != "" {
-						setterTypes[sName] = strings.Join(pNorms, ",")
-						continue
-					}
-				}
-			}
-			normMembers = append(normMembers, lspNormalizeTypeTextDepth(m, depth+1, allowInternalTokens))
-		}
-		for gName, gt := range getterTypes {
-			if _, hasSet := setterTypes[gName]; hasSet {
-				normMembers = append(normMembers, gName+":"+gt)
-			} else {
-				normMembers = append(normMembers, "readonly "+gName+":"+gt)
-			}
-		}
-		for sName, st := range setterTypes {
-			if _, hasGet := getterTypes[sName]; !hasGet {
-				normMembers = append(normMembers, "set "+sName+"("+st+")")
-			}
-		}
-		sort.Strings(normMembers)
-		return "{" + strings.Join(normMembers, ";") + "}"
-	}
-	return lspNormalizeTypeTextLeaf(s)
-}
-
-func lspIsInternalHirTypeToken(p string, colon int) bool {
-	if colon <= 0 || colon+1 >= len(p) {
-		return false
-	}
-	if p[colon-1] == ' ' || p[colon-1] == '\t' || p[colon+1] == ' ' || p[colon+1] == '\t' || p[colon+1] == '\n' || p[colon+1] == '\r' {
-		return false
-	}
-	lhs := p[:colon]
-	rhs := p[colon+1:]
-	switch lhs {
-	case "ro":
-		if c2 := strings.IndexByte(rhs, ':'); c2 > 0 {
-			return lspIsInternalHirTypeToken(rhs, c2)
-		}
-		return false
-	case "struct_lit":
-		end := len(rhs)
-		for i := 0; i < len(rhs); i++ {
-			switch rhs[i] {
-			case '|', '&', '[', ']', ')', '>', ',', ' ', '\t':
-				end = i
-				goto checkHex
-			}
-		}
-	checkHex:
-		tok := rhs[:end]
-		if len(tok) != 12 {
-			return false
-		}
-		for i := 0; i < len(tok); i++ {
-			ch := tok[i]
-			if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
-				return false
-			}
-		}
-		return true
-	case "type", "iface", "alias", "lsp_gen", "sym":
-		if strings.HasPrefix(rhs, "/") {
-			return strings.Contains(rhs[1:], ":")
-		}
-		if len(rhs) > 3 && ((rhs[0] >= 'a' && rhs[0] <= 'z') || (rhs[0] >= 'A' && rhs[0] <= 'Z')) && rhs[1] == ':' && (rhs[2] == '/' || rhs[2] == '\\') {
-			return strings.Contains(rhs[3:], ":")
-		}
-		return false
-	}
-	return false
-}
-
-func lspTrimReadonlyKeyword(s string) (string, bool) {
-	if len(s) > len("readonly") && strings.HasPrefix(s, "readonly") {
-		switch s[len("readonly")] {
-		case ' ', '\t', '\n', '\r':
-			return strings.TrimSpace(s[len("readonly"):]), true
-		}
-	}
-	return s, false
-}
-
-func lspFindTopLevelColon(s string) int {
-	depth := 0
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '(', '<', '[', '{':
-			depth++
-		case '>':
-			if i > 0 && (s[i-1] == '-' || s[i-1] == '=') {
-				continue
-			}
-			if depth > 0 {
-				depth--
-			}
-		case ')', ']', '}':
-			if depth > 0 {
-				depth--
-			}
-		case ':':
-			if depth == 0 {
-				return i
-			}
-		}
-	}
-	return -1
-}
-
-func lspIsWordByte(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
-}
-
-func lspCollapseTypeWhitespace(s string) string {
-	fields := strings.Fields(s)
-	if len(fields) == 0 {
-		return ""
-	}
-	var b strings.Builder
-	for i, f := range fields {
-		if i > 0 {
-			prev := fields[i-1]
-			if len(prev) > 0 && len(f) > 0 && lspIsWordByte(prev[len(prev)-1]) && lspIsWordByte(f[0]) {
-				b.WriteByte(' ')
-			}
-		}
-		b.WriteString(f)
-	}
-	return b.String()
-}
-
-func lspNormalizeTypeTextLeaf(s string) string {
-	norm := lspCollapseTypeWhitespace(s)
-	switch norm {
-	case "number":
-		return "f64"
-	case "boolean":
-		return "bool"
-	}
-	return norm
-}
-
-func lspFindTopLevelArrow(s string) (int, int) {
-	depth := 0
-	for i := 0; i < len(s)-1; i++ {
-		switch s[i] {
-		case '(', '<', '[', '{':
-			depth++
-		case '>':
-			if i > 0 && (s[i-1] == '-' || s[i-1] == '=') {
-				continue
-			}
-			if depth > 0 {
-				depth--
-			}
-		case ')', ']', '}':
-			if depth > 0 {
-				depth--
-			}
-			if depth == 0 && s[i] == ')' {
-				rest := strings.TrimSpace(s[i+1:])
-				if strings.HasPrefix(rest, "=>") {
-					idx := strings.Index(s[i+1:], "=>")
-					if idx >= 0 {
-						return i, i + 1 + idx
-					}
-				}
-				return -1, -1
-			}
-		}
-	}
-	return -1, -1
-}
 
 // lspFormatType formats a TypeScript checker type preserving fixed-width tsfg scalar aliases
 // (`i8`..`u64`, `isize`, `usize`, `f16`, `f32`, `f64`, `bool`) instead of erasing them to `number`/`boolean`.
@@ -998,7 +486,7 @@ func lspFormatTypeDepth(check *checker.Checker, t *checker.Type, depth int) stri
 	}
 	if alias := t.Alias(); alias != nil && alias.Symbol() != nil {
 		name := alias.Symbol().Name
-		if tsfgScalarTypes[name] {
+		if prelude.ScalarTypes[name] {
 			return name
 		}
 		if name == "Readonly" || name == "DeepReadonly" {
@@ -1030,7 +518,7 @@ func lspFormatTypeDepth(check *checker.Checker, t *checker.Type, depth int) stri
 		seen := map[string]bool{}
 		for _, m := range t.Types() {
 			s := lspFormatTypeDepth(check, m, depth+1)
-			if _, arrowIdx := lspFindTopLevelArrow(s); arrowIdx > 0 {
+			if _, arrowIdx := tsfgtypes.FindTopLevelArrow(s); arrowIdx > 0 {
 				s = "(" + s + ")"
 			}
 			if !seen[s] {
@@ -1117,23 +605,14 @@ func lspFormatTypeDepth(check *checker.Checker, t *checker.Type, depth int) stri
 
 func lspFormatDeclType(check *checker.Checker, sf *ast.SourceFile, typeNode *ast.Node, fallback *checker.Type) string {
 	if typeNode != nil {
-		return lspNormalizeTypeText(trimmedNodeText(sf, typeNode))
+		return tsfgtypes.NormalizeTypeText(schema.TrimmedNodeText(sf, typeNode))
 	}
 	if fallback != nil {
-		return lspNormalizeTypeText(lspFormatType(check, fallback))
+		return tsfgtypes.NormalizeTypeText(lspFormatType(check, fallback))
 	}
 	return "unknown"
 }
 
-func inferUntypedNumericLiteralType(tok string, negated bool) string {
-	if strings.ContainsAny(tok, ".eE") && !strings.HasPrefix(tok, "0x") && !strings.HasPrefix(tok, "0X") {
-		return "f64"
-	}
-	if val, ok := parseExactIntLiteral(tok, negated); !ok || !checkIntLiteralInRange(val, "i32") {
-		return "unknown"
-	}
-	return "i32"
-}
 
 func lspInferUntypedLiteralType(sf *ast.SourceFile, initNode *ast.Node) string {
 	if sf == nil || initNode == nil {
@@ -1144,7 +623,7 @@ func lspInferUntypedLiteralType(sf *ast.SourceFile, initNode *ast.Node) string {
 	}
 	switch initNode.Kind {
 	case ast.KindNumericLiteral:
-		return inferUntypedNumericLiteralType(trimmedNodeText(sf, initNode), false)
+		return compat.InferUntypedNumericLiteralType(schema.TrimmedNodeText(sf, initNode), false)
 	case ast.KindPrefixUnaryExpression:
 		pu := initNode.AsPrefixUnaryExpression()
 		if pu.Operator == ast.KindMinusToken && pu.Operand != nil {
@@ -1153,7 +632,7 @@ func lspInferUntypedLiteralType(sf *ast.SourceFile, initNode *ast.Node) string {
 				opnd = opnd.AsParenthesizedExpression().Expression
 			}
 			if opnd != nil && opnd.Kind == ast.KindNumericLiteral {
-				return inferUntypedNumericLiteralType(trimmedNodeText(sf, opnd), true)
+				return compat.InferUntypedNumericLiteralType(schema.TrimmedNodeText(sf, opnd), true)
 			}
 		}
 	case ast.KindAsExpression:
@@ -1161,13 +640,13 @@ func lspInferUntypedLiteralType(sf *ast.SourceFile, initNode *ast.Node) string {
 		if ast.IsConstTypeReference(ae.Type) {
 			return ""
 		}
-		return trimmedNodeText(sf, ae.Type)
+		return schema.TrimmedNodeText(sf, ae.Type)
 	case ast.KindTypeAssertionExpression:
 		ta := initNode.AsTypeAssertion()
 		if ast.IsConstTypeReference(ta.Type) {
 			return ""
 		}
-		return trimmedNodeText(sf, ta.Type)
+		return schema.TrimmedNodeText(sf, ta.Type)
 	case ast.KindArrayLiteralExpression:
 		al := initNode.AsArrayLiteralExpression()
 		if len(al.Elements.Nodes) > 0 {
@@ -1211,7 +690,7 @@ func lspTypeParamsOfOwner(decl *ast.Node) []*ast.Node {
 }
 
 func lspParseNamedGeneric(s string) (string, []string, bool) {
-	s = strings.TrimSpace(lspStripOuterParens(s))
+	s = strings.TrimSpace(tsfgtypes.StripOuterParens(s))
 	lt := strings.IndexByte(s, '<')
 	if lt <= 0 || !strings.HasSuffix(s, ">") {
 		return "", nil, false
@@ -1224,7 +703,7 @@ func lspParseNamedGeneric(s string) (string, []string, bool) {
 	if inner == "" {
 		return base, nil, true
 	}
-	return base, lspSplitTopLevel(inner, ','), true
+	return base, tsfgtypes.SplitTopLevel(inner, ','), true
 }
 
 func lspMatchTypePattern(pattern, actual string, tpSet map[string]bool, out map[string]string) {
@@ -1235,8 +714,8 @@ func lspMatchTypePatternDepth(pattern, actual string, tpSet map[string]bool, out
 	if depth > 10 || pattern == "" || actual == "" || (actual == "unknown" && !allowUnknown) {
 		return
 	}
-	p := lspNormalizeTypeText(pattern)
-	a := lspNormalizeTypeText(actual)
+	p := tsfgtypes.NormalizeTypeText(pattern)
+	a := tsfgtypes.NormalizeTypeText(actual)
 	if p == "" || a == "" || (a == "unknown" && !allowUnknown) {
 		return
 	}
@@ -1247,32 +726,32 @@ func lspMatchTypePatternDepth(pattern, actual string, tpSet map[string]bool, out
 		return
 	}
 	// Strip optional/nullish union wrappers when matching single non-nullish arm
-	pNonNull := removeNullishUnion(p)
-	aNonNull := removeNullishUnion(a)
+	pNonNull := tsfgtypes.RemoveNullishUnion(p)
+	aNonNull := tsfgtypes.RemoveNullishUnion(a)
 	if pNonNull != p && pNonNull != "" && pNonNull != "never" {
 		lspMatchTypePatternDepth(pNonNull, aNonNull, tpSet, out, allowUnknown, depth+1)
 		return
 	}
-	if e1, ok1 := extractIndexableElem(p); ok1 {
-		if e2, ok2 := extractIndexableElem(a); ok2 {
+	if e1, ok1 := tsfgtypes.ExtractIndexableElem(p); ok1 {
+		if e2, ok2 := tsfgtypes.ExtractIndexableElem(a); ok2 {
 			lspMatchTypePatternDepth(e1, e2, tpSet, out, allowUnknown, depth+1)
 			return
 		}
-		if tup := parseTupleTypes(a); len(tup) > 0 {
-			lspMatchTypePatternDepth(e1, canonicalUnion(tup), tpSet, out, allowUnknown, depth+1)
+		if tup := tsfgtypes.ParseTupleTypes(a); len(tup) > 0 {
+			lspMatchTypePatternDepth(e1, tsfgtypes.CanonicalUnion(tup), tpSet, out, allowUnknown, depth+1)
 			return
 		}
 	}
-	if t1 := parseTupleTypes(p); len(t1) > 0 {
-		if t2 := parseTupleTypes(a); len(t2) == len(t1) {
+	if t1 := tsfgtypes.ParseTupleTypes(p); len(t1) > 0 {
+		if t2 := tsfgtypes.ParseTupleTypes(a); len(t2) == len(t1) {
 			for i := range t1 {
 				lspMatchTypePatternDepth(t1[i], t2[i], tpSet, out, allowUnknown, depth+1)
 			}
 			return
 		}
 	}
-	if p1, r1, ok1 := parseFnSigType(p); ok1 {
-		if p2, r2, ok2 := parseFnSigType(a); ok2 {
+	if p1, r1, ok1 := tsfgtypes.ParseFnSigType(p); ok1 {
+		if p2, r2, ok2 := tsfgtypes.ParseFnSigType(a); ok2 {
 			for i := 0; i < len(p1) && i < len(p2); i++ {
 				lspMatchTypePatternDepth(p1[i], p2[i], tpSet, out, allowUnknown, depth+1)
 			}
@@ -1290,12 +769,12 @@ func lspMatchTypePatternDepth(pattern, actual string, tpSet map[string]bool, out
 	}
 	if strings.HasPrefix(p, "{") && strings.HasSuffix(p, "}") && strings.HasPrefix(a, "{") && strings.HasSuffix(a, "}") {
 		inner := strings.TrimSpace(p[1 : len(p)-1])
-		for _, member := range lspSplitTopLevel(inner, ';') {
+		for _, member := range tsfgtypes.SplitTopLevel(inner, ';') {
 			member = strings.TrimSpace(member)
-			if rest, isRO := lspTrimReadonlyKeyword(member); isRO {
+			if rest, isRO := tsfgtypes.TrimReadonlyKeyword(member); isRO {
 				member = rest
 			}
-			colon := lspFindTopLevelColon(member)
+			colon := tsfgtypes.FindTopLevelColon(member)
 			if colon <= 0 {
 				continue
 			}
@@ -1346,7 +825,7 @@ func lspFindCtorParams(check *checker.Checker, cd *ast.ClassDeclaration, depth i
 	return nil, nil
 }
 
-func lspExtractTypeArgTextsFromExpr(hir *hirCompiler, check *checker.Checker, expr *ast.Node) []string {
+func lspExtractTypeArgTextsFromExpr(hir *tsfghir.Compiler, check *checker.Checker, expr *ast.Node) []string {
 	if expr == nil {
 		return nil
 	}
@@ -1388,7 +867,7 @@ func lspExtractTypeArgTextsFromExpr(hir *hirCompiler, check *checker.Checker, ex
 			return nil
 		}
 		eSF := ast.GetSourceFileOfNode(e)
-		if t := removeNullishUnion(hir.lspInferExprType(eSF, e)); t != "" && t != "unknown" {
+		if t := tsfgtypes.RemoveNullishUnion(hir.LspInferExprType(eSF, e)); t != "" && t != "unknown" {
 			t = lspDisplayHirType(hir, t)
 			for unwrap := 0; unwrap < 8; unwrap++ {
 				if strings.HasPrefix(t, "ro:deep:") {
@@ -1422,7 +901,7 @@ func lspExtractTypeArgTextsFromExpr(hir *hirCompiler, check *checker.Checker, ex
 		if ne.TypeArguments != nil && len(ne.TypeArguments.Nodes) > 0 {
 			out := make([]string, len(ne.TypeArguments.Nodes))
 			for i, ta := range ne.TypeArguments.Nodes {
-				out[i] = trimmedNodeText(sf, ta)
+				out[i] = schema.TrimmedNodeText(sf, ta)
 			}
 			return out
 		}
@@ -1453,12 +932,12 @@ func lspExtractTypeArgTextsFromExpr(hir *hirCompiler, check *checker.Checker, ex
 						if pd.Type == nil {
 							continue
 						}
-						at := hir.lspInferExprType(sf, arg)
+						at := hir.LspInferExprType(sf, arg)
 						if at == "" || at == "unknown" {
 							at = lspInferArgTypeText(hir, check, sf, arg)
 						}
 						if at != "" && at != "unknown" {
-							lspMatchTypePattern(trimmedNodeText(ctorSF, pd.Type), at, tpSet, matched)
+							lspMatchTypePattern(schema.TrimmedNodeText(ctorSF, pd.Type), at, tpSet, matched)
 						}
 					}
 				}
@@ -1471,7 +950,7 @@ func lspExtractTypeArgTextsFromExpr(hir *hirCompiler, check *checker.Checker, ex
 						subst[tpNames[i]] = inferred[i]
 						anySet = true
 					} else if def := tp.AsTypeParameterDeclaration().DefaultType; def != nil && declSF != nil {
-						inferred[i] = lspSubstituteTypeText(trimmedNodeText(declSF, def), subst)
+						inferred[i] = lspSubstituteTypeText(schema.TrimmedNodeText(declSF, def), subst)
 						subst[tpNames[i]] = inferred[i]
 						anySet = true
 					}
@@ -1529,7 +1008,7 @@ func lspExtractTypeArgTextsFromExpr(hir *hirCompiler, check *checker.Checker, ex
 					ga := decl.AsGetAccessorDeclaration()
 					tn = ga.Type
 					if tn == nil && ga.Body != nil {
-						if rt := removeNullishUnion(hir.lspInferBodyReturn(declSF, decl)); rt != "" && rt != "unknown" {
+						if rt := tsfgtypes.RemoveNullishUnion(hir.LspInferBodyReturn(declSF, decl)); rt != "" && rt != "unknown" {
 							if _, gargs, ok := lspParseNamedGeneric(lspDisplayHirType(hir, rt)); ok && len(gargs) > 0 {
 								out := make([]string, len(gargs))
 								for i, ga := range gargs {
@@ -1668,9 +1147,9 @@ func lspSubstituteTypeText(typeStr string, subst map[string]string) string {
 			scanTemplateChunk()
 			continue
 		}
-		if isIdentChar(ch) {
+		if tsfgtypes.IsIdentChar(ch) {
 			start := i
-			for i < len(typeStr) && isIdentChar(typeStr[i]) {
+			for i < len(typeStr) && tsfgtypes.IsIdentChar(typeStr[i]) {
 				i++
 			}
 			tok := typeStr[start:i]
@@ -1780,13 +1259,13 @@ func lspExtractTypeArgTextsFromTypeNode(sf *ast.SourceFile, tn *ast.Node) []stri
 	}
 	if tn.Kind == ast.KindTypeReference {
 		if tr := tn.AsTypeReferenceNode(); tr.TypeArguments != nil && len(tr.TypeArguments.Nodes) > 0 {
-			refName := entityNameText(tr.TypeName)
+			refName := schema.EntityNameText(tr.TypeName)
 			if (refName == "Readonly" || refName == "Partial" || refName == "Required" || refName == "NonNullable" || refName == "Read" || refName == "Write") && len(tr.TypeArguments.Nodes) == 1 {
 				return lspExtractTypeArgTextsFromTypeNode(sf, tr.TypeArguments.Nodes[0])
 			}
 			out := make([]string, len(tr.TypeArguments.Nodes))
 			for i, ta := range tr.TypeArguments.Nodes {
-				out[i] = trimmedNodeText(sf, ta)
+				out[i] = schema.TrimmedNodeText(sf, ta)
 			}
 			return out
 		}
@@ -1886,7 +1365,7 @@ func lspBindTypeParams(tps []*ast.Node, argTexts []string, declSF *ast.SourceFil
 			}
 			subst[tp.Name().Text()] = val
 		} else if def := tp.AsTypeParameterDeclaration().DefaultType; def != nil && declSF != nil {
-			rawDef := trimmedNodeText(declSF, def)
+			rawDef := schema.TrimmedNodeText(declSF, def)
 			if len(outerSubst) > 0 {
 				rawDef = lspSubstituteTypeText(rawDef, outerSubst)
 			}
@@ -1929,7 +1408,7 @@ func lspWalkHeritageToOwner(check *checker.Checker, curDecl, ownerDecl *ast.Node
 			var argTexts []string
 			if ewt.TypeArguments != nil && curSF != nil {
 				for _, ta := range ewt.TypeArguments.Nodes {
-					argTexts = append(argTexts, trimmedNodeText(curSF, ta))
+					argTexts = append(argTexts, schema.TrimmedNodeText(curSF, ta))
 				}
 			}
 			baseSubst := lspBindTypeParams(lspTypeParamsOfDecl(baseDecl), argTexts, ast.GetSourceFileOfNode(baseDecl), curSubst)
@@ -1941,7 +1420,7 @@ func lspWalkHeritageToOwner(check *checker.Checker, curDecl, ownerDecl *ast.Node
 	return nil, false
 }
 
-func lspResolveOwnerTypeSubst(hir *hirCompiler, check *checker.Checker, recvNode *ast.Node, decl *ast.Node) map[string]string {
+func lspResolveOwnerTypeSubst(hir *tsfghir.Compiler, check *checker.Checker, recvNode *ast.Node, decl *ast.Node) map[string]string {
 	ownerDecl := lspOwnerDeclOfMember(decl)
 	ownerTPs := lspTypeParamsOfDecl(ownerDecl)
 	if len(ownerTPs) == 0 || recvNode == nil {
@@ -2039,7 +1518,7 @@ func lspTextMentionsAnyTP(text string, tps []*ast.Node) bool {
 	return false
 }
 
-func lspFormatMemberTypeWithReceiver(hir *hirCompiler, check *checker.Checker, recvNode *ast.Node, decl *ast.Node, fallback *checker.Type) string {
+func lspFormatMemberTypeWithReceiver(hir *tsfghir.Compiler, check *checker.Checker, recvNode *ast.Node, decl *ast.Node, fallback *checker.Type) string {
 	raw := lspFormatDeclOrCheckerType(hir, check, decl, fallback)
 	tps := lspTypeParamsOfOwner(decl)
 	if len(tps) == 0 || recvNode == nil {
@@ -2104,12 +1583,12 @@ func lspFormatLiteralTagList(tags []string) string {
 	return strings.Join(parts, " | ")
 }
 
-func lspDisplayHirType(hir *hirCompiler, s string) string {
+func lspDisplayHirType(hir *tsfghir.Compiler, s string) string {
 	budget := 2048
 	return lspDisplayHirTypeDepth(hir, s, 0, map[string]bool{}, &budget)
 }
 
-func lspDisplayHirTypeDepth(hir *hirCompiler, s string, depth int, active map[string]bool, budget *int) string {
+func lspDisplayHirTypeDepth(hir *tsfghir.Compiler, s string, depth int, active map[string]bool, budget *int) string {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return s
@@ -2126,13 +1605,13 @@ func lspDisplayHirTypeDepth(hir *hirCompiler, s string, depth int, active map[st
 		return s
 	}
 	*budget -= len(s)
-	if uParts := lspSplitTopLevel(s, '|'); len(uParts) > 1 {
+	if uParts := tsfgtypes.SplitTopLevel(s, '|'); len(uParts) > 1 {
 		seen := map[string]bool{}
 		out := make([]string, 0, len(uParts))
 		for _, p := range uParts {
 			fp := lspDisplayHirTypeDepth(hir, p, depth+1, active, budget)
 			if fp != "" {
-				if _, _, isFn := parseFnSigType(strings.TrimSpace(p)); isFn {
+				if _, _, isFn := tsfgtypes.ParseFnSigType(strings.TrimSpace(p)); isFn {
 					fp = "(" + fp + ")"
 				}
 				if !seen[fp] {
@@ -2158,7 +1637,7 @@ func lspDisplayHirTypeDepth(hir *hirCompiler, s string, depth int, active map[st
 		return "Readonly<" + lspDisplayHirTypeDepth(hir, rest, depth+1, active, budget) + ">"
 	}
 	if strings.HasPrefix(s, "lsp_gen:") && hir != nil {
-		if td := hir.typeByID[s]; td != nil && td.Name != "" {
+		if td := hir.TypeByID(s); td != nil && td.Name != "" {
 			if gName, gArgs, ok := lspParseNamedGeneric(td.Name); ok && len(gArgs) > 0 {
 				out := make([]string, len(gArgs))
 				for i, a := range gArgs {
@@ -2173,7 +1652,7 @@ func lspDisplayHirTypeDepth(hir *hirCompiler, s string, depth int, active map[st
 		if active[s] || depth >= 4 || *budget <= 0 {
 			return "{...}"
 		}
-		if td := hir.typeByID[s]; td != nil {
+		if td := hir.TypeByID(s); td != nil {
 			active[s] = true
 			defer delete(active, s)
 			var parts []string
@@ -2242,14 +1721,14 @@ func lspDisplayHirTypeDepth(hir *hirCompiler, s string, depth int, active map[st
 		if inner == "" {
 			return "{}"
 		}
-		parts := lspSplitTopLevel(inner, ';')
+		parts := tsfgtypes.SplitTopLevel(inner, ';')
 		var formatted []string
 		for _, p := range parts {
 			p = strings.TrimSpace(p)
 			if p == "" {
 				continue
 			}
-			if colon := lspFindTopLevelColon(p); colon > 0 {
+			if colon := tsfgtypes.FindTopLevelColon(p); colon > 0 {
 				k := strings.TrimSpace(p[:colon])
 				v := lspDisplayHirTypeDepth(hir, strings.TrimSpace(p[colon+1:]), depth+1, active, budget)
 				formatted = append(formatted, k+": "+v)
@@ -2261,14 +1740,14 @@ func lspDisplayHirTypeDepth(hir *hirCompiler, s string, depth int, active map[st
 			return "{ " + strings.Join(formatted, "; ") + " }"
 		}
 	}
-	if ps, rt, ok := parseFnSigType(s); ok {
+	if ps, rt, ok := tsfgtypes.ParseFnSigType(s); ok {
 		dParams := make([]string, len(ps))
 		for i, p := range ps {
 			dParams[i] = fmt.Sprintf("arg%d: %s", i, lspDisplayHirTypeDepth(hir, p, depth+1, active, budget))
 		}
 		return fmt.Sprintf("(%s) => %s", strings.Join(dParams, ", "), lspDisplayHirTypeDepth(hir, rt, depth+1, active, budget))
 	}
-	if elems := parseTupleTypes(s); len(elems) > 0 {
+	if elems := tsfgtypes.ParseTupleTypes(s); len(elems) > 0 {
 		out := make([]string, len(elems))
 		for i, el := range elems {
 			out[i] = lspDisplayHirTypeDepth(hir, el, depth+1, active, budget)
@@ -2276,10 +1755,10 @@ func lspDisplayHirTypeDepth(hir *hirCompiler, s string, depth int, active map[st
 		return "[" + strings.Join(out, ", ") + "]"
 	}
 	if hir != nil && (strings.HasPrefix(s, "type:") || strings.HasPrefix(s, "iface:") || strings.HasPrefix(s, "alias:")) {
-		if td := hir.typeByID[s]; td != nil {
-			if decl := hir.classDeclByTypeID[s]; decl != nil && decl.Name() != nil {
+		if td := hir.TypeByID(s); td != nil {
+			if decl := hir.ClassDeclByTypeID(s); decl != nil && decl.Name() != nil {
 				baseName := decl.Name().Text()
-				if ns := qualifiedDeclPrefix(decl); ns != "" {
+				if ns := tsfghir.QualifiedDeclPrefix(decl); ns != "" {
 					baseName = ns + "." + baseName
 				}
 				if active[s] {
@@ -2289,8 +1768,8 @@ func lspDisplayHirTypeDepth(hir *hirCompiler, s string, depth int, active map[st
 				defer delete(active, s)
 				tps := lspTypeParamsOfDecl(decl)
 				if len(tps) > 0 {
-					subst := hir.classTypeSubst[s]
-					litSubst := hir.classLitSubst[s]
+					subst := hir.ClassTypeSubst(s)
+					litSubst := hir.ClassLitSubst(s)
 					args := make([]string, 0, len(tps))
 					for _, tp := range tps {
 						if tp.Name() != nil {
@@ -2341,7 +1820,7 @@ func lspDisplayHirTypeDepth(hir *hirCompiler, s string, depth int, active map[st
 	return b.String()
 }
 
-func lspFormatFuncSig(hir *hirCompiler, check *checker.Checker, decl *ast.Node) string {
+func lspFormatFuncSig(hir *tsfghir.Compiler, check *checker.Checker, decl *ast.Node) string {
 	if decl == nil {
 		return ""
 	}
@@ -2352,26 +1831,26 @@ func lspFormatFuncSig(hir *hirCompiler, check *checker.Checker, decl *ast.Node) 
 	switch decl.Kind {
 	case ast.KindFunctionDeclaration:
 		fd := decl.AsFunctionDeclaration()
-		params = runtimeParamNodes(fd.Parameters)
+		params = schema.RuntimeParamNodes(fd.Parameters)
 		retNode = fd.Type
 		bodyNode = fd.Body
 	case ast.KindMethodDeclaration:
 		md := decl.AsMethodDeclaration()
-		params = runtimeParamNodes(md.Parameters)
+		params = schema.RuntimeParamNodes(md.Parameters)
 		retNode = md.Type
 		bodyNode = md.Body
 	case ast.KindMethodSignature:
 		ms := decl.AsMethodSignatureDeclaration()
-		params = runtimeParamNodes(ms.Parameters)
+		params = schema.RuntimeParamNodes(ms.Parameters)
 		retNode = ms.Type
 	case ast.KindArrowFunction:
 		af := decl.AsArrowFunction()
-		params = runtimeParamNodes(af.Parameters)
+		params = schema.RuntimeParamNodes(af.Parameters)
 		retNode = af.Type
 		bodyNode = af.Body
 	case ast.KindFunctionExpression:
 		fe := decl.AsFunctionExpression()
-		params = runtimeParamNodes(fe.Parameters)
+		params = schema.RuntimeParamNodes(fe.Parameters)
 		retNode = fe.Type
 		bodyNode = fe.Body
 	default:
@@ -2386,7 +1865,7 @@ func lspFormatFuncSig(hir *hirCompiler, check *checker.Checker, decl *ast.Node) 
 		}
 		if pt == "" {
 			if pd.Type != nil {
-				pt = trimmedNodeText(declSF, pd.Type)
+				pt = schema.TrimmedNodeText(declSF, pd.Type)
 			} else if t := check.GetTypeAtLocation(p); t != nil {
 				pt = lspFormatType(check, t)
 			} else {
@@ -2397,16 +1876,16 @@ func lspFormatFuncSig(hir *hirCompiler, check *checker.Checker, decl *ast.Node) 
 		if pd.QuestionToken != nil && pd.Initializer == nil {
 			optMark = "?"
 		}
-		ps = append(ps, paramName(pd)+optMark+": "+pt)
+		ps = append(ps, tsfghir.ParamName(pd)+optMark+": "+pt)
 	}
 	rt := "void"
 	if retNode != nil {
-		rt = trimmedNodeText(declSF, retNode)
+		rt = schema.TrimmedNodeText(declSF, retNode)
 	} else {
 		inferred := ""
 		inferredRaw := ""
 		if bodyNode != nil {
-			inferredRaw = hir.lspInferBodyReturn(declSF, decl)
+			inferredRaw = hir.LspInferBodyReturn(declSF, decl)
 			if inferredRaw != "" && !strings.Contains(inferredRaw, "unknown") {
 				inferred = lspDisplayHirType(hir, inferredRaw)
 			}
@@ -2428,11 +1907,11 @@ func lspFormatFuncSig(hir *hirCompiler, check *checker.Checker, decl *ast.Node) 
 	return fmt.Sprintf("(%s) => %s", strings.Join(ps, ", "), rt)
 }
 
-func lspInferArgTypeText(hir *hirCompiler, check *checker.Checker, sf *ast.SourceFile, arg *ast.Node) string {
+func lspInferArgTypeText(hir *tsfghir.Compiler, check *checker.Checker, sf *ast.SourceFile, arg *ast.Node) string {
 	return lspInferArgTypeTextDepth(hir, check, sf, arg, 0)
 }
 
-func lspInferConstDisplayType(hir *hirCompiler, check *checker.Checker, sf *ast.SourceFile, expr *ast.Node, depth int) string {
+func lspInferConstDisplayType(hir *tsfghir.Compiler, check *checker.Checker, sf *ast.SourceFile, expr *ast.Node, depth int) string {
 	if expr == nil || depth > 8 {
 		return ""
 	}
@@ -2457,7 +1936,7 @@ func lspInferConstDisplayType(hir *hirCompiler, check *checker.Checker, sf *ast.
 			switch prop.Kind {
 			case ast.KindPropertyAssignment:
 				pa := prop.AsPropertyAssignment()
-				if pname, ok := safePropNameText(pa.Name()); ok {
+				if pname, ok := schema.SafePropNameText(pa.Name()); ok {
 					vt := lspInferConstDisplayType(hir, check, sf, pa.Initializer, depth+1)
 					if vt == "" {
 						vt = "unknown"
@@ -2466,7 +1945,7 @@ func lspInferConstDisplayType(hir *hirCompiler, check *checker.Checker, sf *ast.
 				}
 			case ast.KindShorthandPropertyAssignment:
 				sa := prop.AsShorthandPropertyAssignment()
-				if pname, ok := safePropNameText(sa.Name()); ok {
+				if pname, ok := schema.SafePropNameText(sa.Name()); ok {
 					vt := ""
 					if valSym := lspResolveShorthandValueSym(check, prop); valSym != nil {
 						vDecl := valSym.ValueDeclaration
@@ -2508,7 +1987,7 @@ func lspInferConstDisplayType(hir *hirCompiler, check *checker.Checker, sf *ast.
 	return lspInferArgTypeTextDepth(hir, check, sf, expr, depth+1)
 }
 
-func lspInferArgTypeTextDepth(hir *hirCompiler, check *checker.Checker, sf *ast.SourceFile, arg *ast.Node, depth int) string {
+func lspInferArgTypeTextDepth(hir *tsfghir.Compiler, check *checker.Checker, sf *ast.SourceFile, arg *ast.Node, depth int) string {
 	if arg == nil || depth > 8 {
 		return ""
 	}
@@ -2537,7 +2016,7 @@ func lspInferArgTypeTextDepth(hir *hirCompiler, check *checker.Checker, sf *ast.
 		return "bool"
 	case ast.KindBinaryExpression:
 		be := arg.AsBinaryExpression()
-		op := tokenToOpStr(be.OperatorToken.Kind)
+		op := schema.TokenToOpStr(be.OperatorToken.Kind)
 		if op == "<" || op == "<=" || op == ">" || op == ">=" || op == "===" || op == "!==" || op == "instanceof" {
 			return "bool"
 		}
@@ -2547,9 +2026,9 @@ func lspInferArgTypeTextDepth(hir *hirCompiler, check *checker.Checker, sf *ast.
 			if lt == "string" || rt == "string" {
 				return "string"
 			}
-			lLit := isNumericLiteralNode(be.Left)
-			rLit := isNumericLiteralNode(be.Right)
-			if res := binaryNumericResultType("+", lt, rt, lLit, rLit, be.Left, be.Right); res != "" {
+			lLit := schema.IsNumericLiteralNode(be.Left)
+			rLit := schema.IsNumericLiteralNode(be.Right)
+			if res := compat.BinaryNumericResultType("+", lt, rt, lLit, rLit, be.Left, be.Right); res != "" {
 				return res
 			}
 		}
@@ -2568,9 +2047,9 @@ func lspInferArgTypeTextDepth(hir *hirCompiler, check *checker.Checker, sf *ast.
 		}
 		lt := lspInferArgTypeTextDepth(hir, check, sf, be.Left, depth+1)
 		rt := lspInferArgTypeTextDepth(hir, check, sf, be.Right, depth+1)
-		lLit := isNumericLiteralNode(be.Left)
-		rLit := isNumericLiteralNode(be.Right)
-		if res := binaryNumericResultType(op, lt, rt, lLit, rLit, be.Left, be.Right); res != "" {
+		lLit := schema.IsNumericLiteralNode(be.Left)
+		rLit := schema.IsNumericLiteralNode(be.Right)
+		if res := compat.BinaryNumericResultType(op, lt, rt, lLit, rLit, be.Left, be.Right); res != "" {
 			return res
 		}
 	case ast.KindAsExpression:
@@ -2578,13 +2057,13 @@ func lspInferArgTypeTextDepth(hir *hirCompiler, check *checker.Checker, sf *ast.
 		if ast.IsConstTypeReference(ae.Type) {
 			return lspInferConstDisplayType(hir, check, sf, ae.Expression, depth+1)
 		}
-		return trimmedNodeText(sf, ae.Type)
+		return schema.TrimmedNodeText(sf, ae.Type)
 	case ast.KindTypeAssertionExpression:
 		ta := arg.AsTypeAssertion()
 		if ast.IsConstTypeReference(ta.Type) {
 			return lspInferConstDisplayType(hir, check, sf, ta.Expression, depth+1)
 		}
-		return trimmedNodeText(sf, ta.Type)
+		return schema.TrimmedNodeText(sf, ta.Type)
 	case ast.KindArrayLiteralExpression:
 		al := arg.AsArrayLiteralExpression()
 		if len(al.Elements.Nodes) > 0 {
@@ -2611,7 +2090,7 @@ func lspInferArgTypeTextDepth(hir *hirCompiler, check *checker.Checker, sf *ast.
 			switch prop.Kind {
 			case ast.KindPropertyAssignment:
 				pa := prop.AsPropertyAssignment()
-				if pname, ok := safePropNameText(pa.Name()); ok {
+				if pname, ok := schema.SafePropNameText(pa.Name()); ok {
 					vt := lspInferArgTypeTextDepth(hir, check, sf, pa.Initializer, depth+1)
 					if vt == "" {
 						vt = "unknown"
@@ -2622,7 +2101,7 @@ func lspInferArgTypeTextDepth(hir *hirCompiler, check *checker.Checker, sf *ast.
 				}
 			case ast.KindShorthandPropertyAssignment:
 				sa := prop.AsShorthandPropertyAssignment()
-				if pname, ok := safePropNameText(sa.Name()); ok {
+				if pname, ok := schema.SafePropNameText(sa.Name()); ok {
 					vt := ""
 					if valSym := lspResolveShorthandValueSym(check, prop); valSym != nil {
 						vDecl := valSym.ValueDeclaration
@@ -2656,8 +2135,8 @@ func lspInferArgTypeTextDepth(hir *hirCompiler, check *checker.Checker, sf *ast.
 	case ast.KindCallExpression:
 		ce := arg.AsCallExpression()
 		if ce.Expression.Kind == ast.KindIdentifier {
-			if conv, ok := tsfgConversionFuncs[ce.Expression.Text()]; ok && isOwnedPreludeSymbol(check, ce.Expression) {
-				return conv.target
+			if conv, ok := prelude.ConversionFuncs[ce.Expression.Text()]; ok && tsfghir.IsOwnedPreludeSymbol(check, ce.Expression) {
+				return conv.Target
 			}
 		}
 		if sym := resolveCanonicalSymbol(check, ce.Expression); sym != nil && sym.ValueDeclaration != nil {
@@ -2671,7 +2150,7 @@ func lspInferArgTypeTextDepth(hir *hirCompiler, check *checker.Checker, sf *ast.
 				if fd.TypeParameters != nil {
 					tps = fd.TypeParameters.Nodes
 				}
-				params = runtimeParamNodes(fd.Parameters)
+				params = schema.RuntimeParamNodes(fd.Parameters)
 				retNode = fd.Type
 				bodyNode = fd.Body
 			case ast.KindMethodDeclaration:
@@ -2679,7 +2158,7 @@ func lspInferArgTypeTextDepth(hir *hirCompiler, check *checker.Checker, sf *ast.
 				if md.TypeParameters != nil {
 					tps = md.TypeParameters.Nodes
 				}
-				params = runtimeParamNodes(md.Parameters)
+				params = schema.RuntimeParamNodes(md.Parameters)
 				retNode = md.Type
 				bodyNode = md.Body
 			case ast.KindMethodSignature:
@@ -2687,7 +2166,7 @@ func lspInferArgTypeTextDepth(hir *hirCompiler, check *checker.Checker, sf *ast.
 				if ms.TypeParameters != nil {
 					tps = ms.TypeParameters.Nodes
 				}
-				params = runtimeParamNodes(ms.Parameters)
+				params = schema.RuntimeParamNodes(ms.Parameters)
 				retNode = ms.Type
 			}
 			subst := map[string]string{}
@@ -2710,7 +2189,7 @@ func lspInferArgTypeTextDepth(hir *hirCompiler, check *checker.Checker, sf *ast.
 				if ce.TypeArguments != nil && len(ce.TypeArguments.Nodes) > 0 {
 					for i, ta := range ce.TypeArguments.Nodes {
 						if i < len(tpNames) && tpNames[i] != "" {
-							subst[tpNames[i]] = trimmedNodeText(sf, ta)
+							subst[tpNames[i]] = schema.TrimmedNodeText(sf, ta)
 						}
 					}
 				} else if ce.Arguments != nil {
@@ -2727,12 +2206,12 @@ func lspInferArgTypeTextDepth(hir *hirCompiler, check *checker.Checker, sf *ast.
 						}
 						pd := params[i].AsParameterDeclaration()
 						if pd.Type != nil {
-							at := hir.lspInferExprType(sf, a)
+							at := hir.LspInferExprType(sf, a)
 							if at == "" || at == "unknown" {
 								at = lspInferArgTypeTextDepth(hir, check, sf, a, depth+1)
 							}
 							if at != "" && at != "unknown" {
-								lspMatchTypePattern(trimmedNodeText(declSF, pd.Type), at, tpSet, matched)
+								lspMatchTypePattern(schema.TrimmedNodeText(declSF, pd.Type), at, tpSet, matched)
 							}
 						}
 					}
@@ -2745,13 +2224,13 @@ func lspInferArgTypeTextDepth(hir *hirCompiler, check *checker.Checker, sf *ast.
 				for i, tp := range tps {
 					if tpNames[i] != "" && subst[tpNames[i]] == "" {
 						if def := tp.AsTypeParameterDeclaration().DefaultType; def != nil {
-							subst[tpNames[i]] = lspSubstituteTypeText(trimmedNodeText(declSF, def), subst)
+							subst[tpNames[i]] = lspSubstituteTypeText(schema.TrimmedNodeText(declSF, def), subst)
 						}
 					}
 				}
 			}
 			if retNode != nil && declSF != nil {
-				raw := trimmedNodeText(declSF, retNode)
+				raw := schema.TrimmedNodeText(declSF, retNode)
 				if len(subst) > 0 {
 					return lspSubstituteTypeText(raw, subst)
 				}
@@ -2823,7 +2302,7 @@ func lspInferArgTypeTextDepth(hir *hirCompiler, check *checker.Checker, sf *ast.
 	return ""
 }
 
-func lspFormatNewExprType(hir *hirCompiler, check *checker.Checker, init *ast.Node) string {
+func lspFormatNewExprType(hir *tsfghir.Compiler, check *checker.Checker, init *ast.Node) string {
 	if init == nil {
 		return ""
 	}
@@ -2839,14 +2318,14 @@ func lspFormatNewExprType(hir *hirCompiler, check *checker.Checker, init *ast.No
 		return ""
 	}
 	sf := ast.GetSourceFileOfNode(init)
-	clsName := trimmedNodeText(sf, ne.Expression)
+	clsName := schema.TrimmedNodeText(sf, ne.Expression)
 	if clsName == "" {
 		return ""
 	}
 	return clsName + "<" + strings.Join(args, ", ") + ">"
 }
 
-func lspFormatInitDisplayType(hir *hirCompiler, check *checker.Checker, declSF *ast.SourceFile, init *ast.Node) string {
+func lspFormatInitDisplayType(hir *tsfghir.Compiler, check *checker.Checker, declSF *ast.SourceFile, init *ast.Node) string {
 	if init == nil {
 		return ""
 	}
@@ -2873,7 +2352,7 @@ func lspFormatInitDisplayType(hir *hirCompiler, check *checker.Checker, declSF *
 		}
 	}
 	if hir != nil {
-		if ir := hir.lspInferExprType(declSF, init); ir != "" {
+		if ir := hir.LspInferExprType(declSF, init); ir != "" {
 			if ir == "unknown" {
 				return "unknown"
 			}
@@ -2886,14 +2365,14 @@ func lspFormatInitDisplayType(hir *hirCompiler, check *checker.Checker, declSF *
 	return ""
 }
 
-func lspFormatDeclOrCheckerType(hir *hirCompiler, check *checker.Checker, decl *ast.Node, fallback *checker.Type) string {
+func lspFormatDeclOrCheckerType(hir *tsfghir.Compiler, check *checker.Checker, decl *ast.Node, fallback *checker.Type) string {
 	if decl != nil {
 		declSF := ast.GetSourceFileOfNode(decl)
 		switch decl.Kind {
 		case ast.KindParameter:
 			pd := decl.AsParameterDeclaration()
 			if pd.Type != nil {
-				return trimmedNodeText(declSF, pd.Type)
+				return schema.TrimmedNodeText(declSF, pd.Type)
 			}
 			if s := lspFormatInitDisplayType(hir, check, declSF, pd.Initializer); s != "" {
 				return s
@@ -2901,7 +2380,7 @@ func lspFormatDeclOrCheckerType(hir *hirCompiler, check *checker.Checker, decl *
 		case ast.KindPropertyDeclaration:
 			pd := decl.AsPropertyDeclaration()
 			if pd.Type != nil {
-				return trimmedNodeText(declSF, pd.Type)
+				return schema.TrimmedNodeText(declSF, pd.Type)
 			}
 			if s := lspFormatInitDisplayType(hir, check, declSF, pd.Initializer); s != "" {
 				return s
@@ -2909,15 +2388,15 @@ func lspFormatDeclOrCheckerType(hir *hirCompiler, check *checker.Checker, decl *
 		case ast.KindPropertySignature:
 			ps := decl.AsPropertySignatureDeclaration()
 			if ps.Type != nil {
-				return trimmedNodeText(declSF, ps.Type)
+				return schema.TrimmedNodeText(declSF, ps.Type)
 			}
 		case ast.KindGetAccessor:
 			ga := decl.AsGetAccessorDeclaration()
 			if ga.Type != nil {
-				return trimmedNodeText(declSF, ga.Type)
+				return schema.TrimmedNodeText(declSF, ga.Type)
 			}
 			if ga.Body != nil {
-				if ir := hir.lspInferBodyReturn(declSF, decl); ir != "" && ir != "unknown" {
+				if ir := hir.LspInferBodyReturn(declSF, decl); ir != "" && ir != "unknown" {
 					return lspDisplayHirType(hir, ir)
 				}
 			}
@@ -2941,7 +2420,7 @@ func lspFormatDeclOrCheckerType(hir *hirCompiler, check *checker.Checker, decl *
 		case ast.KindVariableDeclaration:
 			vd := decl.AsVariableDeclaration()
 			if vd.Type != nil {
-				return trimmedNodeText(declSF, vd.Type)
+				return schema.TrimmedNodeText(declSF, vd.Type)
 			}
 			if s := lspFormatInitDisplayType(hir, check, declSF, vd.Initializer); s != "" {
 				return s
@@ -2983,7 +2462,7 @@ func lspFormatDeclOrCheckerType(hir *hirCompiler, check *checker.Checker, decl *
 				} else {
 					key := ""
 					if cbe.PropertyName != nil {
-						key, _ = safePropNameText(cbe.PropertyName)
+						key, _ = schema.SafePropNameText(cbe.PropertyName)
 					} else if cbe.Name() != nil && cbe.Name().Kind == ast.KindIdentifier {
 						key = cbe.Name().Text()
 					}
@@ -3015,7 +2494,7 @@ func lspFormatDeclOrCheckerType(hir *hirCompiler, check *checker.Checker, decl *
 			if hasRoot && len(steps) > 0 {
 				if rootVDNode != nil && rootInit == nil && rootVDNode.Parent != nil && rootVDNode.Parent.Kind == ast.KindVariableDeclarationList &&
 					rootVDNode.Parent.Parent != nil && rootVDNode.Parent.Parent.Kind == ast.KindForOfStatement {
-					if inferred := hir.lspInferExprType(declSF, be.Name()); inferred != "" && inferred != "unknown" {
+					if inferred := hir.LspInferExprType(declSF, be.Name()); inferred != "" && inferred != "unknown" {
 						return lspDisplayHirType(hir, inferred)
 					}
 				}
@@ -3047,12 +2526,12 @@ func lspFormatDeclOrCheckerType(hir *hirCompiler, check *checker.Checker, decl *
 				curType := ""
 				if rootTypeNode != nil {
 					if hir != nil {
-						if ht := hir.resolveTypeNode(rootTypeNode, nil, 0); ht != "" && ht != "unknown" {
+						if ht := hir.ResolveTypeNode(rootTypeNode, nil, 0); ht != "" && ht != "unknown" {
 							hirCur = ht
 						}
 					}
 					if hirCur == "" {
-						curType = trimmedNodeText(declSF, rootTypeNode)
+						curType = schema.TrimmedNodeText(declSF, rootTypeNode)
 					}
 				} else if rootInit != nil {
 					expr = rootInit
@@ -3069,7 +2548,7 @@ func lspFormatDeclOrCheckerType(hir *hirCompiler, check *checker.Checker, decl *
 								castTypeNode = expr.AsTypeAssertion().Type
 							}
 							if hir != nil && castTypeNode != nil {
-								if ht := hir.resolveTypeNode(castTypeNode, nil, 0); ht != "" && ht != "unknown" {
+								if ht := hir.ResolveTypeNode(castTypeNode, nil, 0); ht != "" && ht != "unknown" {
 									hirCur = ht
 									expr = nil
 									exprHadDefault = false
@@ -3090,7 +2569,7 @@ func lspFormatDeclOrCheckerType(hir *hirCompiler, check *checker.Checker, decl *
 							return true
 						}
 						if hir != nil {
-							if ht := hir.lspInferExprType(declSF, n); ht == "undefined" {
+							if ht := hir.LspInferExprType(declSF, n); ht == "undefined" {
 								return true
 							}
 						}
@@ -3125,7 +2604,7 @@ func lspFormatDeclOrCheckerType(hir *hirCompiler, check *checker.Checker, decl *
 								switch p.Kind {
 								case ast.KindPropertyAssignment:
 									pa := p.AsPropertyAssignment()
-									if pk, ok := safePropNameText(pa.Name()); ok && pk == st.propKey && pa.Initializer != nil {
+									if pk, ok := schema.SafePropNameText(pa.Name()); ok && pk == st.propKey && pa.Initializer != nil {
 										if st.defaultExpr != nil && isUndefNode(pa.Initializer) {
 											expr = st.defaultExpr
 											exprHadDefault = false
@@ -3170,7 +2649,7 @@ func lspFormatDeclOrCheckerType(hir *hirCompiler, check *checker.Checker, decl *
 							}
 						}
 						if !isConstInit && hir != nil {
-							if ht := hir.lspInferExprType(declSF, expr); ht != "" && ht != "unknown" {
+							if ht := hir.LspInferExprType(declSF, expr); ht != "" && ht != "unknown" {
 								hirCur = ht
 							}
 						}
@@ -3186,31 +2665,31 @@ func lspFormatDeclOrCheckerType(hir *hirCompiler, check *checker.Checker, decl *
 						exprDefault = nil
 					}
 					if hirCur != "" && hir != nil {
-						cleanH := removeNullishUnion(hirCur)
+						cleanH := tsfgtypes.RemoveNullishUnion(hirCur)
 						nextH := ""
 						var armResults []string
-						for _, arm := range splitUnionTopLevel(cleanH) {
+						for _, arm := range tsfgtypes.SplitUnionTopLevel(cleanH) {
 							if arm == "" || arm == "never" {
 								continue
 							}
 							if st.isArray {
-								if tup, _, isTup := parseTupleOrEmpty(arm); isTup && st.arrIdx < len(tup) {
+								if tup, _, isTup := tsfgtypes.ParseTupleOrEmpty(arm); isTup && st.arrIdx < len(tup) {
 									armResults = append(armResults, tup[st.arrIdx])
-								} else if el, _, isArr := parseArrayLikeElem(arm); isArr {
+								} else if el, _, isArr := tsfgtypes.ParseArrayLikeElem(arm); isArr {
 									armResults = append(armResults, el)
 								}
 							} else {
-								ft, _ := hir.resolveMemberField(arm, st.propKey)
-								if (ft == "" || ft == "unknown") && hir.typeByID[arm] != nil {
-									tdArm := hir.typeByID[arm]
-									if gs := hir.findMethod(tdArm, st.propKey, "getter"); gs != nil {
-										if _, rt := hir.resolveMethodSlotSig(*gs); rt != "" && rt != "unknown" {
+								ft, _ := hir.ResolveMemberField(arm, st.propKey)
+								if (ft == "" || ft == "unknown") && hir.TypeByID(arm) != nil {
+									tdArm := hir.TypeByID(arm)
+									if gs := hir.FindMethod(tdArm, st.propKey, "getter"); gs != nil {
+										if _, rt := hir.ResolveMethodSlotSig(*gs); rt != "" && rt != "unknown" {
 											ft = rt
-										} else if clsDecl := hir.classDeclByTypeID[tdArm.ID]; clsDecl != nil && clsDecl.Kind == ast.KindClassDeclaration && clsDecl.AsClassDeclaration().Members != nil {
+										} else if clsDecl := hir.ClassDeclByTypeID(tdArm.ID); clsDecl != nil && clsDecl.Kind == ast.KindClassDeclaration && clsDecl.AsClassDeclaration().Members != nil {
 											for _, mem := range clsDecl.AsClassDeclaration().Members.Nodes {
-												if mem.Kind == ast.KindGetAccessor && !hasStaticModifier(mem) {
-													if mn, ok := safePropNameText(mem.Name()); ok && mn == st.propKey {
-														if inf := hir.lspInferBodyReturn(ast.GetSourceFileOfNode(mem), mem); inf != "" && inf != "unknown" {
+												if mem.Kind == ast.KindGetAccessor && !schema.HasStaticModifier(mem) {
+													if mn, ok := schema.SafePropNameText(mem.Name()); ok && mn == st.propKey {
+														if inf := hir.LspInferBodyReturn(ast.GetSourceFileOfNode(mem), mem); inf != "" && inf != "unknown" {
 															ft = inf
 														}
 														break
@@ -3226,11 +2705,11 @@ func lspFormatDeclOrCheckerType(hir *hirCompiler, check *checker.Checker, decl *
 							}
 						}
 						if len(armResults) > 0 {
-							nextH = canonicalUnion(armResults)
+							nextH = tsfgtypes.CanonicalUnion(armResults)
 						}
 						if st.defaultExpr != nil {
 							if nextH != "" && nextH != "undefined" {
-								nextH = removeUndefinedUnion(nextH)
+								nextH = tsfghir.RemoveUndefinedUnion(nextH)
 							} else {
 								expr = st.defaultExpr
 								hirCur = ""
@@ -3248,18 +2727,18 @@ func lspFormatDeclOrCheckerType(hir *hirCompiler, check *checker.Checker, decl *
 						break
 					}
 					if st.isArray {
-						normSrc := lspNormalizeTypeText(curType)
-						cleanSrc := removeNullishUnion(normSrc)
+						normSrc := tsfgtypes.NormalizeTypeText(curType)
+						cleanSrc := tsfgtypes.RemoveNullishUnion(normSrc)
 						var armResults []string
-						for _, arm := range splitUnionTopLevel(cleanSrc) {
-							if tup, _, isTup := parseTupleOrEmpty(arm); isTup && st.arrIdx < len(tup) && tup[st.arrIdx] != "" {
+						for _, arm := range tsfgtypes.SplitUnionTopLevel(cleanSrc) {
+							if tup, _, isTup := tsfgtypes.ParseTupleOrEmpty(arm); isTup && st.arrIdx < len(tup) && tup[st.arrIdx] != "" {
 								armResults = append(armResults, tup[st.arrIdx])
-							} else if arrElem, _, isArr := parseArrayLikeElem(arm); isArr && arrElem != "" {
+							} else if arrElem, _, isArr := tsfgtypes.ParseArrayLikeElem(arm); isArr && arrElem != "" {
 								armResults = append(armResults, arrElem)
 							}
 						}
 						if len(armResults) > 0 {
-							curType = lspDisplayHirType(hir, canonicalUnion(armResults))
+							curType = lspDisplayHirType(hir, tsfgtypes.CanonicalUnion(armResults))
 						} else {
 							curType = ""
 						}
@@ -3268,7 +2747,7 @@ func lspFormatDeclOrCheckerType(hir *hirCompiler, check *checker.Checker, decl *
 					}
 					if st.defaultExpr != nil {
 						if curType != "" && curType != "undefined" {
-							curType = lspDisplayHirType(hir, removeUndefinedUnion(lspNormalizeTypeText(curType)))
+							curType = lspDisplayHirType(hir, tsfghir.RemoveUndefinedUnion(tsfgtypes.NormalizeTypeText(curType)))
 						} else {
 							expr = st.defaultExpr
 						}
@@ -3283,7 +2762,7 @@ func lspFormatDeclOrCheckerType(hir *hirCompiler, check *checker.Checker, decl *
 						inferred = lspInferArgTypeText(hir, check, declSF, expr)
 					}
 					if exprHadDefault && inferred != "" && strings.Contains(inferred, "undefined") {
-						norm := removeUndefinedUnion(lspNormalizeTypeText(inferred))
+						norm := tsfghir.RemoveUndefinedUnion(tsfgtypes.NormalizeTypeText(inferred))
 						if norm != "" && norm != "never" && norm != "undefined" {
 							inferred = lspDisplayHirType(hir, norm)
 						} else if exprDefault != nil {
@@ -3327,8 +2806,8 @@ func lspFormatDeclOrCheckerType(hir *hirCompiler, check *checker.Checker, decl *
 }
 
 func lspLookupObjectTypeLitProp(typeText, propName string) string {
-	s := strings.TrimSpace(lspStripOuterParens(typeText))
-	if parts := lspSplitTopLevel(s, '|'); len(parts) > 1 {
+	s := strings.TrimSpace(tsfgtypes.StripOuterParens(typeText))
+	if parts := tsfgtypes.SplitTopLevel(s, '|'); len(parts) > 1 {
 		var nonNull []string
 		for _, p := range parts {
 			p = strings.TrimSpace(p)
@@ -3340,7 +2819,7 @@ func lspLookupObjectTypeLitProp(typeText, propName string) string {
 			return ""
 		}
 		if len(nonNull) == 1 {
-			s = strings.TrimSpace(lspStripOuterParens(nonNull[0]))
+			s = strings.TrimSpace(tsfgtypes.StripOuterParens(nonNull[0]))
 		} else {
 			var out []string
 			seen := map[string]bool{}
@@ -3401,10 +2880,10 @@ func lspLookupObjectTypeLitProp(typeText, propName string) string {
 			}
 			continue
 		}
-		if rest, isRO := lspTrimReadonlyKeyword(m); isRO {
+		if rest, isRO := tsfgtypes.TrimReadonlyKeyword(m); isRO {
 			m = rest
 		}
-		colon := lspFindTopLevelColon(m)
+		colon := tsfgtypes.FindTopLevelColon(m)
 		if colon <= 0 {
 			continue
 		}
@@ -3422,23 +2901,6 @@ func lspLookupObjectTypeLitProp(typeText, propName string) string {
 	return ""
 }
 
-func lspParseSigParts(sig string) ([]string, string, bool) {
-	_, sig = lspSplitGenericSigPrefix(sig)
-	if !strings.HasPrefix(sig, "(") {
-		return nil, "", false
-	}
-	closeParen, arrowIdx := lspFindTopLevelArrow(sig)
-	if closeParen <= 0 || arrowIdx < closeParen {
-		return nil, "", false
-	}
-	pPart := strings.TrimSpace(sig[1:closeParen])
-	rPart := strings.TrimSpace(sig[arrowIdx+2:])
-	var params []string
-	if pPart != "" {
-		params = lspSplitTopLevel(pPart, ',')
-	}
-	return params, rPart, true
-}
 
 func lspResolveShorthandValueSym(check *checker.Checker, decl *ast.Node) *ast.Symbol {
 	if check == nil || decl == nil {
@@ -3563,12 +3025,12 @@ func lspBodyIsClean(sf *ast.SourceFile, declNode *ast.Node, synDiags []*ast.Diag
 	if body == nil {
 		return false
 	}
-	return nodeCleanOfSyntaxDiags(sf, body, synDiags)
+	return tsfghir.NodeCleanOfSyntaxDiags(sf, body, synDiags)
 }
 
-func lspCollectHotReloadSignatures(hir *hirCompiler, check *checker.Checker, sf *ast.SourceFile, synDiags []*ast.Diagnostic, anySyntaxBroken bool, prevSigs map[string]string, hirProg *tsfgHirProgram) (map[string]string, []tsfgLspDiagnostic) {
+func lspCollectHotReloadSignatures(hir *tsfghir.Compiler, check *checker.Checker, sf *ast.SourceFile, synDiags []*ast.Diagnostic, anySyntaxBroken bool, prevSigs map[string]string, hirProg *schema.Program) (map[string]string, []Diagnostic) {
 	sigs := map[string]string{}
-	var warnings []tsfgLspDiagnostic
+	var warnings []Diagnostic
 	if sf.Statements == nil {
 		return sigs, warnings
 	}
@@ -3586,45 +3048,45 @@ func lspCollectHotReloadSignatures(hir *hirCompiler, check *checker.Checker, sf 
 			var declParams []*ast.Node
 			var declRet *ast.Node
 			if hir != nil {
-				if fd := hir.fnDeclByID[fn.ID]; fd != nil {
+				if fd := hir.FnDeclByID(fn.ID); fd != nil {
 					switch fd.Kind {
 					case ast.KindFunctionDeclaration:
 						f := fd.AsFunctionDeclaration()
-						declParams = runtimeParamNodes(f.Parameters)
+						declParams = schema.RuntimeParamNodes(f.Parameters)
 						declRet = f.Type
 					case ast.KindMethodDeclaration:
 						m := fd.AsMethodDeclaration()
-						declParams = runtimeParamNodes(m.Parameters)
+						declParams = schema.RuntimeParamNodes(m.Parameters)
 						declRet = m.Type
 					case ast.KindConstructor:
 						c := fd.AsConstructorDeclaration()
-						declParams = runtimeParamNodes(c.Parameters)
+						declParams = schema.RuntimeParamNodes(c.Parameters)
 					case ast.KindGetAccessor:
 						g := fd.AsGetAccessorDeclaration()
 						declRet = g.Type
 					case ast.KindSetAccessor:
 						s := fd.AsSetAccessorDeclaration()
-						declParams = runtimeParamNodes(s.Parameters)
+						declParams = schema.RuntimeParamNodes(s.Parameters)
 					}
 				}
 			}
 			for i := startIdx; i < len(fn.Params); i++ {
-				ptStr := lspNormalizeTypeText(lspDisplayHirType(hir, fn.Params[i].Type))
+				ptStr := tsfgtypes.NormalizeTypeText(lspDisplayHirType(hir, fn.Params[i].Type))
 				pi := i - startIdx
 				if check != nil && pi >= 0 && pi < len(declParams) {
 					if pt := check.GetTypeAtLocation(declParams[pi]); pt != nil {
 						if _, extras, ok := check.TSFGExtractBrandComponents(pt); ok && len(extras) > 0 {
-							ptStr = lspNormalizeTypeText(lspFormatType(check, pt))
+							ptStr = tsfgtypes.NormalizeTypeText(lspFormatType(check, pt))
 						}
 					}
 				}
 				pStrs = append(pStrs, ptStr)
 			}
-			retT := lspNormalizeTypeText(lspDisplayHirType(hir, fn.ReturnType))
+			retT := tsfgtypes.NormalizeTypeText(lspDisplayHirType(hir, fn.ReturnType))
 			if check != nil && declRet != nil {
 				if rt := check.GetTypeFromTypeNode(declRet); rt != nil {
 					if _, extras, ok := check.TSFGExtractBrandComponents(rt); ok && len(extras) > 0 {
-						retT = lspNormalizeTypeText(lspFormatType(check, rt))
+						retT = tsfgtypes.NormalizeTypeText(lspFormatType(check, rt))
 					}
 				}
 			}
@@ -3658,7 +3120,7 @@ func lspCollectHotReloadSignatures(hir *hirCompiler, check *checker.Checker, sf 
 	}
 	buildFallbackSig := func(params []*ast.Node, retNode *ast.Node, declNode *ast.Node) string {
 		var sigParts []string
-		for _, p := range filterThisParamNodes(params) {
+		for _, p := range schema.FilterThisParamNodes(params) {
 			pd := p.AsParameterDeclaration()
 			var pt string
 			if pd.Type == nil && pd.Initializer != nil {
@@ -3667,22 +3129,22 @@ func lspCollectHotReloadSignatures(hir *hirCompiler, check *checker.Checker, sf 
 			if pt == "" {
 				pt = lspFormatDeclType(check, sf, pd.Type, check.GetTypeAtLocation(p))
 			}
-			pt = lspNormalizeTypeText(pt)
+			pt = tsfgtypes.NormalizeTypeText(pt)
 			if pd.QuestionToken != nil || pd.Initializer != nil {
-				pt = lspNormalizeTypeText(pt + "|undefined")
+				pt = tsfgtypes.NormalizeTypeText(pt + "|undefined")
 			}
 			sigParts = append(sigParts, pt)
 		}
 		retT := "void"
 		if retNode != nil {
-			retT = lspNormalizeTypeText(trimmedNodeText(sf, retNode))
+			retT = tsfgtypes.NormalizeTypeText(schema.TrimmedNodeText(sf, retNode))
 		} else if declNode != nil && declNode.Kind != ast.KindSetAccessor && declNode.Kind != ast.KindConstructor {
 			inferred := ""
 			inferredRaw := ""
 			if hir != nil {
-				inferredRaw = hir.lspInferBodyReturn(sf, declNode)
+				inferredRaw = hir.LspInferBodyReturn(sf, declNode)
 				if inferredRaw != "" && !strings.Contains(inferredRaw, "unknown") {
-					inferred = lspNormalizeTypeText(lspDisplayHirType(hir, inferredRaw))
+					inferred = tsfgtypes.NormalizeTypeText(lspDisplayHirType(hir, inferredRaw))
 				}
 			}
 			if inferred != "" {
@@ -3691,12 +3153,12 @@ func lspCollectHotReloadSignatures(hir *hirCompiler, check *checker.Checker, sf 
 				retCT := check.GetReturnTypeOfSignature(sig)
 				if inferredRaw != "" && strings.Contains(inferredRaw, "unknown") &&
 					(retCT == nil || retCT.Flags()&(checker.TypeFlagsNumber|checker.TypeFlagsUnknown|checker.TypeFlagsAny) != 0) {
-					retT = lspNormalizeTypeText(lspDisplayHirType(hir, inferredRaw))
+					retT = tsfgtypes.NormalizeTypeText(lspDisplayHirType(hir, inferredRaw))
 				} else {
-					retT = lspNormalizeTypeText(lspFormatType(check, retCT))
+					retT = tsfgtypes.NormalizeTypeText(lspFormatType(check, retCT))
 				}
 			} else if inferredRaw != "" {
-				retT = lspNormalizeTypeText(lspDisplayHirType(hir, inferredRaw))
+				retT = tsfgtypes.NormalizeTypeText(lspDisplayHirType(hir, inferredRaw))
 			}
 		}
 		tpPrefix := ""
@@ -3724,7 +3186,7 @@ func lspCollectHotReloadSignatures(hir *hirCompiler, check *checker.Checker, sf 
 				tpNames := make([]string, 0, len(tps))
 				for _, tp := range tps {
 					if tp != nil {
-						tpNames = append(tpNames, lspNormalizeTypeText(trimmedNodeText(sf, tp)))
+						tpNames = append(tpNames, tsfgtypes.NormalizeTypeText(schema.TrimmedNodeText(sf, tp)))
 					}
 				}
 				tpPrefix = "<" + strings.Join(tpNames, ",") + ">"
@@ -3746,15 +3208,15 @@ func lspCollectHotReloadSignatures(hir *hirCompiler, check *checker.Checker, sf 
 			sigStr = buildFallbackSig(params, retNode, declNode)
 		}
 		if prevSigs != nil {
-			if old, ok := prevSigs[key]; ok && lspNormalizeHotReloadSig(old) != lspNormalizeHotReloadSig(sigStr) {
+			if old, ok := prevSigs[key]; ok && tsfgtypes.NormalizeHotReloadSig(old) != tsfgtypes.NormalizeHotReloadSig(sigStr) {
 				paramsClean := true
 				for _, p := range params {
-					if !nodeCleanOfSyntaxDiags(sf, p, synDiags) {
+					if !tsfghir.NodeCleanOfSyntaxDiags(sf, p, synDiags) {
 						paramsClean = false
 						break
 					}
 				}
-				retNodeClean := retNode == nil || nodeCleanOfSyntaxDiags(sf, retNode, synDiags)
+				retNodeClean := retNode == nil || tsfghir.NodeCleanOfSyntaxDiags(sf, retNode, synDiags)
 				if !paramsClean || !retNodeClean {
 					sigs[key] = old
 					return
@@ -3762,14 +3224,14 @@ func lspCollectHotReloadSignatures(hir *hirCompiler, check *checker.Checker, sf 
 				retAnnotated := retNode != nil || (declNode != nil && (declNode.Kind == ast.KindSetAccessor || declNode.Kind == ast.KindConstructor))
 				bodyClean := lspBodyIsClean(sf, declNode, synDiags)
 				if !retAnnotated && (!bodyClean || anySyntaxBroken) {
-					oldTP, _ := lspSplitGenericSigPrefix(old)
-					newTP, _ := lspSplitGenericSigPrefix(sigStr)
-					oldParams, _, okO := lspParseSigParts(old)
-					newParams, newRet, okN := lspParseSigParts(sigStr)
-					if okO && okN && lspNormalizeTypeText(oldTP) == lspNormalizeTypeText(newTP) && len(oldParams) == len(newParams) {
+					oldTP, _ := tsfgtypes.SplitGenericSigPrefix(old)
+					newTP, _ := tsfgtypes.SplitGenericSigPrefix(sigStr)
+					oldParams, _, okO := tsfgtypes.ParseSigParts(old)
+					newParams, newRet, okN := tsfgtypes.ParseSigParts(sigStr)
+					if okO && okN && tsfgtypes.NormalizeTypeText(oldTP) == tsfgtypes.NormalizeTypeText(newTP) && len(oldParams) == len(newParams) {
 						sameParams := true
 						for i := range oldParams {
-							if lspNormalizeHotReloadParam(oldParams[i]) != lspNormalizeHotReloadParam(newParams[i]) {
+							if tsfgtypes.NormalizeHotReloadParam(oldParams[i]) != tsfgtypes.NormalizeHotReloadParam(newParams[i]) {
 								sameParams = false
 								break
 							}
@@ -3781,7 +3243,7 @@ func lspCollectHotReloadSignatures(hir *hirCompiler, check *checker.Checker, sf 
 					}
 				}
 				sigs[key] = sigStr
-				warnings = append(warnings, tsfgLspDiagnostic{
+				warnings = append(warnings, Diagnostic{
 					Code:     "r09-hot-reload-signature-change",
 					RuleID:   "r09-hot-reload-signature-change",
 					Message:  fmt.Sprintf("Hot-reload warning: signature of '%s' changed from %s to %s; function-level patch will be rejected unless module reload is used", key, old, sigStr),
@@ -3802,7 +3264,7 @@ func lspCollectHotReloadSignatures(hir *hirCompiler, check *checker.Checker, sf 
 			}
 			switch stmt.Kind {
 			case ast.KindModuleDeclaration:
-				if bodyStmts, sub := unwrapModuleBody(stmt.AsModuleDeclaration(), prefix); bodyStmts != nil {
+				if bodyStmts, sub := tsfghir.UnwrapModuleBody(stmt.AsModuleDeclaration(), prefix); bodyStmts != nil {
 					walk(bodyStmts, sub)
 				}
 			case ast.KindVariableStatement:
@@ -3891,7 +3353,7 @@ func lspCollectHotReloadSignatures(hir *hirCompiler, check *checker.Checker, sf 
 				if fd.Name() != nil {
 					key = fd.Name().Text()
 					spanNode = fd.Name()
-				} else if hasDefaultModifier(stmt) {
+				} else if schema.HasDefaultModifier(stmt) {
 					key = "default"
 					spanNode = stmt
 				} else {
@@ -3916,7 +3378,7 @@ func lspCollectHotReloadSignatures(hir *hirCompiler, check *checker.Checker, sf 
 				var clsKey string
 				if cd.Name() != nil {
 					clsKey = cd.Name().Text()
-				} else if hasDefaultModifier(stmt) {
+				} else if schema.HasDefaultModifier(stmt) {
 					clsKey = "default"
 				} else {
 					continue
@@ -3949,7 +3411,7 @@ func lspCollectHotReloadSignatures(hir *hirCompiler, check *checker.Checker, sf 
 							params = md.Parameters.Nodes
 						}
 						sep := "#"
-						if hasStaticModifier(m) {
+						if schema.HasStaticModifier(m) {
 							sep = "#static:"
 						}
 						mKey := clsKey + sep + lspPropNameText(md.Name())
@@ -3961,7 +3423,7 @@ func lspCollectHotReloadSignatures(hir *hirCompiler, check *checker.Checker, sf 
 						ga := m.AsGetAccessorDeclaration()
 						if ga.Name() != nil && ga.Body != nil {
 							sep := "#get:"
-							if hasStaticModifier(m) {
+							if schema.HasStaticModifier(m) {
 								sep = "#static_get:"
 							}
 							gKey := clsKey + sep + lspPropNameText(ga.Name())
@@ -3977,7 +3439,7 @@ func lspCollectHotReloadSignatures(hir *hirCompiler, check *checker.Checker, sf 
 								params = sa.Parameters.Nodes
 							}
 							sep := "#set:"
-							if hasStaticModifier(m) {
+							if schema.HasStaticModifier(m) {
 								sep = "#static_set:"
 							}
 							sKey := clsKey + sep + lspPropNameText(sa.Name())
@@ -3994,28 +3456,6 @@ func lspCollectHotReloadSignatures(hir *hirCompiler, check *checker.Checker, sf 
 	return sigs, warnings
 }
 
-func findNodeAtPosition(sf *ast.SourceFile, pos int) *ast.Node {
-	var best *ast.Node
-	var walk func(n *ast.Node)
-	walk = func(n *ast.Node) {
-		if n == nil {
-			return
-		}
-		if pos < n.Pos() || pos > n.End() {
-			return
-		}
-		// Skip trivia when matching token boundaries.
-		best = n
-		n.ForEachChild(func(ch *ast.Node) bool {
-			if pos >= ch.Pos() && pos <= ch.End() {
-				walk(ch)
-			}
-			return false
-		})
-	}
-	walk(sf.AsNode())
-	return best
-}
 
 // findNodeStrictlyAtPosition descends only into children whose exclusive range strictly covers `pos`
 // (`pos >= ch.Pos() && pos < ch.End()`), preventing delimiter offsets (`]`, `)`, `!`) on
@@ -4061,18 +3501,18 @@ func resolveCanonicalSymbol(check *checker.Checker, node *ast.Node) *ast.Symbol 
 	return sym
 }
 
-func lspHover(hir *hirCompiler, check *checker.Checker, sf *ast.SourceFile, line, character int) *tsfgLspHover {
+func lspHover(hir *tsfghir.Compiler, check *checker.Checker, sf *ast.SourceFile, line, character int) *Hover {
 	pos := lspOffsetFromLineChar(sf, line, character)
-	node := findNodeAtPosition(sf, pos)
+	node := tsfghir.FindNodeAtPosition(sf, pos)
 	if node == nil {
 		return nil
 	}
 	if node.Kind == ast.KindSourceFile || node.Kind == ast.KindEndOfFile {
 		return nil
 	}
-	if node.Kind == ast.KindThisKeyword && isDisallowedThisNode(node) {
+	if node.Kind == ast.KindThisKeyword && tsfghir.IsDisallowedThisNode(node) {
 		r := lspRangeFromNode(sf, node)
-		return &tsfgLspHover{
+		return &Hover{
 			Contents: "```ts\nthis: unknown\n```",
 			Range:    &r,
 		}
@@ -4119,10 +3559,10 @@ func lspHover(hir *hirCompiler, check *checker.Checker, sf *ast.SourceFile, line
 			typeStr = lspFormatMemberTypeWithReceiver(hir, check, paNode.AsPropertyAccessExpression().Expression, decl, t)
 			// Respect DeepReadonly / Readonly mapped views on property accesses (e.g. `d.inner`, `if (d instanceof SubOuter) { d.subInner }`).
 			if hir != nil {
-				if hirPropT := hir.lspInferExprType(sf, paNode); hirPropT != "" && hirPropT != "unknown" {
+				if hirPropT := hir.LspInferExprType(sf, paNode); hirPropT != "" && hirPropT != "unknown" {
 					hasROView := false
-					for _, arm := range splitUnionTopLevel(removeNullishUnion(hirPropT)) {
-						if strings.HasPrefix(arm, "ro:") || hir.readonlyViewBase[arm] != "" {
+					for _, arm := range tsfgtypes.SplitUnionTopLevel(tsfgtypes.RemoveNullishUnion(hirPropT)) {
+						if strings.HasPrefix(arm, "ro:") || hir.ReadonlyViewBase(arm) != "" {
 							hasROView = true
 							break
 						}
@@ -4145,7 +3585,7 @@ func lspHover(hir *hirCompiler, check *checker.Checker, sf *ast.SourceFile, line
 			if paT != nil && rawMemberT != nil && paT != rawMemberT && rawNarrowable {
 				appliedNarrow := false
 				if hir != nil {
-					if narrowedProp := hir.lspInferExprType(sf, paNode); narrowedProp != "" && narrowedProp != "unknown" {
+					if narrowedProp := hir.LspInferExprType(sf, paNode); narrowedProp != "" && narrowedProp != "unknown" {
 						typeStr = lspDisplayHirType(hir, narrowedProp)
 						appliedNarrow = true
 					}
@@ -4171,7 +3611,7 @@ func lspHover(hir *hirCompiler, check *checker.Checker, sf *ast.SourceFile, line
 				if declT != nil && t != declT && declNarrowable {
 					appliedNarrow := false
 					if hir != nil {
-						if narrowed := hir.lspInferExprType(sf, node); narrowed != "" && narrowed != "unknown" {
+						if narrowed := hir.LspInferExprType(sf, node); narrowed != "" && narrowed != "unknown" {
 							typeStr = lspDisplayHirType(hir, narrowed)
 							appliedNarrow = true
 						}
@@ -4196,13 +3636,13 @@ func lspHover(hir *hirCompiler, check *checker.Checker, sf *ast.SourceFile, line
 		case decl != nil && decl.Kind == ast.KindEnumDeclaration:
 			detail = fmt.Sprintf("enum %s", name)
 		case decl != nil && decl.Kind == ast.KindEnumMember:
-			detail = fmt.Sprintf("(enum member) %s: %s", name, enumMemberBackingType(hir, check, decl))
+			detail = fmt.Sprintf("(enum member) %s: %s", name, tsfghir.EnumMemberBackingType(hir, check, decl))
 		case decl != nil && decl.Kind == ast.KindTypeAliasDeclaration:
-			if tsfgScalarTypes[name] {
+			if prelude.ScalarTypes[name] {
 				detail = fmt.Sprintf("type %s (tsfg fixed-width scalar)", name)
 			} else if tad := decl.AsTypeAliasDeclaration(); tad.Type != nil {
 				aliasSF := ast.GetSourceFileOfNode(decl)
-				detail = fmt.Sprintf("type %s = %s", name, trimmedNodeText(aliasSF, tad.Type))
+				detail = fmt.Sprintf("type %s = %s", name, schema.TrimmedNodeText(aliasSF, tad.Type))
 			} else {
 				detail = fmt.Sprintf("type %s", name)
 			}
@@ -4227,19 +3667,19 @@ func lspHover(hir *hirCompiler, check *checker.Checker, sf *ast.SourceFile, line
 	}
 
 	r := lspRangeFromNode(sf, node)
-	return &tsfgLspHover{
+	return &Hover{
 		Contents: "```ts\n" + detail + "\n```",
 		Range:    &r,
 	}
 }
 
-func lspDefinition(check *checker.Checker, sf *ast.SourceFile, line, character int) *tsfgLspLocation {
+func lspDefinition(check *checker.Checker, sf *ast.SourceFile, line, character int) *Location {
 	pos := lspOffsetFromLineChar(sf, line, character)
-	node := findNodeAtPosition(sf, pos)
+	node := tsfghir.FindNodeAtPosition(sf, pos)
 	if node == nil {
 		return nil
 	}
-	if node.Kind == ast.KindThisKeyword && isDisallowedThisNode(node) {
+	if node.Kind == ast.KindThisKeyword && tsfghir.IsDisallowedThisNode(node) {
 		return nil
 	}
 	sym := resolveCanonicalSymbol(check, node)
@@ -4261,13 +3701,13 @@ func lspDefinition(check *checker.Checker, sf *ast.SourceFile, line, character i
 	if decl.Name() != nil {
 		nameNode = decl.Name()
 	}
-	return &tsfgLspLocation{
+	return &Location{
 		File:  declFile.FileName(),
 		Range: lspRangeFromNode(declFile, nameNode),
 	}
 }
 
-var tsfgLspBuiltinCompletions = []tsfgLspCompletionItem{
+var tsfgLspBuiltinCompletions = []CompletionItem{
 	{Label: "i8", Kind: 25, Detail: "8-bit signed integer"},
 	{Label: "i16", Kind: 25, Detail: "16-bit signed integer"},
 	{Label: "i32", Kind: 25, Detail: "32-bit signed integer"},
@@ -4296,12 +3736,12 @@ var tsfgLspBuiltinCompletions = []tsfgLspCompletionItem{
 	{Label: "@abi", Kind: 14, Detail: "Native C/Zig ABI boundary decorator"},
 }
 
-func lspCompletion(hir *hirCompiler, prog *compiler.Program, check *checker.Checker, sf *ast.SourceFile, line, character int) []tsfgLspCompletionItem {
+func lspCompletion(hir *tsfghir.Compiler, prog *compiler.Program, check *checker.Checker, sf *ast.SourceFile, line, character int) []CompletionItem {
 	pos := lspOffsetFromLineChar(sf, line, character)
 	text := sf.Text()
 	// Check member completion right after '.' OR with partial identifier prefix after '.' (e.g. `p.val`)
 	wordStart := pos
-	for wordStart > 0 && isIdentChar(text[wordStart-1]) {
+	for wordStart > 0 && tsfgtypes.IsIdentChar(text[wordStart-1]) {
 		wordStart--
 	}
 	if wordStart > 0 && text[wordStart-1] == '#' {
@@ -4322,32 +3762,32 @@ func lspCompletion(hir *hirCompiler, prog *compiler.Program, check *checker.Chec
 		}
 		lhsNode := findNodeStrictlyAtPosition(sf, lhsEnd)
 		if lhsNode == nil {
-			lhsNode = findNodeAtPosition(sf, lhsEnd)
+			lhsNode = tsfghir.FindNodeAtPosition(sf, lhsEnd)
 		}
 		if lhsNode != nil && lhsNode.Parent != nil && lhsNode.Parent.Kind == ast.KindPropertyAccessExpression && lhsNode.Parent.AsPropertyAccessExpression().Name() == lhsNode {
 			lhsNode = lhsNode.Parent
 		}
 		if lhsNode != nil {
-			if lhsNode.Kind == ast.KindThisKeyword && isDisallowedThisNode(lhsNode) {
+			if lhsNode.Kind == ast.KindThisKeyword && tsfghir.IsDisallowedThisNode(lhsNode) {
 				return nil
 			}
 			t := check.GetTypeAtLocation(lhsNode)
 			if t != nil {
 				t = check.GetNonNullableType(t)
-				hirRecvType := removeNullishUnion(hir.lspInferExprType(sf, lhsNode))
+				hirRecvType := tsfgtypes.RemoveNullishUnion(hir.LspInferExprType(sf, lhsNode))
 				isReadonlyRecv := false
 				isDeepReadonlyRecv := false
 				roArmCount := 0
 				deepRoArmCount := 0
-				var roBaseTDs []*tsfgHirTypeDecl
-				for _, arm := range splitUnionTopLevel(hirRecvType) {
-					if baseID := hir.readonlyViewBase[arm]; baseID != "" {
+				var roBaseTDs []*schema.TypeDecl
+				for _, arm := range tsfgtypes.SplitUnionTopLevel(hirRecvType) {
+					if baseID := hir.ReadonlyViewBase(arm); baseID != "" {
 						isReadonlyRecv = true
 						roArmCount++
 						if strings.HasPrefix(arm, "ro:deep:") {
 							deepRoArmCount++
 						}
-						if btd := hir.typeByID[baseID]; btd != nil {
+						if btd := hir.TypeByID(baseID); btd != nil {
 							roBaseTDs = append(roBaseTDs, btd)
 						}
 					}
@@ -4363,7 +3803,7 @@ func lspCompletion(hir *hirCompiler, prog *compiler.Program, check *checker.Chec
 						}
 						if len(alias.TypeArguments()) == 1 && alias.TypeArguments()[0] != nil {
 							if sym := check.GetNonNullableType(alias.TypeArguments()[0]).Symbol(); sym != nil && hir != nil {
-								if btd := hir.typeBySym[sym]; btd != nil {
+								if btd := hir.TypeBySym(sym); btd != nil {
 									roBaseTDs = append(roBaseTDs, btd)
 								}
 							}
@@ -4371,24 +3811,17 @@ func lspCompletion(hir *hirCompiler, prog *compiler.Program, check *checker.Chec
 					}
 				}
 				if isReadonlyRecv && len(roBaseTDs) == 0 && hir != nil {
-					for _, arm := range splitUnionTopLevel(hirRecvType) {
-						if btd := hir.typeByID[arm]; btd != nil && (btd.Kind == "struct_lit" || btd.Kind == "interface") {
+					for _, arm := range tsfgtypes.SplitUnionTopLevel(hirRecvType) {
+						if btd := hir.TypeByID(arm); btd != nil && (btd.Kind == "struct_lit" || btd.Kind == "interface") {
 							roBaseTDs = append(roBaseTDs, btd)
 						}
 					}
 				}
-				var mutAnalysis *tsfgReadonlyMutAnalysis
+				var mutAnalysis *tsfghir.ReadonlyMutAnalysis
 				if isReadonlyRecv && hir != nil {
-					prevSyn := hir.synDiagsByFile
-					hir.synDiagsByFile = map[string][]*ast.Diagnostic{}
-					hir.runSpeculative(func() {
-						hir.prescanAllCaptures()
-						hir.lowerAllDeclarations()
-					})
-					hir.synDiagsByFile = prevSyn
-					mutAnalysis = hir.buildReadonlyMutationAnalysis()
+					mutAnalysis = hir.BuildReadonlyMutationAnalysisForLsp()
 				}
-				var items []tsfgLspCompletionItem
+				var items []CompletionItem
 				for _, prop := range check.GetPropertiesOfType(t) {
 					if prop.Name == "" || !utf8.ValidString(prop.Name) ||
 						strings.HasPrefix(prop.Name, "__tsfg") ||
@@ -4422,11 +3855,11 @@ func lspCompletion(hir *hirCompiler, prog *compiler.Program, check *checker.Chec
 						if mutAnalysis != nil {
 							mutates := false
 							for _, btd := range roBaseTDs {
-								if mutAnalysis.fieldClosureMutatesOnBaseView(btd, prop.Name, isDeepReadonlyRecv) {
+								if mutAnalysis.FieldClosureMutatesOnBaseView(btd, prop.Name, isDeepReadonlyRecv) {
 									mutates = true
 									break
 								}
-								if (!hasObjLitInit || btd.Kind == "class") && mutAnalysis.methodMutatesOnBaseView(btd, prop.Name, "", isDeepReadonlyRecv) {
+								if (!hasObjLitInit || btd.Kind == "class") && mutAnalysis.MethodMutatesOnBaseView(btd, prop.Name, "", isDeepReadonlyRecv) {
 									mutates = true
 									break
 								}
@@ -4455,7 +3888,7 @@ func lspCompletion(hir *hirCompiler, prog *compiler.Program, check *checker.Chec
 							pDecl = prop.Declarations[0]
 						}
 					}
-					items = append(items, tsfgLspCompletionItem{
+					items = append(items, CompletionItem{
 						Label:  prop.Name,
 						Kind:   kind,
 						Detail: lspFormatMemberTypeWithReceiver(hir, check, lhsNode, pDecl, pt),
@@ -4500,7 +3933,7 @@ func lspCompletion(hir *hirCompiler, prog *compiler.Program, check *checker.Chec
 						if m == nil || m.Name() == nil || m.Name().Kind != ast.KindPrivateIdentifier {
 							continue
 						}
-						if hasStaticModifier(m) != isStaticRecv {
+						if schema.HasStaticModifier(m) != isStaticRecv {
 							continue
 						}
 						pname := m.Name().Text()
@@ -4515,10 +3948,10 @@ func lspCompletion(hir *hirCompiler, prog *compiler.Program, check *checker.Chec
 								continue
 							}
 							if mutAnalysis != nil {
-								mKey := classMemberKey(enc, pname)
+								mKey := schema.ClassMemberKey(enc, pname)
 								mutates := false
 								for _, btd := range roBaseTDs {
-									if mutAnalysis.fieldClosureMutatesOnBaseView(btd, mKey, isDeepReadonlyRecv) || mutAnalysis.methodMutatesOnBaseView(btd, mKey, "", isDeepReadonlyRecv) {
+									if mutAnalysis.FieldClosureMutatesOnBaseView(btd, mKey, isDeepReadonlyRecv) || mutAnalysis.MethodMutatesOnBaseView(btd, mKey, "", isDeepReadonlyRecv) {
 										mutates = true
 										break
 									}
@@ -4533,7 +3966,7 @@ func lspCompletion(hir *hirCompiler, prog *compiler.Program, check *checker.Chec
 							kind = 2
 						}
 						seenMember[pname] = true
-						items = append(items, tsfgLspCompletionItem{
+						items = append(items, CompletionItem{
 							Label:  pname,
 							Kind:   kind,
 							Detail: lspFormatDeclOrCheckerType(hir, check, m, check.GetTypeAtLocation(m)),
@@ -4549,7 +3982,7 @@ func lspCompletion(hir *hirCompiler, prog *compiler.Program, check *checker.Chec
 	// Identifier/scope completion across current file, workspace files, package .d.ts, and builtins.
 	prefix := ""
 	p := pos
-	for p > 0 && isIdentChar(text[p-1]) {
+	for p > 0 && tsfgtypes.IsIdentChar(text[p-1]) {
 		p--
 	}
 	if p < pos {
@@ -4560,8 +3993,8 @@ func lspCompletion(hir *hirCompiler, prog *compiler.Program, check *checker.Chec
 	}
 
 	seen := map[string]bool{}
-	var items []tsfgLspCompletionItem
-	add := func(it tsfgLspCompletionItem) {
+	var items []CompletionItem
+	add := func(it CompletionItem) {
 		if seen[it.Label] {
 			return
 		}
@@ -4582,7 +4015,7 @@ func lspCompletion(hir *hirCompiler, prog *compiler.Program, check *checker.Chec
 	// Add symbols from all non-prelude program files (including workspace files and virtual .tpkg .d.ts files).
 	for _, f := range prog.GetSourceFiles() {
 		fn := f.FileName()
-		if isTsfgPreludePath(fn) {
+		if prelude.IsPath(fn) {
 			continue
 		}
 		if f.Statements == nil {
@@ -4597,11 +4030,8 @@ func lspCompletion(hir *hirCompiler, prog *compiler.Program, check *checker.Chec
 	return items
 }
 
-func isIdentChar(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
-}
 
-func lspCollectBindingCompletions(hir *hirCompiler, check *checker.Checker, nameNode, declNode *ast.Node, add func(tsfgLspCompletionItem)) {
+func lspCollectBindingCompletions(hir *tsfghir.Compiler, check *checker.Checker, nameNode, declNode *ast.Node, add func(CompletionItem)) {
 	if nameNode == nil {
 		return
 	}
@@ -4611,7 +4041,7 @@ func lspCollectBindingCompletions(hir *hirCompiler, check *checker.Checker, name
 		if detail == "" {
 			detail = "variable"
 		}
-		add(tsfgLspCompletionItem{Label: nameNode.Text(), Kind: 6, Detail: detail})
+		add(CompletionItem{Label: nameNode.Text(), Kind: 6, Detail: detail})
 	case ast.KindObjectBindingPattern, ast.KindArrayBindingPattern:
 		bp := nameNode.AsBindingPattern()
 		if bp != nil && bp.Elements != nil {
@@ -4625,16 +4055,16 @@ func lspCollectBindingCompletions(hir *hirCompiler, check *checker.Checker, name
 	}
 }
 
-func lspCollectEnclosingScopeCompletions(hir *hirCompiler, check *checker.Checker, sf *ast.SourceFile, pos, identStart int, add func(tsfgLspCompletionItem)) {
+func lspCollectEnclosingScopeCompletions(hir *tsfghir.Compiler, check *checker.Checker, sf *ast.SourceFile, pos, identStart int, add func(CompletionItem)) {
 	if sf == nil {
 		return
 	}
-	cur := findNodeAtPosition(sf, pos)
+	cur := tsfghir.FindNodeAtPosition(sf, pos)
 	if (cur == nil || cur == sf.AsNode()) && identStart >= 0 && identStart < pos {
-		cur = findNodeAtPosition(sf, identStart)
+		cur = tsfghir.FindNodeAtPosition(sf, identStart)
 	}
 	if (cur == nil || cur == sf.AsNode()) && pos > 0 {
-		cur = findNodeAtPosition(sf, pos-1)
+		cur = tsfghir.FindNodeAtPosition(sf, pos-1)
 	}
 	for ; cur != nil; cur = cur.Parent {
 		switch cur.Kind {
@@ -4668,10 +4098,10 @@ func lspCollectEnclosingScopeCompletions(hir *hirCompiler, check *checker.Checke
 					params = fe.Parameters.Nodes
 				}
 				if fe.Name() != nil && fe.Name().Kind == ast.KindIdentifier {
-					add(tsfgLspCompletionItem{Label: fe.Name().Text(), Kind: 3, Detail: "function " + fe.Name().Text()})
+					add(CompletionItem{Label: fe.Name().Text(), Kind: 3, Detail: "function " + fe.Name().Text()})
 				}
 			}
-			for _, param := range filterThisParamNodes(params) {
+			for _, param := range schema.FilterThisParamNodes(params) {
 				if param != nil && param.Kind == ast.KindParameter {
 					pd := param.AsParameterDeclaration()
 					lspCollectBindingCompletions(hir, check, pd.Name(), param, add)
@@ -4723,7 +4153,7 @@ func lspCollectEnclosingScopeCompletions(hir *hirCompiler, check *checker.Checke
 	}
 }
 
-func lspCollectDeclCompletions(hir *hirCompiler, check *checker.Checker, stmt *ast.Node, add func(tsfgLspCompletionItem)) {
+func lspCollectDeclCompletions(hir *tsfghir.Compiler, check *checker.Checker, stmt *ast.Node, add func(CompletionItem)) {
 	if stmt == nil {
 		return
 	}
@@ -4735,32 +4165,32 @@ func lspCollectDeclCompletions(hir *hirCompiler, check *checker.Checker, stmt *a
 			if detail == "" {
 				detail = "function " + fd.Name().Text()
 			}
-			add(tsfgLspCompletionItem{Label: fd.Name().Text(), Kind: 3, Detail: detail})
+			add(CompletionItem{Label: fd.Name().Text(), Kind: 3, Detail: detail})
 		}
 	case ast.KindClassDeclaration:
 		cd := stmt.AsClassDeclaration()
 		if cd.Name() != nil {
-			add(tsfgLspCompletionItem{Label: cd.Name().Text(), Kind: 7, Detail: "class " + cd.Name().Text()})
+			add(CompletionItem{Label: cd.Name().Text(), Kind: 7, Detail: "class " + cd.Name().Text()})
 		}
 	case ast.KindInterfaceDeclaration:
 		id := stmt.AsInterfaceDeclaration()
 		if id.Name() != nil {
-			add(tsfgLspCompletionItem{Label: id.Name().Text(), Kind: 8, Detail: "interface " + id.Name().Text()})
+			add(CompletionItem{Label: id.Name().Text(), Kind: 8, Detail: "interface " + id.Name().Text()})
 		}
 	case ast.KindEnumDeclaration:
 		ed := stmt.AsEnumDeclaration()
 		if ed.Name() != nil {
-			add(tsfgLspCompletionItem{Label: ed.Name().Text(), Kind: 13, Detail: "enum " + ed.Name().Text()})
+			add(CompletionItem{Label: ed.Name().Text(), Kind: 13, Detail: "enum " + ed.Name().Text()})
 		}
 	case ast.KindTypeAliasDeclaration:
 		td := stmt.AsTypeAliasDeclaration()
 		if td.Name() != nil {
-			add(tsfgLspCompletionItem{Label: td.Name().Text(), Kind: 25, Detail: "type " + td.Name().Text()})
+			add(CompletionItem{Label: td.Name().Text(), Kind: 25, Detail: "type " + td.Name().Text()})
 		}
 	case ast.KindModuleDeclaration:
 		md := stmt.AsModuleDeclaration()
 		if md.Name() != nil && md.Name().Kind == ast.KindIdentifier {
-			add(tsfgLspCompletionItem{Label: md.Name().Text(), Kind: 9, Detail: "namespace " + md.Name().Text()})
+			add(CompletionItem{Label: md.Name().Text(), Kind: 9, Detail: "namespace " + md.Name().Text()})
 		}
 	case ast.KindVariableStatement:
 		vs := stmt.AsVariableStatement()
@@ -4773,19 +4203,19 @@ func lspCollectDeclCompletions(hir *hirCompiler, check *checker.Checker, stmt *a
 	}
 }
 
-func lspDocumentSymbols(hir *hirCompiler, check *checker.Checker, sf *ast.SourceFile) []tsfgLspDocumentSymbol {
+func lspDocumentSymbols(hir *tsfghir.Compiler, check *checker.Checker, sf *ast.SourceFile) []DocumentSymbol {
 	if sf.Statements == nil {
 		return nil
 	}
-	var collectStmts func(stmts []*ast.Node) []tsfgLspDocumentSymbol
-	collectStmts = func(stmts []*ast.Node) []tsfgLspDocumentSymbol {
-		var out []tsfgLspDocumentSymbol
+	var collectStmts func(stmts []*ast.Node) []DocumentSymbol
+	collectStmts = func(stmts []*ast.Node) []DocumentSymbol {
+		var out []DocumentSymbol
 		for _, stmt := range stmts {
 			switch stmt.Kind {
 			case ast.KindModuleDeclaration:
 				md := stmt.AsModuleDeclaration()
 				if md.Name() != nil && md.Name().Kind == ast.KindIdentifier {
-					sym := tsfgLspDocumentSymbol{
+					sym := DocumentSymbol{
 						Name:           md.Name().Text(),
 						Detail:         "namespace",
 						Kind:           3, // Namespace
@@ -4804,7 +4234,7 @@ func lspDocumentSymbols(hir *hirCompiler, check *checker.Checker, sf *ast.Source
 			case ast.KindTypeAliasDeclaration:
 				td := stmt.AsTypeAliasDeclaration()
 				if td.Name() != nil {
-					out = append(out, tsfgLspDocumentSymbol{
+					out = append(out, DocumentSymbol{
 						Name:           td.Name().Text(),
 						Detail:         "type",
 						Kind:           26, // TypeParameter / Type alias
@@ -4819,10 +4249,10 @@ func lspDocumentSymbols(hir *hirCompiler, check *checker.Checker, sf *ast.Source
 			if cd.Name() != nil {
 				clsName = cd.Name().Text()
 				selNode = cd.Name()
-			} else if !hasDefaultModifier(stmt) {
+			} else if !schema.HasDefaultModifier(stmt) {
 				continue
 			}
-			sym := tsfgLspDocumentSymbol{
+			sym := DocumentSymbol{
 				Name:           clsName,
 				Detail:         "class",
 				Kind:           5, // Class
@@ -4835,7 +4265,7 @@ func lspDocumentSymbols(hir *hirCompiler, check *checker.Checker, sf *ast.Source
 					case ast.KindMethodDeclaration:
 						md := m.AsMethodDeclaration()
 						if md.Name() != nil {
-							sym.Children = append(sym.Children, tsfgLspDocumentSymbol{
+							sym.Children = append(sym.Children, DocumentSymbol{
 								Name:           lspPropNameText(md.Name()),
 								Kind:           6, // Method
 								Range:          lspRangeFromNode(sf, m),
@@ -4845,7 +4275,7 @@ func lspDocumentSymbols(hir *hirCompiler, check *checker.Checker, sf *ast.Source
 					case ast.KindPropertyDeclaration:
 						pd := m.AsPropertyDeclaration()
 						if pd.Name() != nil {
-							sym.Children = append(sym.Children, tsfgLspDocumentSymbol{
+							sym.Children = append(sym.Children, DocumentSymbol{
 								Name:           lspPropNameText(pd.Name()),
 								Kind:           7, // Property
 								Range:          lspRangeFromNode(sf, m),
@@ -4855,7 +4285,7 @@ func lspDocumentSymbols(hir *hirCompiler, check *checker.Checker, sf *ast.Source
 					case ast.KindGetAccessor:
 						ga := m.AsGetAccessorDeclaration()
 						if ga.Name() != nil {
-							sym.Children = append(sym.Children, tsfgLspDocumentSymbol{
+							sym.Children = append(sym.Children, DocumentSymbol{
 								Name:           lspPropNameText(ga.Name()),
 								Detail:         "get",
 								Kind:           7, // Property
@@ -4866,7 +4296,7 @@ func lspDocumentSymbols(hir *hirCompiler, check *checker.Checker, sf *ast.Source
 					case ast.KindSetAccessor:
 						sa := m.AsSetAccessorDeclaration()
 						if sa.Name() != nil {
-							sym.Children = append(sym.Children, tsfgLspDocumentSymbol{
+							sym.Children = append(sym.Children, DocumentSymbol{
 								Name:           lspPropNameText(sa.Name()),
 								Detail:         "set",
 								Kind:           7, // Property
@@ -4875,7 +4305,7 @@ func lspDocumentSymbols(hir *hirCompiler, check *checker.Checker, sf *ast.Source
 							})
 						}
 					case ast.KindConstructor:
-						sym.Children = append(sym.Children, tsfgLspDocumentSymbol{
+						sym.Children = append(sym.Children, DocumentSymbol{
 							Name:           "constructor",
 							Kind:           9, // Constructor
 							Range:          lspRangeFromNode(sf, m),
@@ -4888,7 +4318,7 @@ func lspDocumentSymbols(hir *hirCompiler, check *checker.Checker, sf *ast.Source
 		case ast.KindInterfaceDeclaration:
 			id := stmt.AsInterfaceDeclaration()
 			if id.Name() != nil {
-				out = append(out, tsfgLspDocumentSymbol{
+				out = append(out, DocumentSymbol{
 					Name:           id.Name().Text(),
 					Detail:         "interface",
 					Kind:           11, // Interface
@@ -4903,11 +4333,11 @@ func lspDocumentSymbols(hir *hirCompiler, check *checker.Checker, sf *ast.Source
 			if fd.Name() != nil {
 				fnName = fd.Name().Text()
 				selNode = fd.Name()
-			} else if !hasDefaultModifier(stmt) {
+			} else if !schema.HasDefaultModifier(stmt) {
 				continue
 			}
 			detail := lspFormatDeclOrCheckerType(hir, check, stmt, check.GetTypeAtLocation(stmt))
-			out = append(out, tsfgLspDocumentSymbol{
+			out = append(out, DocumentSymbol{
 				Name:           fnName,
 				Detail:         detail,
 				Kind:           12, // Function
@@ -4915,7 +4345,7 @@ func lspDocumentSymbols(hir *hirCompiler, check *checker.Checker, sf *ast.Source
 				SelectionRange: lspRangeFromNode(sf, selNode),
 			})
 		case ast.KindExportAssignment:
-			out = append(out, tsfgLspDocumentSymbol{
+			out = append(out, DocumentSymbol{
 				Name:           "default",
 				Detail:         "export default",
 				Kind:           13, // Variable
@@ -4925,7 +4355,7 @@ func lspDocumentSymbols(hir *hirCompiler, check *checker.Checker, sf *ast.Source
 		case ast.KindEnumDeclaration:
 			ed := stmt.AsEnumDeclaration()
 			if ed.Name() != nil {
-				out = append(out, tsfgLspDocumentSymbol{
+				out = append(out, DocumentSymbol{
 					Name:           ed.Name().Text(),
 					Detail:         "enum",
 					Kind:           10, // Enum
@@ -4939,7 +4369,7 @@ func lspDocumentSymbols(hir *hirCompiler, check *checker.Checker, sf *ast.Source
 				for _, d := range vs.DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
 					vd := d.AsVariableDeclaration()
 					if vd.Name() != nil && vd.Name().Kind == ast.KindIdentifier {
-						out = append(out, tsfgLspDocumentSymbol{
+						out = append(out, DocumentSymbol{
 							Name:           vd.Name().Text(),
 							Kind:           13, // Variable
 							Range:          lspRangeFromNode(sf, d),
@@ -5007,18 +4437,18 @@ func lspObjLitMemberMutatesThis(check *checker.Checker, lhsNode *ast.Node, propS
 		switch p.Kind {
 		case ast.KindMethodDeclaration:
 			md := p.AsMethodDeclaration()
-			if pn, ok := safePropNameText(md.Name()); ok && md.Body != nil {
+			if pn, ok := schema.SafePropNameText(md.Name()); ok && md.Body != nil {
 				memberBodies[pn] = md.Body
 			}
 		case ast.KindGetAccessor:
 			ga := p.AsGetAccessorDeclaration()
-			if pn, ok := safePropNameText(ga.Name()); ok && ga.Body != nil {
+			if pn, ok := schema.SafePropNameText(ga.Name()); ok && ga.Body != nil {
 				memberBodies[pn] = ga.Body
 				getterNames[pn] = true
 			}
 		case ast.KindPropertyAssignment:
 			pa := p.AsPropertyAssignment()
-			if pn, ok := safePropNameText(pa.Name()); ok && pa.Initializer != nil {
+			if pn, ok := schema.SafePropNameText(pa.Name()); ok && pa.Initializer != nil {
 				if pa.Initializer.Kind == ast.KindArrowFunction {
 					memberBodies[pn] = pa.Initializer.AsArrowFunction().Body
 				} else if pa.Initializer.Kind == ast.KindFunctionExpression {
@@ -5438,9 +4868,9 @@ func lspObjLitMemberMutatesThis(check *checker.Checker, lhsNode *ast.Node, propS
 									}
 									var cbParams []*ast.Node
 									if cb != nil && cb.Kind == ast.KindArrowFunction {
-										cbParams = runtimeParamNodes(cb.AsArrowFunction().Parameters)
+										cbParams = schema.RuntimeParamNodes(cb.AsArrowFunction().Parameters)
 									} else if cb != nil && cb.Kind == ast.KindFunctionExpression {
-										cbParams = runtimeParamNodes(cb.AsFunctionExpression().Parameters)
+										cbParams = schema.RuntimeParamNodes(cb.AsFunctionExpression().Parameters)
 									}
 									ht := holdsThis(pa.Expression)
 									hf := holdsThisField(pa.Expression)
@@ -5726,11 +5156,11 @@ func lspCallArgsState(text string, callNode *ast.Node, pos int) (hasOpenParen bo
 	return true, false, activeParam
 }
 
-func lspSignatureHelp(hir *hirCompiler, check *checker.Checker, sf *ast.SourceFile, line, character int) *tsfgLspSignatureHelp {
+func lspSignatureHelp(hir *tsfghir.Compiler, check *checker.Checker, sf *ast.SourceFile, line, character int) *SignatureHelp {
 	pos := lspOffsetFromLineChar(sf, line, character)
 	text := sf.Text()
 	findOpenCallFrom := func(p int, requireOpenParen bool) (*ast.Node, int) {
-		n := findNodeAtPosition(sf, p)
+		n := tsfghir.FindNodeAtPosition(sf, p)
 		for cur := n; cur != nil; cur = cur.Parent {
 			if cur.Kind == ast.KindCallExpression || cur.Kind == ast.KindNewExpression {
 				hasOpen, closed, ap := lspCallArgsState(text, cur, pos)
@@ -5807,10 +5237,10 @@ func lspSignatureHelp(hir *hirCompiler, check *checker.Checker, sf *ast.SourceFi
 		return nil
 	}
 
-	calleeName := trimmedNodeText(sf, expr)
-	var outSigs []tsfgLspSignatureInfo
+	calleeName := schema.TrimmedNodeText(sf, expr)
+	var outSigs []SignatureInfo
 	for _, s := range sigs {
-		var pInfos []tsfgLspParamInfo
+		var pInfos []ParamInfo
 		var pLabels []string
 		decl := s.Declaration()
 		var declSF *ast.SourceFile
@@ -5872,7 +5302,7 @@ func lspSignatureHelp(hir *hirCompiler, check *checker.Checker, sf *ast.SourceFi
 			if callTypeArgs != nil && len(callTypeArgs.Nodes) > 0 {
 				for i, ta := range callTypeArgs.Nodes {
 					if i < len(tpNames) && tpNames[i] != "" {
-						subst[tpNames[i]] = trimmedNodeText(sf, ta)
+						subst[tpNames[i]] = schema.TrimmedNodeText(sf, ta)
 					}
 				}
 			}
@@ -5886,7 +5316,7 @@ func lspSignatureHelp(hir *hirCompiler, check *checker.Checker, sf *ast.SourceFi
 					pSym := sParams[i]
 					if pSym.ValueDeclaration != nil && pSym.ValueDeclaration.Kind == ast.KindParameter {
 						if pd := pSym.ValueDeclaration.AsParameterDeclaration(); pd.Type != nil {
-							at := hir.lspInferExprType(sf, a)
+							at := hir.LspInferExprType(sf, a)
 							isAuthoritativeUnknown := false
 							if at == "unknown" {
 								if aCT := check.GetTypeAtLocation(a); aCT == nil || aCT.Flags()&(checker.TypeFlagsNumber|checker.TypeFlagsUnknown|checker.TypeFlagsAny) != 0 {
@@ -5902,7 +5332,7 @@ func lspSignatureHelp(hir *hirCompiler, check *checker.Checker, sf *ast.SourceFi
 								}
 							}
 							if at != "" && (at != "unknown" || isAuthoritativeUnknown) {
-								lspMatchTypePatternDepth(trimmedNodeText(declSF, pd.Type), at, tpSet, matched, isAuthoritativeUnknown, 0)
+								lspMatchTypePatternDepth(schema.TrimmedNodeText(declSF, pd.Type), at, tpSet, matched, isAuthoritativeUnknown, 0)
 							}
 						}
 					}
@@ -5929,7 +5359,7 @@ func lspSignatureHelp(hir *hirCompiler, check *checker.Checker, sf *ast.SourceFi
 			for i, tp := range callTPs {
 				if tpNames[i] != "" && subst[tpNames[i]] == "" && tpSF != nil {
 					if def := tp.AsTypeParameterDeclaration().DefaultType; def != nil {
-						subst[tpNames[i]] = lspSubstituteTypeText(trimmedNodeText(tpSF, def), subst)
+						subst[tpNames[i]] = lspSubstituteTypeText(schema.TrimmedNodeText(tpSF, def), subst)
 					}
 				}
 			}
@@ -5952,12 +5382,12 @@ func lspSignatureHelp(hir *hirCompiler, check *checker.Checker, sf *ast.SourceFi
 					optMark = "?"
 				}
 				if pd.Name() != nil && pd.Name().Kind != ast.KindIdentifier && declSF != nil {
-					if dn := trimmedNodeText(declSF, pd.Name()); dn != "" {
+					if dn := schema.TrimmedNodeText(declSF, pd.Name()); dn != "" {
 						pName = dn
 					}
 				}
 				if pd.Type != nil && declSF != nil {
-					typeStr = trimmedNodeText(declSF, pd.Type)
+					typeStr = schema.TrimmedNodeText(declSF, pd.Type)
 				}
 			}
 			if typeStr == "" {
@@ -5968,7 +5398,7 @@ func lspSignatureHelp(hir *hirCompiler, check *checker.Checker, sf *ast.SourceFi
 				typeStr = lspSubstituteTypeText(typeStr, subst)
 			}
 			pl := fmt.Sprintf("%s%s%s: %s", restPrefix, pName, optMark, typeStr)
-			pInfos = append(pInfos, tsfgLspParamInfo{Label: pl})
+			pInfos = append(pInfos, ParamInfo{Label: pl})
 			pLabels = append(pLabels, pl)
 			if isRest {
 				// TypeScript's resolved signature can repeat rest parameter symbols per trailing argument; emit once.
@@ -5984,11 +5414,11 @@ func lspSignatureHelp(hir *hirCompiler, check *checker.Checker, sf *ast.SourceFi
 				switch decl.Kind {
 				case ast.KindConstructSignature:
 					if decl.AsConstructSignatureDeclaration().Type != nil {
-						retStr = trimmedNodeText(declSF, decl.AsConstructSignatureDeclaration().Type)
+						retStr = schema.TrimmedNodeText(declSF, decl.AsConstructSignatureDeclaration().Type)
 					}
 				case ast.KindConstructorType:
 					if decl.AsConstructorTypeNode().Type != nil {
-						retStr = trimmedNodeText(declSF, decl.AsConstructorTypeNode().Type)
+						retStr = schema.TrimmedNodeText(declSF, decl.AsConstructorTypeNode().Type)
 					}
 				}
 			}
@@ -6021,31 +5451,31 @@ func lspSignatureHelp(hir *hirCompiler, check *checker.Checker, sf *ast.SourceFi
 			switch decl.Kind {
 			case ast.KindFunctionDeclaration:
 				if decl.AsFunctionDeclaration().Type != nil {
-					retStr = trimmedNodeText(declSF, decl.AsFunctionDeclaration().Type)
+					retStr = schema.TrimmedNodeText(declSF, decl.AsFunctionDeclaration().Type)
 				}
 			case ast.KindMethodDeclaration:
 				if decl.AsMethodDeclaration().Type != nil {
-					retStr = trimmedNodeText(declSF, decl.AsMethodDeclaration().Type)
+					retStr = schema.TrimmedNodeText(declSF, decl.AsMethodDeclaration().Type)
 				}
 			case ast.KindMethodSignature:
 				if decl.AsMethodSignatureDeclaration().Type != nil {
-					retStr = trimmedNodeText(declSF, decl.AsMethodSignatureDeclaration().Type)
+					retStr = schema.TrimmedNodeText(declSF, decl.AsMethodSignatureDeclaration().Type)
 				}
 			case ast.KindArrowFunction:
 				if decl.AsArrowFunction().Type != nil {
-					retStr = trimmedNodeText(declSF, decl.AsArrowFunction().Type)
+					retStr = schema.TrimmedNodeText(declSF, decl.AsArrowFunction().Type)
 				}
 			case ast.KindFunctionExpression:
 				if decl.AsFunctionExpression().Type != nil {
-					retStr = trimmedNodeText(declSF, decl.AsFunctionExpression().Type)
+					retStr = schema.TrimmedNodeText(declSF, decl.AsFunctionExpression().Type)
 				}
 			case ast.KindCallSignature:
 				if decl.AsCallSignatureDeclaration().Type != nil {
-					retStr = trimmedNodeText(declSF, decl.AsCallSignatureDeclaration().Type)
+					retStr = schema.TrimmedNodeText(declSF, decl.AsCallSignatureDeclaration().Type)
 				}
 			case ast.KindFunctionType:
 				if decl.AsFunctionTypeNode().Type != nil {
-					retStr = trimmedNodeText(declSF, decl.AsFunctionTypeNode().Type)
+					retStr = schema.TrimmedNodeText(declSF, decl.AsFunctionTypeNode().Type)
 				}
 			}
 		}
@@ -6054,7 +5484,7 @@ func lspSignatureHelp(hir *hirCompiler, check *checker.Checker, sf *ast.SourceFi
 		}
 		inferredRaw := ""
 		if retStr == "" && decl != nil && declSF != nil {
-			inferredRaw = hir.lspInferBodyReturn(declSF, decl)
+			inferredRaw = hir.LspInferBodyReturn(declSF, decl)
 			if inferredRaw != "" && !strings.Contains(inferredRaw, "unknown") {
 				retStr = lspDisplayHirType(hir, inferredRaw)
 				if len(subst) > 0 {
@@ -6072,21 +5502,21 @@ func lspSignatureHelp(hir *hirCompiler, check *checker.Checker, sf *ast.SourceFi
 			}
 		}
 		label := fmt.Sprintf("%s(%s): %s", calleeName, strings.Join(pLabels, ", "), retStr)
-		outSigs = append(outSigs, tsfgLspSignatureInfo{
+		outSigs = append(outSigs, SignatureInfo{
 			Label:      label,
 			Parameters: pInfos,
 		})
 	}
-	return &tsfgLspSignatureHelp{
+	return &SignatureHelp{
 		Signatures:      outSigs,
 		ActiveSignature: 0,
 		ActiveParameter: activeParam,
 	}
 }
 
-func lspReferences(prog *compiler.Program, check *checker.Checker, sf *ast.SourceFile, line, character int) []tsfgLspLocation {
+func lspReferences(prog *compiler.Program, check *checker.Checker, sf *ast.SourceFile, line, character int) []Location {
 	pos := lspOffsetFromLineChar(sf, line, character)
-	node := findNodeAtPosition(sf, pos)
+	node := tsfghir.FindNodeAtPosition(sf, pos)
 	if node == nil {
 		return nil
 	}
@@ -6095,10 +5525,10 @@ func lspReferences(prog *compiler.Program, check *checker.Checker, sf *ast.Sourc
 		return nil
 	}
 
-	var refs []tsfgLspLocation
+	var refs []Location
 	for _, f := range prog.GetSourceFiles() {
 		fn := f.FileName()
-		if isTsfgPreludePath(fn) {
+		if prelude.IsPath(fn) {
 			continue
 		}
 		var walk func(n *ast.Node)
@@ -6119,7 +5549,7 @@ func lspReferences(prog *compiler.Program, check *checker.Checker, sf *ast.Sourc
 					sym = resolveCanonicalSymbol(check, n)
 				}
 				if sym == targetSym {
-					refs = append(refs, tsfgLspLocation{
+					refs = append(refs, Location{
 						File:  fn,
 						Range: lspRangeFromNode(f, n),
 					})

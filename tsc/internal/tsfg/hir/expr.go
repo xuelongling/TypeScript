@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Expression, Call, Method, Literal, and Closure Capture Lowering
 // for the official Go TypeScript 7.0.2 -> `tsfg.hir.v1` Compiler.
-package main
+package hir
 
 import (
 	"fmt"
@@ -17,76 +17,14 @@ import (
 	"github.com/microsoft/typescript-go/internal/checker"
 	"github.com/microsoft/typescript-go/internal/jsnum"
 	"github.com/microsoft/typescript-go/internal/stringutil"
+	"github.com/microsoft/typescript-go/internal/tsfg/compat"
+	"github.com/microsoft/typescript-go/internal/tsfg/prelude"
+	"github.com/microsoft/typescript-go/internal/tsfg/schema"
+	"github.com/microsoft/typescript-go/internal/tsfg/types"
 )
 
-func parseTupleOrEmpty(t string) ([]string, bool, bool) {
-	isRO := strings.HasPrefix(t, "ro:")
-	raw := strings.TrimPrefix(t, "ro:")
-	if raw == "[]" {
-		return nil, isRO, true
-	}
-	if elems := parseTupleTypes(raw); len(elems) > 0 {
-		return elems, isRO, true
-	}
-	return nil, false, false
-}
 
-func parseTupleTypes(t string) []string {
-	t = strings.TrimPrefix(t, "ro:")
-	if !strings.HasPrefix(t, "[") || !strings.HasSuffix(t, "]") {
-		return nil
-	}
-	inner := t[1 : len(t)-1]
-	if inner == "" {
-		return nil
-	}
-	var out []string
-	depth := 0
-	start := 0
-	for i := 0; i < len(inner); i++ {
-		switch inner[i] {
-		case '<', '(', '[':
-			depth++
-		case '>':
-			if i > 0 && inner[i-1] == '-' {
-				continue // skip `->` arrow in `fn(...)->R`
-			}
-			depth--
-			if depth < 0 {
-				return nil
-			}
-		case ')', ']':
-			depth--
-			if depth < 0 {
-				return nil
-			}
-		case ',':
-			if depth == 0 {
-				out = append(out, strings.TrimSpace(inner[start:i]))
-				start = i + 1
-			}
-		}
-	}
-	if depth != 0 {
-		return nil
-	}
-	out = append(out, strings.TrimSpace(inner[start:]))
-	return out
-}
-
-func findFieldIndex(td *tsfgHirTypeDecl, name string) int {
-	if td == nil {
-		return -1
-	}
-	for _, f := range td.Fields {
-		if f.Name == name {
-			return f.Index
-		}
-	}
-	return -1
-}
-
-func (c *hirCompiler) findTypeByName(name string) *tsfgHirTypeDecl {
+func (c *hirCompiler) findTypeByName(name string) *schema.TypeDecl {
 	for _, td := range c.types {
 		if td.Name == name {
 			return td
@@ -1058,8 +996,8 @@ func (c *hirCompiler) narrowUnionTypeByCFA(baseType string, recvNode *ast.Node, 
 	if baseType == "" || recvNode == nil || c.check == nil {
 		return baseType
 	}
-	clean := removeNullishUnion(baseType)
-	parts := splitUnionTopLevel(clean)
+	clean := types.RemoveNullishUnion(baseType)
+	parts := types.SplitUnionTopLevel(clean)
 	if c.symMayBeMutatedByInterveningCall(recvNode) {
 		return baseType
 	}
@@ -1068,7 +1006,7 @@ func (c *hirCompiler) narrowUnionTypeByCFA(baseType string, recvNode *ast.Node, 
 		return baseType
 	}
 	preserveNullish := func(out string) string {
-		origParts := splitUnionTopLevel(baseType)
+		origParts := types.SplitUnionTopLevel(baseType)
 		hasNull := slices.Contains(origParts, "null")
 		hasUndef := slices.Contains(origParts, "undefined")
 		if hasNull || hasUndef {
@@ -1085,10 +1023,10 @@ func (c *hirCompiler) narrowUnionTypeByCFA(baseType string, recvNode *ast.Node, 
 				}
 			}
 			if hasNull && ctHasNull {
-				out = canonicalUnion([]string{out, "null"})
+				out = types.CanonicalUnion([]string{out, "null"})
 			}
 			if hasUndef && ctHasUndef {
-				out = canonicalUnion([]string{out, "undefined"})
+				out = types.CanonicalUnion([]string{out, "undefined"})
 			}
 		}
 		return out
@@ -1136,7 +1074,7 @@ func (c *hirCompiler) narrowUnionTypeByCFA(baseType string, recvNode *ast.Node, 
 			return baseType
 		}
 		// Narrow single class/interface/struct/Readonly views (e.g. `Base -> Derived`, `I -> Impl`, `Readonly<Base> -> Readonly<Derived>`).
-		if len(parts) != 1 || tsfgScalarTypes[clean] || clean == "string" || clean == "void" || clean == "never" || clean == "bigint" {
+		if len(parts) != 1 || prelude.ScalarTypes[clean] || clean == "string" || clean == "void" || clean == "never" || clean == "bigint" {
 			return baseType
 		}
 		isDeepRO := strings.HasPrefix(clean, "ro:deep:")
@@ -1264,7 +1202,7 @@ func (c *hirCompiler) narrowUnionTypeByCFA(baseType string, recvNode *ast.Node, 
 		if !refinedAny || len(refinedArms) == 0 {
 			return baseType
 		}
-		return preserveNullish(canonicalUnion(refinedArms))
+		return preserveNullish(types.CanonicalUnion(refinedArms))
 	}
 	narrowed := c.check.GetNonNullableType(recvCT)
 	if narrowed == nil {
@@ -1331,7 +1269,7 @@ func (c *hirCompiler) narrowUnionTypeByCFA(baseType string, recvNode *ast.Node, 
 				if st, ok := typeSubst[sym.Name]; ok && st != "" {
 					var out []string
 					seen := map[string]bool{}
-					for _, sp := range splitUnionTopLevel(removeNullishUnion(st)) {
+					for _, sp := range types.SplitUnionTopLevel(types.RemoveNullishUnion(st)) {
 						if partSet[sp] && !seen[sp] {
 							seen[sp] = true
 							out = append(out, sp)
@@ -1402,21 +1340,21 @@ func (c *hirCompiler) narrowUnionTypeByCFA(baseType string, recvNode *ast.Node, 
 			return armMatches, true
 		} else if nArm.Flags()&checker.TypeFlagsNumberLike != 0 {
 			for _, p := range parts {
-				if tsfgScalarTypes[p] && p != "bool" {
+				if prelude.ScalarTypes[p] && p != "bool" {
 					armMatches = append(armMatches, p)
 				}
 			}
 			return armMatches, true
 		} else if nArm.Flags()&checker.TypeFlagsNonPrimitive != 0 {
 			for _, p := range parts {
-				if !tsfgScalarTypes[p] && p != "string" && p != "bigint" && p != "null" && p != "undefined" && p != "void" && p != "never" {
+				if !prelude.ScalarTypes[p] && p != "string" && p != "bigint" && p != "null" && p != "undefined" && p != "void" && p != "never" {
 					armMatches = append(armMatches, p)
 				}
 			}
 			return armMatches, true
 		} else if checker.IsTupleType(nArm) {
 			for _, p := range parts {
-				if _, _, isTup := parseTupleOrEmpty(p); isTup {
+				if _, _, isTup := types.ParseTupleOrEmpty(p); isTup {
 					armMatches = append(armMatches, p)
 				}
 			}
@@ -1439,7 +1377,7 @@ func (c *hirCompiler) narrowUnionTypeByCFA(baseType string, recvNode *ast.Node, 
 			// In TypeScript, tuple types `[T, ...]` are subtype-absorbed into `T[]` inside unions
 			// (e.g., `i8[] | [f32, f32]` reduces to `number[]` in the checker), so preserve tuple arms too!
 			for _, p := range parts {
-				if _, _, isTup := parseTupleOrEmpty(p); isTup {
+				if _, _, isTup := types.ParseTupleOrEmpty(p); isTup {
 					armMatches = append(armMatches, p)
 				}
 			}
@@ -1528,7 +1466,7 @@ func (c *hirCompiler) narrowUnionTypeByCFA(baseType string, recvNode *ast.Node, 
 		}
 		if len(armMatches) == 0 && len(c.check.GetSignaturesOfType(nArm, checker.SignatureKindCall)) > 0 {
 			for _, p := range parts {
-				if _, _, isFn := parseFnSigType(p); isFn {
+				if _, _, isFn := types.ParseFnSigType(p); isFn {
 					armMatches = append(armMatches, p)
 				}
 			}
@@ -1631,9 +1569,9 @@ func (c *hirCompiler) narrowUnionTypeByCFA(baseType string, recvNode *ast.Node, 
 			return baseType
 		}
 	}
-	out := canonicalUnion(matched)
+	out := types.CanonicalUnion(matched)
 	// Preserve any null/undefined arms from baseType that TS CFA did NOT narrow away.
-	origParts := splitUnionTopLevel(baseType)
+	origParts := types.SplitUnionTopLevel(baseType)
 	hasNull := slices.Contains(origParts, "null")
 	hasUndef := slices.Contains(origParts, "undefined")
 	if hasNull || hasUndef {
@@ -1650,10 +1588,10 @@ func (c *hirCompiler) narrowUnionTypeByCFA(baseType string, recvNode *ast.Node, 
 			}
 		}
 		if hasNull && ctHasNull {
-			out = canonicalUnion([]string{out, "null"})
+			out = types.CanonicalUnion([]string{out, "null"})
 		}
 		if hasUndef && ctHasUndef {
-			out = canonicalUnion([]string{out, "undefined"})
+			out = types.CanonicalUnion([]string{out, "undefined"})
 		}
 	}
 	return out
@@ -2235,14 +2173,14 @@ doneWalk:
 				// Never eliminate an arm on `x.field !== "tag"` when `field` is optional, nullable, or absent on that arm.
 				fieldCanBeMissing := false
 				if baseTD := c.typeByID[baseID]; baseTD != nil {
-					if fIdx := findFieldIndex(baseTD, cs.field); fIdx >= 0 {
+					if fIdx := schema.FindFieldIndex(baseTD, cs.field); fIdx >= 0 {
 						f := baseTD.Fields[fIdx]
-						if f.Optional || removeNullishUnion(f.Type) != f.Type {
+						if f.Optional || types.RemoveNullishUnion(f.Type) != f.Type {
 							fieldCanBeMissing = true
 						}
 					} else if gSlot := c.findMethod(baseTD, cs.field, "getter"); gSlot != nil {
 						_, gt := c.resolveMethodSlotSig(*gSlot)
-						if removeNullishUnion(gt) != gt {
+						if types.RemoveNullishUnion(gt) != gt {
 							fieldCanBeMissing = true
 						}
 					} else {
@@ -2266,8 +2204,8 @@ doneWalk:
 }
 
 func (c *hirCompiler) resolveNarrowedMemberField(baseType, propName string, recvNode *ast.Node, typeSubst map[string]string, checkerSubst map[*checker.Type]*checker.Type) (string, int) {
-	clean := removeNullishUnion(c.narrowUnionTypeByCFA(baseType, recvNode, typeSubst, checkerSubst))
-	parts := splitUnionTopLevel(clean)
+	clean := types.RemoveNullishUnion(c.narrowUnionTypeByCFA(baseType, recvNode, typeSubst, checkerSubst))
+	parts := types.SplitUnionTopLevel(clean)
 	if len(parts) <= 1 {
 		return c.resolveMemberField(clean, propName)
 	}
@@ -2337,7 +2275,7 @@ func (c *hirCompiler) resolveNarrowedMemberField(baseType, propName string, recv
 							// (preserving generic type arguments like `TaggedGen<i16>` even when TS erases `i16` to `number`),
 							// then by instantiated checker property type + AST annotation.
 							if pSym := c.check.GetPropertyOfType(nArm, propName); pSym != nil && pSym.ValueDeclaration != nil {
-								declSpan := nodeHirSpan(ast.GetSourceFileOfNode(pSym.ValueDeclaration), pSym.ValueDeclaration)
+								declSpan := schema.NodeSpan(ast.GetSourceFileOfNode(pSym.ValueDeclaration), pSym.ValueDeclaration)
 								if declSpan.File != "" && declSpan.End > declSpan.Start {
 									var spanMatched []candArm
 									for _, ca := range armCands {
@@ -2421,12 +2359,12 @@ func (c *hirCompiler) resolveNarrowedMemberField(baseType, propName string, recv
 	for i, ca := range withProp {
 		armTypes[i] = ca.fType
 	}
-	return canonicalUnion(armTypes), -1
+	return types.CanonicalUnion(armTypes), -1
 }
 
 func (c *hirCompiler) resolveMemberField(ownerType, propName string) (string, int) {
-	ownerType = removeNullishUnion(ownerType)
-	if parts := splitUnionTopLevel(ownerType); len(parts) > 1 {
+	ownerType = types.RemoveNullishUnion(ownerType)
+	if parts := types.SplitUnionTopLevel(ownerType); len(parts) > 1 {
 		var armTypes []string
 		for _, p := range parts {
 			ft, _ := c.resolveMemberField(p, propName)
@@ -2435,7 +2373,7 @@ func (c *hirCompiler) resolveMemberField(ownerType, propName string) (string, in
 			}
 			armTypes = append(armTypes, ft)
 		}
-		return canonicalUnion(armTypes), -1
+		return types.CanonicalUnion(armTypes), -1
 	}
 	if td := c.typeByID[ownerType]; td != nil {
 		c.ensureTypePopulated(td)
@@ -2473,7 +2411,7 @@ func (c *hirCompiler) resolveMemberField(ownerType, propName string) (string, in
 			return ov, -1
 		}
 	}
-	if _, v, ok := parseTwoGenericTypeArgs(ownerType, "Record"); ok {
+	if _, v, ok := types.ParseTwoGenericArgs(ownerType, "Record"); ok {
 		return v, -1
 	}
 	return "unknown", -1
@@ -2482,15 +2420,15 @@ func (c *hirCompiler) resolveMemberField(ownerType, propName string) (string, in
 // checkWriteOnlySetterRead rejects reading a property that only declares a setter (no field and no getter)
 // on `ownerType` (or any arm of a union `ownerType`), preventing bogus `prop_get(..., fieldIndex: -1)`.
 func (c *hirCompiler) checkWriteOnlySetterRead(ownerType, prop string, sf *ast.SourceFile, node *ast.Node) bool {
-	clean := removeNullishUnion(ownerType)
-	parts := splitUnionTopLevel(clean)
+	clean := types.RemoveNullishUnion(ownerType)
+	parts := types.SplitUnionTopLevel(clean)
 	for _, p := range parts {
 		td := c.typeByID[p]
 		if td == nil {
 			continue
 		}
 		c.ensureTypePopulated(td)
-		if findFieldIndex(td, prop) < 0 && c.findMethod(td, prop, "getter") == nil && c.findMethod(td, prop, "setter") != nil {
+		if schema.FindFieldIndex(td, prop) < 0 && c.findMethod(td, prop, "getter") == nil && c.findMethod(td, prop, "setter") != nil {
 			if len(parts) > 1 {
 				c.addError("r01-d-scalar-type", "r01-conversions", "types",
 					fmt.Sprintf("cannot read write-only setter property '%s.%s' on union '%s'", td.Name, prop, ownerType), sf, node)
@@ -2506,12 +2444,12 @@ func (c *hirCompiler) checkWriteOnlySetterRead(ownerType, prop string, sf *ast.S
 
 // lowerMemberReadForDestr lowers a destructuring property read (`const { x } = src` or `({ x } = src)`),
 // rejecting write-only setters and dispatching both single and union getters via `method_call` + `directCalls`.
-func (c *hirCompiler) lowerMemberReadForDestr(srcExpr *tsfgHirExpr, srcType, propName string, fb *hirFnBuild, sf *ast.SourceFile, node *ast.Node) (*tsfgHirExpr, string, bool) {
+func (c *hirCompiler) lowerMemberReadForDestr(srcExpr *schema.Expr, srcType, propName string, fb *hirFnBuild, sf *ast.SourceFile, node *ast.Node) (*schema.Expr, string, bool) {
 	if c.checkWriteOnlySetterRead(srcType, propName, sf, node) {
 		return nil, "undefined", true
 	}
-	sp := nodeHirSpan(sf, node)
-	clean := removeNullishUnion(srcType)
+	sp := schema.NodeSpan(sf, node)
+	clean := types.RemoveNullishUnion(srcType)
 	if td := c.typeByID[clean]; td != nil {
 		c.ensureTypePopulated(td)
 		if getter := c.findMethod(td, propName, "getter"); getter != nil {
@@ -2532,12 +2470,12 @@ func (c *hirCompiler) lowerMemberReadForDestr(srcExpr *tsfgHirExpr, srcType, pro
 			if strings.HasPrefix(td.ID, "ro:deep:") && gRet != "" && gRet != "unknown" {
 				gRet = c.makeDeepReadonlyType(gRet, 0)
 			}
-			return &tsfgHirExpr{
+			return &schema.Expr{
 				Kind: "method_call", Type: gRet, Name: propName, Target: getter.FunctionID,
 				OwnerType: td.ID, VtableSlot: getter.VtableSlot, Receiver: srcExpr, Span: sp,
 			}, gRet, false
 		}
-	} else if parts := splitUnionTopLevel(clean); len(parts) > 1 {
+	} else if parts := types.SplitUnionTopLevel(clean); len(parts) > 1 {
 		anyGetter := false
 		allValid := true
 		var armTypes []string
@@ -2578,8 +2516,8 @@ func (c *hirCompiler) lowerMemberReadForDestr(srcExpr *tsfgHirExpr, srcType, pro
 			}
 		}
 		if allValid && anyGetter && len(armTypes) > 0 {
-			retT := canonicalUnion(armTypes)
-			return &tsfgHirExpr{
+			retT := types.CanonicalUnion(armTypes)
+			return &schema.Expr{
 				Kind: "method_call", Type: retT, Name: propName, OwnerType: clean,
 				Receiver: srcExpr, Span: sp,
 			}, retT, false
@@ -2590,10 +2528,10 @@ func (c *hirCompiler) lowerMemberReadForDestr(srcExpr *tsfgHirExpr, srcType, pro
 		if td := c.typeByID[clean]; td != nil && td.Kind == "struct_lit" && c.structLitOpenVal[td.ID] == "" {
 			c.addError("r01-d-scalar-type", "r01-expressions", "types",
 				fmt.Sprintf("property '%s' does not exist on object layout '%s'", propName, td.Name), sf, node)
-			return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}, "undefined", true
+			return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}, "undefined", true
 		}
 	}
-	return &tsfgHirExpr{
+	return &schema.Expr{
 		Kind: "prop_get", Type: fType, Name: propName, OwnerType: srcType, FieldIndex: fIdx,
 		Receiver: srcExpr, Span: sp,
 	}, fType, false
@@ -2601,14 +2539,14 @@ func (c *hirCompiler) lowerMemberReadForDestr(srcExpr *tsfgHirExpr, srcType, pro
 
 // lowerAssignTargetExpr lowers a write-only assignment LHS (`p = other`, `[p] = [other]`),
 // preserving the declared slot type of identifier bindings instead of CFA-narrowed read types.
-func (c *hirCompiler) lowerAssignTargetExpr(node *ast.Node, scope *hirScope) *tsfgHirExpr {
+func (c *hirCompiler) lowerAssignTargetExpr(node *ast.Node, scope *hirScope) *schema.Expr {
 	unwrapped := node
 	for unwrapped != nil && unwrapped.Kind == ast.KindParenthesizedExpression {
 		unwrapped = unwrapped.AsParenthesizedExpression().Expression
 	}
 	if unwrapped != nil && unwrapped.Kind == ast.KindIdentifier {
 		fb := scope.fn
-		sp := nodeHirSpan(fb.file, unwrapped)
+		sp := schema.NodeSpan(fb.file, unwrapped)
 		sym := c.resolveSymbol(c.check.GetSymbolAtLocation(unwrapped))
 		name := unwrapped.Text()
 		if b, defScope := scope.lookup(sym, name); b != nil {
@@ -2618,9 +2556,9 @@ func (c *hirCompiler) lowerAssignTargetExpr(node *ast.Node, scope *hirScope) *ts
 				return capExpr
 			}
 			if b.captured {
-				return &tsfgHirExpr{Kind: "env_var", Type: b.typ, Name: b.name, EnvDepth: 0, EnvSlot: b.envSlot, Span: sp}
+				return &schema.Expr{Kind: "env_var", Type: b.typ, Name: b.name, EnvDepth: 0, EnvSlot: b.envSlot, Span: sp}
 			}
-			return &tsfgHirExpr{Kind: "local", Type: b.typ, Name: b.name, Span: sp}
+			return &schema.Expr{Kind: "local", Type: b.typ, Name: b.name, Span: sp}
 		}
 		if sym != nil {
 			if g, ok := c.globalDecls[sym]; ok {
@@ -2628,59 +2566,59 @@ func (c *hirCompiler) lowerAssignTargetExpr(node *ast.Node, scope *hirScope) *ts
 				if c.isManagedRefType(gType) {
 					fb.effects["managed_ref"] = true
 				}
-				return &tsfgHirExpr{Kind: "global", Type: gType, Name: g.Name, Target: g.ID, Span: sp}
+				return &schema.Expr{Kind: "global", Type: gType, Name: g.Name, Target: g.ID, Span: sp}
 			}
 		}
 	}
 	return c.lowerExpr(node, "", scope)
 }
 
-func (c *hirCompiler) wrapOptionalMethodCallWithGuard(fb *hirFnBuild, recv *tsfgHirExpr, ownerType, mname, fnSig string, mCall *tsfgHirExpr, isOpt, unwrappedNonNull, optional bool, sp tsfgHirSpan) *tsfgHirExpr {
+func (c *hirCompiler) wrapOptionalMethodCallWithGuard(fb *hirFnBuild, recv *schema.Expr, ownerType, mname, fnSig string, mCall *schema.Expr, isOpt, unwrappedNonNull, optional bool, sp schema.Span) *schema.Expr {
 	if !isOpt {
 		if recv != nil && recv.Kind == "local" && strings.HasPrefix(recv.Name, "__opt_") {
-			slotCheck := &tsfgHirExpr{
+			slotCheck := &schema.Expr{
 				Kind: "non_null", Type: fnSig,
-				Left: &tsfgHirExpr{
-					Kind: "prop_get", Type: addUndefinedUnion(fnSig), Name: mname, OwnerType: ownerType, FieldIndex: -1,
+				Left: &schema.Expr{
+					Kind: "prop_get", Type: types.AddUndefinedUnion(fnSig), Name: mname, OwnerType: ownerType, FieldIndex: -1,
 					Receiver: recv, Span: sp,
 				},
 				Span: sp,
 			}
 			mCall.Receiver = recv
 			mCall.Optional = false
-			return &tsfgHirExpr{Kind: "seq", Type: mCall.Type, Args: []*tsfgHirExpr{slotCheck, mCall}, Span: sp}
+			return &schema.Expr{Kind: "seq", Type: mCall.Type, Args: []*schema.Expr{slotCheck, mCall}, Span: sp}
 		}
 		tmpRecv := fb.allocTemp("recv", ownerType, sp)
-		recvLocal := &tsfgHirExpr{Kind: "local", Type: ownerType, Name: tmpRecv, Span: sp}
-		recvAssign := &tsfgHirExpr{Kind: "assign", Type: ownerType, Op: "=", Left: recvLocal, Right: recv, Span: sp}
-		slotCheck := &tsfgHirExpr{
+		recvLocal := &schema.Expr{Kind: "local", Type: ownerType, Name: tmpRecv, Span: sp}
+		recvAssign := &schema.Expr{Kind: "assign", Type: ownerType, Op: "=", Left: recvLocal, Right: recv, Span: sp}
+		slotCheck := &schema.Expr{
 			Kind: "non_null", Type: fnSig,
-			Left: &tsfgHirExpr{
-				Kind: "prop_get", Type: addUndefinedUnion(fnSig), Name: mname, OwnerType: ownerType, FieldIndex: -1,
+			Left: &schema.Expr{
+				Kind: "prop_get", Type: types.AddUndefinedUnion(fnSig), Name: mname, OwnerType: ownerType, FieldIndex: -1,
 				Receiver: recvLocal, Span: sp,
 			},
 			Span: sp,
 		}
 		mCall.Receiver = recvLocal
 		mCall.Optional = false
-		return &tsfgHirExpr{Kind: "seq", Type: mCall.Type, Args: []*tsfgHirExpr{recvAssign, slotCheck, mCall}, Span: sp}
+		return &schema.Expr{Kind: "seq", Type: mCall.Type, Args: []*schema.Expr{recvAssign, slotCheck, mCall}, Span: sp}
 	}
 	if unwrappedNonNull && !optional {
 		// `p?.om!()`: short-circuit to `undefined` when `p` is nullish, but trap via `non_null` slot check if `p` is present and `om` is missing!
 		tmpRecv := fb.allocTemp("recv", recv.Type, sp)
-		recvLocal := &tsfgHirExpr{Kind: "local", Type: recv.Type, Name: tmpRecv, Span: sp}
-		recvAssign := &tsfgHirExpr{Kind: "assign", Type: recv.Type, Op: "=", Left: recvLocal, Right: recv, Span: sp}
-		isNullCond := &tsfgHirExpr{
+		recvLocal := &schema.Expr{Kind: "local", Type: recv.Type, Name: tmpRecv, Span: sp}
+		recvAssign := &schema.Expr{Kind: "assign", Type: recv.Type, Op: "=", Left: recvLocal, Right: recv, Span: sp}
+		isNullCond := &schema.Expr{
 			Kind: "binary", Op: "||", Type: "bool",
-			Left:  &tsfgHirExpr{Kind: "binary", Op: "===", Type: "bool", Left: recvLocal, Right: &tsfgHirExpr{Kind: "null", Type: "null", Span: sp}, Span: sp},
-			Right: &tsfgHirExpr{Kind: "binary", Op: "===", Type: "bool", Left: recvLocal, Right: &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}, Span: sp},
+			Left:  &schema.Expr{Kind: "binary", Op: "===", Type: "bool", Left: recvLocal, Right: &schema.Expr{Kind: "null", Type: "null", Span: sp}, Span: sp},
+			Right: &schema.Expr{Kind: "binary", Op: "===", Type: "bool", Left: recvLocal, Right: &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}, Span: sp},
 			Span:  sp,
 		}
-		nonNullRecv := &tsfgHirExpr{Kind: "local", Type: ownerType, Name: tmpRecv, Span: sp}
-		slotCheck := &tsfgHirExpr{
+		nonNullRecv := &schema.Expr{Kind: "local", Type: ownerType, Name: tmpRecv, Span: sp}
+		slotCheck := &schema.Expr{
 			Kind: "non_null", Type: fnSig,
-			Left: &tsfgHirExpr{
-				Kind: "prop_get", Type: addUndefinedUnion(fnSig), Name: mname, OwnerType: ownerType, FieldIndex: -1,
+			Left: &schema.Expr{
+				Kind: "prop_get", Type: types.AddUndefinedUnion(fnSig), Name: mname, OwnerType: ownerType, FieldIndex: -1,
 				Receiver: nonNullRecv, Span: sp,
 			},
 			Span: sp,
@@ -2692,19 +2630,19 @@ func (c *hirCompiler) wrapOptionalMethodCallWithGuard(fb *hirFnBuild, recv *tsfg
 		mCall.Receiver = nonNullRecv
 		mCall.Optional = false
 		mCall.Type = innerRet
-		elseBranch := &tsfgHirExpr{Kind: "seq", Type: innerRet, Args: []*tsfgHirExpr{slotCheck, mCall}, Span: sp}
-		retT := addUndefinedUnion(innerRet)
-		tern := &tsfgHirExpr{
+		elseBranch := &schema.Expr{Kind: "seq", Type: innerRet, Args: []*schema.Expr{slotCheck, mCall}, Span: sp}
+		retT := types.AddUndefinedUnion(innerRet)
+		tern := &schema.Expr{
 			Kind: "ternary", Type: retT,
-			Cond: isNullCond, Then: &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}, Else: elseBranch,
+			Cond: isNullCond, Then: &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}, Else: elseBranch,
 			Span: sp,
 		}
-		return &tsfgHirExpr{Kind: "seq", Type: retT, Args: []*tsfgHirExpr{recvAssign, tern}, Span: sp}
+		return &schema.Expr{Kind: "seq", Type: retT, Args: []*schema.Expr{recvAssign, tern}, Span: sp}
 	}
 	return mCall
 }
 
-func (c *hirCompiler) findMethod(td *tsfgHirTypeDecl, name, kind string) *tsfgHirMethodSlot {
+func (c *hirCompiler) findMethod(td *schema.TypeDecl, name, kind string) *schema.MethodSlot {
 	if td == nil {
 		return nil
 	}
@@ -2717,7 +2655,7 @@ func (c *hirCompiler) findMethod(td *tsfgHirTypeDecl, name, kind string) *tsfgHi
 	return nil
 }
 
-func (c *hirCompiler) findStaticMethodInHierarchy(td *tsfgHirTypeDecl, name, kind string) *tsfgHirMethodSlot {
+func (c *hirCompiler) findStaticMethodInHierarchy(td *schema.TypeDecl, name, kind string) *schema.MethodSlot {
 	visited := map[string]bool{}
 	for cur := td; cur != nil && !visited[cur.ID]; {
 		visited[cur.ID] = true
@@ -2733,7 +2671,7 @@ func (c *hirCompiler) findStaticMethodInHierarchy(td *tsfgHirTypeDecl, name, kin
 	return nil
 }
 
-func (c *hirCompiler) findStaticMemberOnClassDecl(clsDecl *ast.Node, prop, kind string) (*tsfgHirFunction, *tsfgHirMethodSlot) {
+func (c *hirCompiler) findStaticMemberOnClassDecl(clsDecl *ast.Node, prop, kind string) (*schema.Function, *schema.MethodSlot) {
 	visited := map[*ast.Node]bool{}
 	for cur := clsDecl; cur != nil && !visited[cur]; {
 		visited[cur] = true
@@ -2754,14 +2692,14 @@ func (c *hirCompiler) findStaticMemberOnClassDecl(clsDecl *ast.Node, prop, kind 
 		// Generic class declaration: check its own static members first!
 		if cd.Members != nil {
 			for _, m := range cd.Members.Nodes {
-				if !hasStaticModifier(m) || m.Name() == nil {
+				if !schema.HasStaticModifier(m) || m.Name() == nil {
 					continue
 				}
-				mname, ok := safePropNameText(m.Name())
+				mname, ok := schema.SafePropNameText(m.Name())
 				if !ok {
 					continue
 				}
-				mname = classMemberKey(cur, mname)
+				mname = schema.ClassMemberKey(cur, mname)
 				if mname != prop {
 					continue
 				}
@@ -2829,7 +2767,7 @@ func isPureStaticClassPath(expr *ast.Node) bool {
 }
 
 func hasCtorTypeArm(t string) bool {
-	for _, arm := range splitUnionTopLevel(t) {
+	for _, arm := range types.SplitUnionTopLevel(t) {
 		if strings.HasPrefix(arm, "ctor:") {
 			return true
 		}
@@ -2880,9 +2818,9 @@ func (c *hirCompiler) resolveStaticClassAliasSym(expr *ast.Node, depth int) *ast
 	return nil
 }
 
-func (c *hirCompiler) resolveStaticAccessor(pa *ast.PropertyAccessExpression, prop string) (*tsfgHirFunction, *tsfgHirFunction, *tsfgHirMethodSlot, *tsfgHirMethodSlot) {
-	var getterFn, setterFn *tsfgHirFunction
-	var getterSlot, setterSlot *tsfgHirMethodSlot
+func (c *hirCompiler) resolveStaticAccessor(pa *ast.PropertyAccessExpression, prop string) (*schema.Function, *schema.Function, *schema.MethodSlot, *schema.MethodSlot) {
+	var getterFn, setterFn *schema.Function
+	var getterSlot, setterSlot *schema.MethodSlot
 	recvSym := c.resolveStaticClassAliasSym(pa.Expression, 0)
 	if recvSym == nil {
 		return nil, nil, nil, nil
@@ -2935,13 +2873,13 @@ func utf16Units(s string) []uint16 {
 	return out
 }
 
-func makeStrLitExpr(raw string, sp tsfgHirSpan) *tsfgHirExpr {
+func makeStrLitExpr(raw string, sp schema.Span) *schema.Expr {
 	strVal := raw
 	if !utf8.ValidString(raw) {
 		// Lone surrogates are represented losslessly in CodeUnits; omit UTF-8 StrVal so JSON never emits U+FFFD.
 		strVal = ""
 	}
-	return &tsfgHirExpr{Kind: "str_lit", Type: "string", StrVal: strVal, CodeUnits: utf16Units(raw), Span: sp}
+	return &schema.Expr{Kind: "str_lit", Type: "string", StrVal: strVal, CodeUnits: utf16Units(raw), Span: sp}
 }
 
 func mergeHirUnionTypes(a, b string) string {
@@ -2951,7 +2889,7 @@ func mergeHirUnionTypes(a, b string) string {
 	seen := map[string]bool{}
 	var parts []string
 	for _, src := range []string{a, b} {
-		for _, p := range splitUnionTopLevel(src) {
+		for _, p := range types.SplitUnionTopLevel(src) {
 			if p != "" && !seen[p] {
 				seen[p] = true
 				parts = append(parts, p)
@@ -2983,7 +2921,7 @@ func optionalChainHasInnerNonNull(node *ast.Node) bool {
 // lowerOptionalChainWithNonNull lowers optional chains containing mid-chain non-null assertions
 // (`w?.sub!.val`, `w?.sub!.om!<i32>(1)`, `p?.cb!()`, `p?.gcbReq!()`, `arr?.[0]!.x`) by short-circuiting
 // each `?.` step on nullish receivers before evaluating any downstream `non_null`, property, index, or call.
-func (c *hirCompiler) lowerOptionalChainWithNonNull(node *ast.Node, expectedType string, scope *hirScope) *tsfgHirExpr {
+func (c *hirCompiler) lowerOptionalChainWithNonNull(node *ast.Node, expectedType string, scope *hirScope) *schema.Expr {
 	fb := scope.fn
 	sf := fb.file
 	var revSteps []*ast.Node
@@ -3009,37 +2947,37 @@ func (c *hirCompiler) lowerOptionalChainWithNonNull(node *ast.Node, expectedType
 	}
 	baseExpr := c.lowerExpr(cur, "", scope)
 
-	wrapNullGuard := func(recvExpr *tsfgHirExpr, sp tsfgHirSpan, buildElse func(nonNullRecv *tsfgHirExpr) *tsfgHirExpr) *tsfgHirExpr {
-		if removeNullishUnion(recvExpr.Type) == recvExpr.Type {
+	wrapNullGuard := func(recvExpr *schema.Expr, sp schema.Span, buildElse func(nonNullRecv *schema.Expr) *schema.Expr) *schema.Expr {
+		if types.RemoveNullishUnion(recvExpr.Type) == recvExpr.Type {
 			return buildElse(recvExpr)
 		}
 		tmp := fb.allocTemp("opt", recvExpr.Type, sp)
-		tmpLocal := &tsfgHirExpr{Kind: "local", Type: recvExpr.Type, Name: tmp, Span: sp}
-		tmpAssign := &tsfgHirExpr{Kind: "assign", Type: recvExpr.Type, Op: "=", Left: tmpLocal, Right: recvExpr, Span: sp}
-		isNullCond := &tsfgHirExpr{
+		tmpLocal := &schema.Expr{Kind: "local", Type: recvExpr.Type, Name: tmp, Span: sp}
+		tmpAssign := &schema.Expr{Kind: "assign", Type: recvExpr.Type, Op: "=", Left: tmpLocal, Right: recvExpr, Span: sp}
+		isNullCond := &schema.Expr{
 			Kind: "binary", Op: "||", Type: "bool",
-			Left:  &tsfgHirExpr{Kind: "binary", Op: "===", Type: "bool", Left: tmpLocal, Right: &tsfgHirExpr{Kind: "null", Type: "null", Span: sp}, Span: sp},
-			Right: &tsfgHirExpr{Kind: "binary", Op: "===", Type: "bool", Left: tmpLocal, Right: &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}, Span: sp},
+			Left:  &schema.Expr{Kind: "binary", Op: "===", Type: "bool", Left: tmpLocal, Right: &schema.Expr{Kind: "null", Type: "null", Span: sp}, Span: sp},
+			Right: &schema.Expr{Kind: "binary", Op: "===", Type: "bool", Left: tmpLocal, Right: &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}, Span: sp},
 			Span:  sp,
 		}
-		nonNullLocal := &tsfgHirExpr{Kind: "local", Type: removeNullishUnion(recvExpr.Type), Name: tmp, Span: sp}
+		nonNullLocal := &schema.Expr{Kind: "local", Type: types.RemoveNullishUnion(recvExpr.Type), Name: tmp, Span: sp}
 		elseExpr := buildElse(nonNullLocal)
-		retT := addUndefinedUnion(elseExpr.Type)
-		tern := &tsfgHirExpr{
+		retT := types.AddUndefinedUnion(elseExpr.Type)
+		tern := &schema.Expr{
 			Kind: "ternary", Type: retT,
-			Cond: isNullCond, Then: &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}, Else: elseExpr,
+			Cond: isNullCond, Then: &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}, Else: elseExpr,
 			Span: sp,
 		}
-		return &tsfgHirExpr{Kind: "seq", Type: retT, Args: []*tsfgHirExpr{tmpAssign, tern}, Span: sp}
+		return &schema.Expr{Kind: "seq", Type: retT, Args: []*schema.Expr{tmpAssign, tern}, Span: sp}
 	}
 
-	var buildStep func(curExpr *tsfgHirExpr, idx int) *tsfgHirExpr
-	buildStep = func(curExpr *tsfgHirExpr, idx int) *tsfgHirExpr {
+	var buildStep func(curExpr *schema.Expr, idx int) *schema.Expr
+	buildStep = func(curExpr *schema.Expr, idx int) *schema.Expr {
 		if idx >= len(steps) {
 			return curExpr
 		}
 		st := steps[idx]
-		sp := nodeHirSpan(sf, st)
+		sp := schema.NodeSpan(sf, st)
 		// Fuse `PropertyAccess [+ NonNull...] + CallExpression` so method/getter/callable-field calls
 		// keep their receiver binding without triggering illegal method tearoff.
 		if st.Kind == ast.KindPropertyAccessExpression {
@@ -3050,12 +2988,12 @@ func (c *hirCompiler) lowerOptionalChainWithNonNull(node *ast.Node, expectedType
 			}
 			if k < len(steps) && steps[k].Kind == ast.KindCallExpression {
 				ceNode := steps[k]
-				ceSp := nodeHirSpan(sf, ceNode)
+				ceSp := schema.NodeSpan(sf, ceNode)
 				termExp := ""
 				if k+1 >= len(steps) {
-					termExp = removeNullishUnion(expectedType)
+					termExp = types.RemoveNullishUnion(expectedType)
 				}
-				runCall := func(recv *tsfgHirExpr) *tsfgHirExpr {
+				runCall := func(recv *schema.Expr) *schema.Expr {
 					res := c.lowerCallExprWithRecv(ceNode, termExp, scope, ceSp, recv, true)
 					return buildStep(res, k+1)
 				}
@@ -3064,7 +3002,7 @@ func (c *hirCompiler) lowerOptionalChainWithNonNull(node *ast.Node, expectedType
 				}
 				return runCall(curExpr)
 			}
-			runProp := func(recv *tsfgHirExpr) *tsfgHirExpr {
+			runProp := func(recv *schema.Expr) *schema.Expr {
 				res := c.lowerPropAccessWithRecv(st, scope, sp, recv, true)
 				return buildStep(res, idx+1)
 			}
@@ -3075,13 +3013,13 @@ func (c *hirCompiler) lowerOptionalChainWithNonNull(node *ast.Node, expectedType
 		}
 		switch st.Kind {
 		case ast.KindNonNullExpression:
-			if removeNullishUnion(curExpr.Type) != curExpr.Type {
-				curExpr = &tsfgHirExpr{Kind: "non_null", Type: removeNullishUnion(curExpr.Type), Left: curExpr, Span: sp}
+			if types.RemoveNullishUnion(curExpr.Type) != curExpr.Type {
+				curExpr = &schema.Expr{Kind: "non_null", Type: types.RemoveNullishUnion(curExpr.Type), Left: curExpr, Span: sp}
 			}
 			return buildStep(curExpr, idx+1)
 		case ast.KindElementAccessExpression:
 			ea := st.AsElementAccessExpression()
-			runElem := func(recv *tsfgHirExpr) *tsfgHirExpr {
+			runElem := func(recv *schema.Expr) *schema.Expr {
 				res := c.lowerElemAccessWithRecv(st, scope, sp, recv, true)
 				return buildStep(res, idx+1)
 			}
@@ -3091,7 +3029,7 @@ func (c *hirCompiler) lowerOptionalChainWithNonNull(node *ast.Node, expectedType
 			return runElem(curExpr)
 		case ast.KindCallExpression:
 			ce := st.AsCallExpression()
-			runIndir := func(callee *tsfgHirExpr) *tsfgHirExpr {
+			runIndir := func(callee *schema.Expr) *schema.Expr {
 				res := c.lowerIndirectCall(callee, ce.Arguments, false, scope, sp, st)
 				return buildStep(res, idx+1)
 			}
@@ -3105,16 +3043,16 @@ func (c *hirCompiler) lowerOptionalChainWithNonNull(node *ast.Node, expectedType
 	return buildStep(baseExpr, 0)
 }
 
-func (c *hirCompiler) lowerExpr(node *ast.Node, expectedType string, scope *hirScope) *tsfgHirExpr {
+func (c *hirCompiler) lowerExpr(node *ast.Node, expectedType string, scope *hirScope) *schema.Expr {
 	if node == nil {
-		return &tsfgHirExpr{Kind: "undef", Type: "undefined"}
+		return &schema.Expr{Kind: "undef", Type: "undefined"}
 	}
 	prevScope := c.activeScope
 	c.activeScope = scope
 	defer func() { c.activeScope = prevScope }()
 	fb := scope.fn
 	sf := fb.file
-	sp := nodeHirSpan(sf, node)
+	sp := schema.NodeSpan(sf, node)
 
 	// Unwrap parenthesized expressions while propagating expected contextual scalar type!
 	if node.Kind == ast.KindParenthesizedExpression {
@@ -3126,29 +3064,29 @@ func (c *hirCompiler) lowerExpr(node *ast.Node, expectedType string, scope *hirS
 
 	switch node.Kind {
 	case ast.KindUndefinedKeyword:
-		return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+		return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 	case ast.KindNullKeyword:
-		return &tsfgHirExpr{Kind: "null", Type: "null", Span: sp}
+		return &schema.Expr{Kind: "null", Type: "null", Span: sp}
 	case ast.KindTrueKeyword:
-		return &tsfgHirExpr{Kind: "bool_lit", Type: "bool", BoolVal: true, Span: sp}
+		return &schema.Expr{Kind: "bool_lit", Type: "bool", BoolVal: true, Span: sp}
 	case ast.KindFalseKeyword:
-		return &tsfgHirExpr{Kind: "bool_lit", Type: "bool", BoolVal: false, Span: sp}
+		return &schema.Expr{Kind: "bool_lit", Type: "bool", BoolVal: false, Span: sp}
 	case ast.KindThisKeyword:
 		if fb.ownerClass == "" {
 			if !isDisallowedThisNode(node) {
 				c.addError("r01-unsupported-this", "r01-expressions", "lowering",
 					"dynamic 'this' outside an instance class method or arrow function is unsupported in tsfg", sf, node)
 			}
-			return &tsfgHirExpr{Kind: "this", Type: "unknown", Span: sp}
+			return &schema.Expr{Kind: "this", Type: "unknown", Span: sp}
 		}
 		// If inside an arrow function that captures outer `this`, resolve via captured env var!
 		if b, defScope := scope.lookup(nil, "this"); b != nil {
 			if defScope.fn != fb {
 				return c.captureBinding(nil, b, defScope, fb, sp)
 			}
-			return &tsfgHirExpr{Kind: "this", Type: b.typ, Span: sp}
+			return &schema.Expr{Kind: "this", Type: b.typ, Span: sp}
 		}
-		return &tsfgHirExpr{Kind: "this", Type: fb.ownerClass, Span: sp}
+		return &schema.Expr{Kind: "this", Type: fb.ownerClass, Span: sp}
 	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
 		fb.effects["managed_ref"] = true
 		return makeStrLitExpr(node.Text(), sp)
@@ -3158,7 +3096,7 @@ func (c *hirCompiler) lowerExpr(node *ast.Node, expectedType string, scope *hirS
 		pue := node.AsPrefixUnaryExpression()
 		// Special case: unary `-`/`+` directly applied to numeric literal (including nested unary/parens) checks combined mathematical range (R01 Section 4.1)!
 		if (pue.Operator == ast.KindMinusToken || pue.Operator == ast.KindPlusToken) && pue.Operand != nil {
-			if litNode, neg, ok := unwrapNumericLiteralNode(node); ok {
+			if litNode, neg, ok := schema.UnwrapNumericLiteralNode(node); ok {
 				return c.lowerNumericLiteral(litNode, neg, expectedType, sf, sp)
 			}
 		}
@@ -3187,21 +3125,21 @@ func (c *hirCompiler) lowerExpr(node *ast.Node, expectedType string, scope *hirS
 			}
 			c.recordWriteEffect(target, fb)
 			c.checkBinaryScalarOperands(op[:1], target.Type, target.Type, sf, node)
-			return &tsfgHirExpr{Kind: "unary", Type: target.Type, Op: op, Prefix: true, Left: target, Span: sp}
+			return &schema.Expr{Kind: "unary", Type: target.Type, Op: op, Prefix: true, Left: target, Span: sp}
 		}
-		opStr := tokenToOpStr(pue.Operator)
+		opStr := schema.TokenToOpStr(pue.Operator)
 		subExpected := expectedType
 		if opStr == "!" {
 			subExpected = "bool"
 		}
 		arg := c.lowerExpr(pue.Operand, subExpected, scope)
 		if opStr == "~" && arg.Type != "" && arg.Type != "unknown" {
-			if _, isInt := tsfgIntScalars[arg.Type]; !isInt {
+			if _, isInt := prelude.IntScalars[arg.Type]; !isInt {
 				c.addError("r01-d-scalar-type", "r01-conversions", "types",
 					fmt.Sprintf("bitwise '~' operand must be an integer scalar, got '%s'", arg.Type), sf, pue.Operand)
 			}
 		}
-		if opStr == "+" && arg.Type != "" && arg.Type != "unknown" && (!tsfgScalarTypes[arg.Type] || arg.Type == "bool") {
+		if opStr == "+" && arg.Type != "" && arg.Type != "unknown" && (!prelude.ScalarTypes[arg.Type] || arg.Type == "bool") {
 			c.addError("r01-d-scalar-type", "r01-conversions", "types",
 				fmt.Sprintf("unary '+' implicit conversion from '%s' to number is forbidden; use an explicit conversion", arg.Type), sf, node)
 		}
@@ -3209,7 +3147,7 @@ func (c *hirCompiler) lowerExpr(node *ast.Node, expectedType string, scope *hirS
 		if opStr == "!" {
 			resType = "bool"
 		}
-		return &tsfgHirExpr{Kind: "unary", Type: resType, Op: opStr, Prefix: true, Left: arg, Span: sp}
+		return &schema.Expr{Kind: "unary", Type: resType, Op: opStr, Prefix: true, Left: arg, Span: sp}
 	case ast.KindPostfixUnaryExpression:
 		poe := node.AsPostfixUnaryExpression()
 		op := "++"
@@ -3236,17 +3174,17 @@ func (c *hirCompiler) lowerExpr(node *ast.Node, expectedType string, scope *hirS
 		}
 		c.recordWriteEffect(target, fb)
 		c.checkBinaryScalarOperands(op[:1], target.Type, target.Type, sf, node)
-		return &tsfgHirExpr{Kind: "unary", Type: target.Type, Op: op, Prefix: false, Left: target, Span: sp}
+		return &schema.Expr{Kind: "unary", Type: target.Type, Op: op, Prefix: false, Left: target, Span: sp}
 	case ast.KindTypeOfExpression:
 		fb.effects["managed_ref"] = true
 		arg := c.lowerExpr(node.AsTypeOfExpression().Expression, "", scope)
-		return &tsfgHirExpr{Kind: "typeof", Type: "string", Left: arg, Span: sp}
+		return &schema.Expr{Kind: "typeof", Type: "string", Left: arg, Span: sp}
 	case ast.KindVoidExpression:
 		arg := c.lowerExpr(node.AsVoidExpression().Expression, "", scope)
-		return &tsfgHirExpr{Kind: "seq", Type: "undefined", Args: []*tsfgHirExpr{arg, {Kind: "undef", Type: "undefined", Span: sp}}, Span: sp}
+		return &schema.Expr{Kind: "seq", Type: "undefined", Args: []*schema.Expr{arg, {Kind: "undef", Type: "undefined", Span: sp}}, Span: sp}
 	case ast.KindNonNullExpression:
 		arg := c.lowerExpr(node.AsNonNullExpression().Expression, "", scope)
-		return &tsfgHirExpr{Kind: "non_null", Type: removeNullishUnion(arg.Type), Left: arg, Span: sp}
+		return &schema.Expr{Kind: "non_null", Type: types.RemoveNullishUnion(arg.Type), Left: arg, Span: sp}
 	case ast.KindAsExpression:
 		ae := node.AsAsExpression()
 		return c.lowerTypeCastExpr(ae.Type, ae.Expression, expectedType, scope, sp, node)
@@ -3277,57 +3215,57 @@ func (c *hirCompiler) lowerExpr(node *ast.Node, expectedType string, scope *hirS
 			if t == "" || depth > 8 {
 				return t
 			}
-			parts := splitUnionTopLevel(t)
+			parts := types.SplitUnionTopLevel(t)
 			if len(parts) > 1 {
 				out := make([]string, 0, len(parts))
 				for _, p := range parts {
 					out = append(out, unwrapPromise(p, depth+1))
 				}
-				return canonicalUnion(out)
+				return types.CanonicalUnion(out)
 			}
-			if elem, ok := extractPromiseElem(t); ok {
+			if elem, ok := types.ExtractPromiseElem(t); ok {
 				return unwrapPromise(elem, depth+1)
 			}
 			return t
 		}
-		return &tsfgHirExpr{Kind: "await", Type: unwrapPromise(inner.Type, 0), Left: inner, Span: sp}
+		return &schema.Expr{Kind: "await", Type: unwrapPromise(inner.Type, 0), Left: inner, Span: sp}
 	case ast.KindIdentifier:
 		res := c.lowerIdentifier(node, scope, sp)
 		return c.maybeCoerceExplicitNumericLitBinding(node, res, expectedType, sp)
 	case ast.KindTemplateExpression:
 		te := node.AsTemplateExpression()
-		cur := makeStrLitExpr(te.Head.Text(), nodeHirSpan(sf, te.Head))
+		cur := makeStrLitExpr(te.Head.Text(), schema.NodeSpan(sf, te.Head))
 		for _, spanNode := range te.TemplateSpans.Nodes {
 			ts := spanNode.AsTemplateSpan()
 			val := c.lowerExpr(ts.Expression, "", scope)
 			if val.Type == "void" {
 				c.addError("r01-d-scalar-type", "r01-conversions", "types",
 					"cannot interpolate 'void' in template literal", sf, ts.Expression)
-			} else if spanTypeHasAny(val.Type) {
+			} else if types.SpanTypeHasAny(val.Type) {
 				c.addError("r01-span-escape", "r01-spans", "types",
 					fmt.Sprintf("cannot interpolate non-escaping view type '%s' in template literal", val.Type), sf, ts.Expression)
 			}
 			if val.Type != "string" {
-				val = &tsfgHirExpr{Kind: "str_op", Op: "to_string", Type: "string", Left: val, Span: val.Span}
+				val = &schema.Expr{Kind: "str_op", Op: "to_string", Type: "string", Left: val, Span: val.Span}
 			}
 			fb.effects["alloc"] = true
-			cur = &tsfgHirExpr{Kind: "str_op", Op: "concat", Type: "string", Left: cur, Right: val, Span: nodeHirSpan(sf, spanNode)}
+			cur = &schema.Expr{Kind: "str_op", Op: "concat", Type: "string", Left: cur, Right: val, Span: schema.NodeSpan(sf, spanNode)}
 			litTxt := ts.Literal.Text()
 			if litTxt != "" {
-				lit := makeStrLitExpr(litTxt, nodeHirSpan(sf, ts.Literal))
-				cur = &tsfgHirExpr{Kind: "str_op", Op: "concat", Type: "string", Left: cur, Right: lit, Span: nodeHirSpan(sf, spanNode)}
+				lit := makeStrLitExpr(litTxt, schema.NodeSpan(sf, ts.Literal))
+				cur = &schema.Expr{Kind: "str_op", Op: "concat", Type: "string", Left: cur, Right: lit, Span: schema.NodeSpan(sf, spanNode)}
 			}
 		}
 		return cur
 	case ast.KindConditionalExpression:
 		ce := node.AsConditionalExpression()
 		cond := c.lowerExpr(ce.Condition, "bool", scope)
-		var thenE, elseE *tsfgHirExpr
-		if expectedType == "" && isNumericLiteralNode(ce.WhenTrue) && !isNumericLiteralNode(ce.WhenFalse) {
+		var thenE, elseE *schema.Expr
+		if expectedType == "" && schema.IsNumericLiteralNode(ce.WhenTrue) && !schema.IsNumericLiteralNode(ce.WhenFalse) {
 			elseE = c.lowerExpr(ce.WhenFalse, "", scope)
 			tExp := singleNullishScalarInUnion(elseE.Type)
 			thenE = c.lowerExpr(ce.WhenTrue, tExp, scope)
-		} else if expectedType == "" && isNumericLiteralNode(ce.WhenFalse) && !isNumericLiteralNode(ce.WhenTrue) {
+		} else if expectedType == "" && schema.IsNumericLiteralNode(ce.WhenFalse) && !schema.IsNumericLiteralNode(ce.WhenTrue) {
 			thenE = c.lowerExpr(ce.WhenTrue, "", scope)
 			eExp := singleNullishScalarInUnion(thenE.Type)
 			elseE = c.lowerExpr(ce.WhenFalse, eExp, scope)
@@ -3338,15 +3276,15 @@ func (c *hirCompiler) lowerExpr(node *ast.Node, expectedType string, scope *hirS
 		if expectedType != "" {
 			c.checkScalarCompat(expectedType, thenE.Type, sf, ce.WhenTrue)
 			c.checkScalarCompat(expectedType, elseE.Type, sf, ce.WhenFalse)
-		} else if tsfgScalarTypes[thenE.Type] && tsfgScalarTypes[elseE.Type] && thenE.Type != elseE.Type {
+		} else if prelude.ScalarTypes[thenE.Type] && prelude.ScalarTypes[elseE.Type] && thenE.Type != elseE.Type {
 			c.addError("r01-d-scalar-type", "r01-conversions", "types",
 				fmt.Sprintf("conditional expression cannot mix distinct fixed-width scalar types '%s' and '%s'", thenE.Type, elseE.Type), sf, node)
 		}
 		resType := expectedType
 		if resType == "" {
 			if thenE.Type == "unknown" || elseE.Type == "unknown" ||
-				slices.Contains(splitUnionTopLevel(thenE.Type), "unknown") ||
-				slices.Contains(splitUnionTopLevel(elseE.Type), "unknown") {
+				slices.Contains(types.SplitUnionTopLevel(thenE.Type), "unknown") ||
+				slices.Contains(types.SplitUnionTopLevel(elseE.Type), "unknown") {
 				resType = "unknown"
 			} else if thenE.Type == elseE.Type {
 				resType = thenE.Type
@@ -3356,7 +3294,7 @@ func (c *hirCompiler) lowerExpr(node *ast.Node, expectedType string, scope *hirS
 				resType = c.resolveCheckerType(c.check.GetTypeAtLocation(node), fb.checkerSubst, 0)
 			}
 		}
-		return &tsfgHirExpr{Kind: "ternary", Type: resType, Cond: cond, Then: thenE, Else: elseE, Span: sp}
+		return &schema.Expr{Kind: "ternary", Type: resType, Cond: cond, Then: thenE, Else: elseE, Span: sp}
 	case ast.KindBinaryExpression:
 		return c.lowerBinaryExpr(node, expectedType, scope, sp)
 	case ast.KindArrayLiteralExpression:
@@ -3379,15 +3317,15 @@ func (c *hirCompiler) lowerExpr(node *ast.Node, expectedType string, scope *hirS
 		return c.lowerClosureExpr(node, name, expectedType, scope)
 	case ast.KindSpreadElement:
 		inner := c.lowerExpr(node.AsSpreadElement().Expression, "", scope)
-		return &tsfgHirExpr{Kind: "spread", Type: inner.Type, Left: inner, Span: sp}
+		return &schema.Expr{Kind: "spread", Type: inner.Type, Left: inner, Span: sp}
 	default:
 		c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
 			fmt.Sprintf("unsupported expression kind '%s' in tsfg", node.Kind.String()), sf, node)
-		return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+		return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 	}
 }
 
-func (c *hirCompiler) tryLowerArrayLengthIncDec(target *tsfgHirExpr, op string, prefix bool, scope *hirScope, operandNode *ast.Node, sp tsfgHirSpan) *tsfgHirExpr {
+func (c *hirCompiler) tryLowerArrayLengthIncDec(target *schema.Expr, op string, prefix bool, scope *hirScope, operandNode *ast.Node, sp schema.Span) *schema.Expr {
 	if target == nil || target.Receiver == nil {
 		return nil
 	}
@@ -3396,8 +3334,8 @@ func (c *hirCompiler) tryLowerArrayLengthIncDec(target *tsfgHirExpr, op string, 
 	}
 	fb := scope.fn
 	sf := fb.file
-	recvT := removeNullishUnion(target.Receiver.Type)
-	if _, ro, ok := resolveBuiltinField(recvT, "length"); ok && ro {
+	recvT := types.RemoveNullishUnion(target.Receiver.Type)
+	if _, ro, ok := compat.ResolveBuiltinField(recvT, "length"); ok && ro {
 		c.addError("r01-span-readonly", "r01-spans", "types",
 			fmt.Sprintf("cannot mutate read-only property 'length' on '%s'", target.Receiver.Type), sf, operandNode)
 	}
@@ -3406,37 +3344,37 @@ func (c *hirCompiler) tryLowerArrayLengthIncDec(target *tsfgHirExpr, op string, 
 		binOp = "-"
 	}
 	tmpRecv := fb.allocTemp("recv", target.Receiver.Type, sp)
-	recvLocal := &tsfgHirExpr{Kind: "local", Type: target.Receiver.Type, Name: tmpRecv, Span: sp}
-	recvAssign := &tsfgHirExpr{Kind: "assign", Type: target.Receiver.Type, Op: "=", Left: recvLocal, Right: target.Receiver, Span: sp}
-	curLen := &tsfgHirExpr{Kind: "arr_op", Op: "length", Type: "u32", Receiver: recvLocal, Span: sp}
-	oneLit := &tsfgHirExpr{Kind: "int_lit", Type: "u32", IntVal: "1", Span: sp}
+	recvLocal := &schema.Expr{Kind: "local", Type: target.Receiver.Type, Name: tmpRecv, Span: sp}
+	recvAssign := &schema.Expr{Kind: "assign", Type: target.Receiver.Type, Op: "=", Left: recvLocal, Right: target.Receiver, Span: sp}
+	curLen := &schema.Expr{Kind: "arr_op", Op: "length", Type: "u32", Receiver: recvLocal, Span: sp}
+	oneLit := &schema.Expr{Kind: "int_lit", Type: "u32", IntVal: "1", Span: sp}
 	if prefix {
 		tmpNew := fb.allocTemp("len", "u32", sp)
-		newLocal := &tsfgHirExpr{Kind: "local", Type: "u32", Name: tmpNew, Span: sp}
-		newAssign := &tsfgHirExpr{Kind: "assign", Type: "u32", Op: "=", Left: newLocal, Right: &tsfgHirExpr{Kind: "binary", Type: "u32", Op: binOp, Left: curLen, Right: oneLit, Span: sp}, Span: sp}
-		writeExpr := &tsfgHirExpr{Kind: "prop_set", Type: "u32", Op: "=", Name: "length", OwnerType: target.Receiver.Type, FieldIndex: -1, Receiver: recvLocal, Right: newLocal, Span: sp}
-		return &tsfgHirExpr{Kind: "seq", Type: "u32", Args: []*tsfgHirExpr{recvAssign, newAssign, writeExpr, newLocal}, Span: sp}
+		newLocal := &schema.Expr{Kind: "local", Type: "u32", Name: tmpNew, Span: sp}
+		newAssign := &schema.Expr{Kind: "assign", Type: "u32", Op: "=", Left: newLocal, Right: &schema.Expr{Kind: "binary", Type: "u32", Op: binOp, Left: curLen, Right: oneLit, Span: sp}, Span: sp}
+		writeExpr := &schema.Expr{Kind: "prop_set", Type: "u32", Op: "=", Name: "length", OwnerType: target.Receiver.Type, FieldIndex: -1, Receiver: recvLocal, Right: newLocal, Span: sp}
+		return &schema.Expr{Kind: "seq", Type: "u32", Args: []*schema.Expr{recvAssign, newAssign, writeExpr, newLocal}, Span: sp}
 	}
 	tmpOld := fb.allocTemp("oldlen", "u32", sp)
-	oldLocal := &tsfgHirExpr{Kind: "local", Type: "u32", Name: tmpOld, Span: sp}
-	oldAssign := &tsfgHirExpr{Kind: "assign", Type: "u32", Op: "=", Left: oldLocal, Right: curLen, Span: sp}
-	nextVal := &tsfgHirExpr{Kind: "binary", Type: "u32", Op: binOp, Left: oldLocal, Right: oneLit, Span: sp}
-	writeExpr := &tsfgHirExpr{Kind: "prop_set", Type: "u32", Op: "=", Name: "length", OwnerType: target.Receiver.Type, FieldIndex: -1, Receiver: recvLocal, Right: nextVal, Span: sp}
-	return &tsfgHirExpr{Kind: "seq", Type: "u32", Args: []*tsfgHirExpr{recvAssign, oldAssign, writeExpr, oldLocal}, Span: sp}
+	oldLocal := &schema.Expr{Kind: "local", Type: "u32", Name: tmpOld, Span: sp}
+	oldAssign := &schema.Expr{Kind: "assign", Type: "u32", Op: "=", Left: oldLocal, Right: curLen, Span: sp}
+	nextVal := &schema.Expr{Kind: "binary", Type: "u32", Op: binOp, Left: oldLocal, Right: oneLit, Span: sp}
+	writeExpr := &schema.Expr{Kind: "prop_set", Type: "u32", Op: "=", Name: "length", OwnerType: target.Receiver.Type, FieldIndex: -1, Receiver: recvLocal, Right: nextVal, Span: sp}
+	return &schema.Expr{Kind: "seq", Type: "u32", Args: []*schema.Expr{recvAssign, oldAssign, writeExpr, oldLocal}, Span: sp}
 }
 
-func (c *hirCompiler) lowerNumericLiteral(node *ast.Node, negated bool, expectedType string, sf *ast.SourceFile, sp tsfgHirSpan) *tsfgHirExpr {
-	rawTok := trimmedNodeText(sf, node)
+func (c *hirCompiler) lowerNumericLiteral(node *ast.Node, negated bool, expectedType string, sf *ast.SourceFile, sp schema.Span) *schema.Expr {
+	rawTok := schema.TrimmedNodeText(sf, node)
 	if rawTok == "" {
 		rawTok = node.Text()
 	}
 	target := expectedType
 	isFloatTok := strings.ContainsAny(rawTok, ".eE") && !strings.HasPrefix(rawTok, "0x") && !strings.HasPrefix(rawTok, "0X")
 	if target != "" {
-		if parts := splitUnionTopLevel(target); len(parts) > 1 {
+		if parts := types.SplitUnionTopLevel(target); len(parts) > 1 {
 			var numMembers []string
 			for _, p := range parts {
-				if tsfgScalarTypes[p] && p != "bool" {
+				if prelude.ScalarTypes[p] && p != "bool" {
 					numMembers = append(numMembers, p)
 				}
 			}
@@ -3455,7 +3393,7 @@ func (c *hirCompiler) lowerNumericLiteral(node *ast.Node, negated bool, expected
 			}
 		}
 	}
-	if target == "" || (!tsfgScalarTypes[target] || target == "bool") {
+	if target == "" || (!prelude.ScalarTypes[target] || target == "bool") {
 		if isFloatTok {
 			target = "f64"
 		} else {
@@ -3464,36 +3402,36 @@ func (c *hirCompiler) lowerNumericLiteral(node *ast.Node, negated bool, expected
 		}
 	}
 	if isFloatTok {
-		if _, isInt := tsfgIntScalars[target]; isInt {
+		if _, isInt := prelude.IntScalars[target]; isInt {
 			// Per R01 Section 4.1, decimal/exponential float forms (`1.5`, `1e2`) are float literals (`f64`),
 			// not out-of-range integer literals; emit `f64` so callers enforce `r01-d-scalar-type` / `r01-d-index-type`.
 			target = "f64"
 		}
 	}
-	if _, isInt := tsfgIntScalars[target]; isInt {
-		val, ok := parseExactIntLiteral(rawTok, negated)
-		if !ok || !checkIntLiteralInRange(val, target) {
+	if _, isInt := prelude.IntScalars[target]; isInt {
+		val, ok := compat.ParseExactIntLiteral(rawTok, negated)
+		if !ok || !compat.CheckIntLiteralInRange(val, target) {
 			c.addError("r01-d-integer-range", "r01-literals", "types",
 				fmt.Sprintf("integer literal '%s' (negated=%v) out of range for %s", rawTok, negated, target), sf, node)
 			errType := target
 			if expectedType == "" {
 				errType = "unknown"
 			}
-			return &tsfgHirExpr{Kind: "int_lit", Type: errType, IntVal: "0", Span: sp}
+			return &schema.Expr{Kind: "int_lit", Type: errType, IntVal: "0", Span: sp}
 		}
-		return &tsfgHirExpr{Kind: "int_lit", Type: target, IntVal: val.String(), Span: sp}
+		return &schema.Expr{Kind: "int_lit", Type: target, IntVal: val.String(), Span: sp}
 	}
 	// Floating target (f16, f32, f64)
-	valStr, bitsHex, ok := parseFloatLiteralToTarget(rawTok, negated, target)
+	valStr, bitsHex, ok := compat.ParseFloatLiteralToTarget(rawTok, negated, target)
 	if !ok {
 		c.addError("r01-d-float-overflow", "r01-literals", "types",
 			fmt.Sprintf("floating-point literal '%s' overflows target type %s", rawTok, target), sf, node)
-		return &tsfgHirExpr{Kind: "float_lit", Type: target, FloatVal: "0", FloatBits: "0000000000000000", Span: sp}
+		return &schema.Expr{Kind: "float_lit", Type: target, FloatVal: "0", FloatBits: "0000000000000000", Span: sp}
 	}
-	return &tsfgHirExpr{Kind: "float_lit", Type: target, FloatVal: valStr, FloatBits: bitsHex, Span: sp}
+	return &schema.Expr{Kind: "float_lit", Type: target, FloatVal: valStr, FloatBits: bitsHex, Span: sp}
 }
 
-func (c *hirCompiler) lowerIdentifier(node *ast.Node, scope *hirScope, sp tsfgHirSpan) *tsfgHirExpr {
+func (c *hirCompiler) lowerIdentifier(node *ast.Node, scope *hirScope, sp schema.Span) *schema.Expr {
 	sym := c.resolveSymbol(c.check.GetSymbolAtLocation(node))
 	return c.lowerIdentifierWithSym(sym, node.Text(), node, scope, sp)
 }
@@ -3502,11 +3440,11 @@ func (c *hirCompiler) lowerIdentifier(node *ast.Node, scope *hirScope, sp tsfgHi
 // (e.g., `x: 5` or `x: KeepI8<5 | 128>`) to `expectedType` when every possible numeric literal arm
 // in its official TS type fits `expectedType`. Unannotated `const x = 1` bindings are excluded so
 // R01 §4.1 fixed default `i32` semantics are strictly preserved.
-func (c *hirCompiler) maybeCoerceExplicitNumericLitBinding(node *ast.Node, expr *tsfgHirExpr, expectedType string, sp tsfgHirSpan) *tsfgHirExpr {
+func (c *hirCompiler) maybeCoerceExplicitNumericLitBinding(node *ast.Node, expr *schema.Expr, expectedType string, sp schema.Span) *schema.Expr {
 	if c == nil || c.check == nil || node == nil || expr == nil || expectedType == "" || expr.Type == expectedType {
 		return expr
 	}
-	if !tsfgScalarTypes[expectedType] || expectedType == "bool" {
+	if !prelude.ScalarTypes[expectedType] || expectedType == "bool" {
 		return expr
 	}
 	sym := c.resolveSymbol(c.check.GetSymbolAtLocation(node))
@@ -3557,15 +3495,15 @@ func (c *hirCompiler) maybeCoerceExplicitNumericLitBinding(node *ast.Node, expr 
 	if !sawBareLit {
 		return expr
 	}
-	return &tsfgHirExpr{Kind: "convert", Type: expectedType, ConvKind: "checked", Left: expr, Span: sp}
+	return &schema.Expr{Kind: "convert", Type: expectedType, ConvKind: "checked", Left: expr, Span: sp}
 }
 
 func (c *hirCompiler) narrowUnionByConstInit(unionType, initType string) string {
-	parts := splitUnionTopLevel(unionType)
+	parts := types.SplitUnionTopLevel(unionType)
 	if len(parts) <= 1 || initType == "" || initType == "unknown" || initType == "never" {
 		return ""
 	}
-	initParts := splitUnionTopLevel(initType)
+	initParts := types.SplitUnionTopLevel(initType)
 	matched := map[string]bool{}
 	for _, ip := range initParts {
 		if ip == "" || ip == "unknown" || ip == "never" {
@@ -3583,7 +3521,7 @@ func (c *hirCompiler) narrowUnionByConstInit(unionType, initType string) string 
 				anyForIP = true
 				continue
 			}
-			if p == "null" || p == "undefined" || p == "string" || tsfgScalarTypes[p] {
+			if p == "null" || p == "undefined" || p == "string" || prelude.ScalarTypes[p] {
 				continue
 			}
 			if pTD := c.typeByID[p]; pTD != nil {
@@ -3591,14 +3529,14 @@ func (c *hirCompiler) narrowUnionByConstInit(unionType, initType string) string 
 					if !c.typeStructurallyHasShape(aTD, pTD) && !c.typeHasShapeAllowingMethodTearoff(aTD, pTD) {
 						continue
 					}
-				} else if _, _, okFn := parseFnSigType(ip); okFn {
+				} else if _, _, okFn := types.ParseFnSigType(ip); okFn {
 					if c.findMethod(pTD, "__call__", "call_sig") == nil {
 						continue
 					}
 				} else if !c.builtinHasStructuralShape(ip, pTD) {
 					continue
 				}
-			} else if isKnownBuiltinContainer(p) {
+			} else if types.IsKnownBuiltinContainer(p) {
 				if aTD := c.typeByID[ip]; aTD != nil {
 					if !c.objectCanSatisfyBuiltin(aTD, p) {
 						continue
@@ -3606,15 +3544,15 @@ func (c *hirCompiler) narrowUnionByConstInit(unionType, initType string) string 
 				} else if !c.typesCanOverlapNonScalar(p, ip) {
 					continue
 				}
-			} else if _, _, isTup := parseTupleOrEmpty(p); isTup {
-				if _, _, isTup2 := parseTupleOrEmpty(ip); !isTup2 {
+			} else if _, _, isTup := types.ParseTupleOrEmpty(p); isTup {
+				if _, _, isTup2 := types.ParseTupleOrEmpty(ip); !isTup2 {
 					continue
 				}
 			} else if p == "Function" {
 				if !c.isCallableTypeString(ip) {
 					continue
 				}
-			} else if _, _, okFn := parseFnSigType(p); okFn {
+			} else if _, _, okFn := types.ParseFnSigType(p); okFn {
 				if !c.isCallableTypeString(ip) {
 					continue
 				}
@@ -3646,7 +3584,7 @@ func (c *hirCompiler) narrowUnionByConstInit(unionType, initType string) string 
 }
 
 func (c *hirCompiler) narrowNullishByCFA(node *ast.Node, curType string) string {
-	if !isNullishUnion(curType) || node == nil {
+	if !types.IsNullishUnion(curType) || node == nil {
 		return curType
 	}
 	if c.symMayBeMutatedByInterveningCall(node) {
@@ -3666,13 +3604,13 @@ func (c *hirCompiler) narrowNullishByCFA(node *ast.Node, curType string) string 
 			}
 		}
 	}
-	return removeNullishUnion(curType)
+	return types.RemoveNullishUnion(curType)
 }
 
 func (c *hirCompiler) ambientFuncSignature(ambDecl *ast.Node) (string, string, string) {
 	fd := ambDecl.AsFunctionDeclaration()
 	var pStrs []string
-	for _, p := range runtimeParamNodes(fd.Parameters) {
+	for _, p := range schema.RuntimeParamNodes(fd.Parameters) {
 		pd := p.AsParameterDeclaration()
 		pt := "unknown"
 		if pd.Type != nil {
@@ -3693,10 +3631,10 @@ func (c *hirCompiler) ambientFuncSignature(ambDecl *ast.Node) (string, string, s
 		name = ns + "." + name
 	}
 	ambID := fmt.Sprintf("extern:%s:%s", ambSF.FileName(), name)
-	return formatFnSigType(pStrs, retT), name, ambID
+	return types.FormatFnSigType(pStrs, retT), name, ambID
 }
 
-func (c *hirCompiler) lowerIdentifierWithSym(sym *ast.Symbol, name string, node *ast.Node, scope *hirScope, sp tsfgHirSpan) *tsfgHirExpr {
+func (c *hirCompiler) lowerIdentifierWithSym(sym *ast.Symbol, name string, node *ast.Node, scope *hirScope, sp schema.Span) *schema.Expr {
 	fb := scope.fn
 	// Ensure any forward-referenced hoisted nested function has its exact return type lowered on demand!
 	if sym != nil {
@@ -3718,14 +3656,14 @@ func (c *hirCompiler) lowerIdentifierWithSym(sym *ast.Symbol, name string, node 
 			return capExpr
 		}
 		if b.captured {
-			return &tsfgHirExpr{Kind: "env_var", Type: effType, Name: b.name, EnvDepth: 0, EnvSlot: b.envSlot, Span: sp}
+			return &schema.Expr{Kind: "env_var", Type: effType, Name: b.name, EnvDepth: 0, EnvSlot: b.envSlot, Span: sp}
 		}
-		return &tsfgHirExpr{Kind: "local", Type: effType, Name: b.name, Span: sp}
+		return &schema.Expr{Kind: "local", Type: effType, Name: b.name, Span: sp}
 	}
 	if node != nil && c.resolveStaticClassAliasSym(node, 0) != nil {
 		c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
 			fmt.Sprintf("class constructor '%s' cannot be used as a runtime first-class value; construct directly with 'new' or access static members", name), fb.file, node)
-		return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+		return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 	}
 	if sym != nil {
 		if g, ok := c.globalDecls[sym]; ok {
@@ -3735,50 +3673,50 @@ func (c *hirCompiler) lowerIdentifierWithSym(sym *ast.Symbol, name string, node 
 			if c.isManagedRefType(gType) {
 				fb.effects["managed_ref"] = true
 			}
-			return &tsfgHirExpr{Kind: "global", Type: gType, Name: g.Name, Target: g.ID, Span: sp}
+			return &schema.Expr{Kind: "global", Type: gType, Name: g.Name, Target: g.ID, Span: sp}
 		}
 		if fnDecl, ok := c.funcDecls[sym]; ok {
 			if fd := fnDecl.AsFunctionDeclaration(); fd.TypeParameters != nil && len(fd.TypeParameters.Nodes) > 0 {
 				c.addError("r01-unsupported-method-tearoff", "r01-expressions", "lowering",
 					fmt.Sprintf("generic function '%s' cannot be detached as an uninstantiated first-class value; wrap in an arrow function", name), fb.file, node)
-				return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+				return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 			}
 		}
 		if hf, ok := c.fnBySym[sym]; ok {
 			c.ensureFunctionReturnType(hf)
 			fb.directCalls[hf.ID] = true
 			fb.effects["managed_ref"] = true
-			return &tsfgHirExpr{Kind: "fn_ref", Type: fnSignatureType(hf), Name: hf.Name, Target: hf.ID, Span: sp}
+			return &schema.Expr{Kind: "fn_ref", Type: fnSignatureType(hf), Name: hf.Name, Target: hf.ID, Span: sp}
 		}
 		if hf, ok := c.fnExprBySym[sym]; ok {
 			fb.directCalls[hf.ID] = true
 			fb.effects["managed_ref"] = true
-			return &tsfgHirExpr{Kind: "fn_ref", Type: fnSignatureType(hf), Name: hf.Name, Target: hf.ID, Span: sp}
+			return &schema.Expr{Kind: "fn_ref", Type: fnSignatureType(hf), Name: hf.Name, Target: hf.ID, Span: sp}
 		}
 		if ambDecl, ok := c.ambientFuncDecls[sym]; ok {
 			if fd := ambDecl.AsFunctionDeclaration(); fd.TypeParameters != nil && len(fd.TypeParameters.Nodes) > 0 {
 				c.addError("r01-unsupported-method-tearoff", "r01-expressions", "lowering",
 					fmt.Sprintf("generic function '%s' cannot be detached as an uninstantiated first-class value; wrap in an arrow function", name), fb.file, node)
-				return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+				return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 			}
 			sigT, ambName, ambID := c.ambientFuncSignature(ambDecl)
 			fb.effects["host_call"] = true
 			fb.effects["managed_ref"] = true
-			return &tsfgHirExpr{Kind: "fn_ref", Type: sigT, Name: ambName, Target: ambID, Span: sp}
+			return &schema.Expr{Kind: "fn_ref", Type: sigT, Name: ambName, Target: ambID, Span: sp}
 		}
 		if _, isEnum := c.enumDecls[sym]; isEnum || sym.Flags&(ast.SymbolFlagsConstEnum|ast.SymbolFlagsRegularEnum) != 0 {
 			c.addError("r01-unsupported-expr", "r01-enums", "lowering",
 				fmt.Sprintf("enum '%s' is a compile-time constant namespace and cannot be used as a runtime value or reverse-indexed", name), fb.file, node)
-			return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+			return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 		}
 		if sym.Flags&(ast.SymbolFlagsValueModule|ast.SymbolFlagsNamespaceModule) != 0 {
 			c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
 				fmt.Sprintf("namespace '%s' is a compile-time scope and cannot be used as a runtime value", name), fb.file, node)
-			return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+			return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 		}
 	}
 	isPreludeIntrinsicFn := func(n string) bool {
-		if _, ok := tsfgConversionFuncs[n]; ok {
+		if _, ok := prelude.ConversionFuncs[n]; ok {
 			return true
 		}
 		switch n {
@@ -3795,27 +3733,27 @@ func (c *hirCompiler) lowerIdentifierWithSym(sym *ast.Symbol, name string, node 
 	}
 	switch name {
 	case "undefined":
-		return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+		return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 	case "Infinity":
-		return &tsfgHirExpr{Kind: "float_lit", Type: "f64", FloatVal: "Infinity", FloatBits: "7ff0000000000000", Span: sp}
+		return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "Infinity", FloatBits: "7ff0000000000000", Span: sp}
 	case "NaN":
-		return &tsfgHirExpr{Kind: "float_lit", Type: "f64", FloatVal: "NaN", FloatBits: "7ff8000000000000", Span: sp}
+		return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "NaN", FloatBits: "7ff8000000000000", Span: sp}
 	}
 	t := c.resolveCheckerType(c.check.GetTypeAtLocation(node), fb.checkerSubst, 0)
 	if hasCtorTypeArm(t) {
 		c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
 			fmt.Sprintf("constructor value '%s' cannot be used as a runtime first-class value", name), fb.file, node)
-		return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+		return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 	}
 	if strings.HasPrefix(t, "namespace:") {
 		c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
 			fmt.Sprintf("namespace '%s' is a compile-time scope and cannot be used as a runtime value", name), fb.file, node)
-		return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+		return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 	}
-	return &tsfgHirExpr{Kind: "local", Type: t, Name: name, Span: sp}
+	return &schema.Expr{Kind: "local", Type: t, Name: name, Span: sp}
 }
 
-func (c *hirCompiler) captureBinding(sym *ast.Symbol, b *hirLocalBinding, defScope *hirScope, curFn *hirFnBuild, sp tsfgHirSpan) *tsfgHirExpr {
+func (c *hirCompiler) captureBinding(sym *ast.Symbol, b *hirLocalBinding, defScope *hirScope, curFn *hirFnBuild, sp schema.Span) *schema.Expr {
 	// Mark loop-scoped captures so loops allocate a fresh env per iteration!
 	for s := defScope; s != nil && s.fn == defScope.fn; s = s.parent {
 		if s.isLoop {
@@ -3841,7 +3779,7 @@ func (c *hirCompiler) captureBinding(sym *ast.Symbol, b *hirLocalBinding, defSco
 		envHops = 1
 	}
 	capDepth := envHops - 1 // 0 = immediate parent real env, 1 = next enclosing real env, etc.
-	capRec := tsfgHirCapture{
+	capRec := schema.Capture{
 		Name:      b.name,
 		Type:      b.typ,
 		SlotIndex: slot,
@@ -3865,20 +3803,20 @@ func (c *hirCompiler) captureBinding(sym *ast.Symbol, b *hirLocalBinding, defSco
 			curFn.captures = append(curFn.captures, capRec)
 		}
 	}
-	return &tsfgHirExpr{
+	return &schema.Expr{
 		Kind: "env_var", Type: b.typ, Name: b.name, EnvDepth: envHops, EnvSlot: slot, Span: sp,
 	}
 }
 
-func fnSignatureType(hf *tsfgHirFunction) string {
+func fnSignatureType(hf *schema.Function) string {
 	ps := make([]string, len(hf.Params))
 	for i, p := range hf.Params {
 		ps[i] = p.Type
 	}
-	return formatFnSigType(ps, hf.ReturnType)
+	return types.FormatFnSigType(ps, hf.ReturnType)
 }
 
-func (c *hirCompiler) recordWriteEffect(lhs *tsfgHirExpr, fb *hirFnBuild) {
+func (c *hirCompiler) recordWriteEffect(lhs *schema.Expr, fb *hirFnBuild) {
 	if lhs == nil {
 		return
 	}
@@ -3890,111 +3828,18 @@ func (c *hirCompiler) recordWriteEffect(lhs *tsfgHirExpr, fb *hirFnBuild) {
 	}
 }
 
-func tokenToOpStr(k ast.Kind) string {
-	switch k {
-	case ast.KindPlusToken:
-		return "+"
-	case ast.KindMinusToken:
-		return "-"
-	case ast.KindAsteriskToken:
-		return "*"
-	case ast.KindAsteriskAsteriskToken:
-		return "**"
-	case ast.KindSlashToken:
-		return "/"
-	case ast.KindPercentToken:
-		return "%"
-	case ast.KindAmpersandToken:
-		return "&"
-	case ast.KindBarToken:
-		return "|"
-	case ast.KindCaretToken:
-		return "^"
-	case ast.KindTildeToken:
-		return "~"
-	case ast.KindExclamationToken:
-		return "!"
-	case ast.KindLessThanLessThanToken:
-		return "<<"
-	case ast.KindGreaterThanGreaterThanToken:
-		return ">>"
-	case ast.KindGreaterThanGreaterThanGreaterThanToken:
-		return ">>>"
-	case ast.KindLessThanToken:
-		return "<"
-	case ast.KindLessThanEqualsToken:
-		return "<="
-	case ast.KindGreaterThanToken:
-		return ">"
-	case ast.KindGreaterThanEqualsToken:
-		return ">="
-	case ast.KindEqualsEqualsEqualsToken:
-		return "==="
-	case ast.KindExclamationEqualsEqualsToken:
-		return "!=="
-	case ast.KindAmpersandAmpersandToken:
-		return "&&"
-	case ast.KindBarBarToken:
-		return "||"
-	case ast.KindQuestionQuestionToken:
-		return "??"
-	case ast.KindInstanceOfKeyword:
-		return "instanceof"
-	case ast.KindEqualsToken:
-		return "="
-	case ast.KindPlusEqualsToken:
-		return "+="
-	case ast.KindMinusEqualsToken:
-		return "-="
-	case ast.KindAsteriskEqualsToken:
-		return "*="
-	case ast.KindAsteriskAsteriskEqualsToken:
-		return "**="
-	case ast.KindSlashEqualsToken:
-		return "/="
-	case ast.KindPercentEqualsToken:
-		return "%="
-	case ast.KindAmpersandEqualsToken:
-		return "&="
-	case ast.KindBarEqualsToken:
-		return "|="
-	case ast.KindCaretEqualsToken:
-		return "^="
-	case ast.KindLessThanLessThanEqualsToken:
-		return "<<="
-	case ast.KindGreaterThanGreaterThanEqualsToken:
-		return ">>="
-	case ast.KindGreaterThanGreaterThanGreaterThanEqualsToken:
-		return ">>>="
-	case ast.KindAmpersandAmpersandEqualsToken:
-		return "&&="
-	case ast.KindBarBarEqualsToken:
-		return "||="
-	case ast.KindQuestionQuestionEqualsToken:
-		return "??="
-	}
-	return k.String()
-}
-
-func isAssignOp(op string) bool {
-	switch op {
-	case "=", "+=", "-=", "*=", "**=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", ">>>=", "&&=", "||=", "??=":
-		return true
-	}
-	return false
-}
 
 func extractUniqueNumericScalarHint(t string) string {
-	if tsfgScalarTypes[t] && t != "bool" {
+	if prelude.ScalarTypes[t] && t != "bool" {
 		return t
 	}
-	parts := splitUnionTopLevel(t)
+	parts := types.SplitUnionTopLevel(t)
 	if len(parts) <= 1 {
 		return ""
 	}
 	var numMembers []string
 	for _, p := range parts {
-		if tsfgScalarTypes[p] && p != "bool" {
+		if prelude.ScalarTypes[p] && p != "bool" {
 			numMembers = append(numMembers, p)
 		}
 	}
@@ -4008,60 +3853,10 @@ func extractUniqueNumericScalarHint(t string) string {
 	return ""
 }
 
-func unwrapNumericLiteralNode(n *ast.Node) (*ast.Node, bool, bool) {
-	negated := false
-	cur := n
-	for cur != nil {
-		switch cur.Kind {
-		case ast.KindParenthesizedExpression:
-			cur = cur.AsParenthesizedExpression().Expression
-		case ast.KindPrefixUnaryExpression:
-			pue := cur.AsPrefixUnaryExpression()
-			if pue.Operator == ast.KindMinusToken {
-				negated = !negated
-				cur = pue.Operand
-			} else if pue.Operator == ast.KindPlusToken {
-				cur = pue.Operand
-			} else {
-				return nil, false, false
-			}
-		case ast.KindNumericLiteral:
-			return cur, negated, true
-		default:
-			return nil, false, false
-		}
-	}
-	return nil, false, false
-}
-
-func isNumericLiteralNode(n *ast.Node) bool {
-	_, _, ok := unwrapNumericLiteralNode(n)
-	return ok
-}
-
-func isNumericLiteralExprNode(n *ast.Node) bool {
-	if n == nil {
-		return false
-	}
-	for n != nil && n.Kind == ast.KindParenthesizedExpression {
-		n = n.AsParenthesizedExpression().Expression
-	}
-	if n == nil {
-		return false
-	}
-	if isNumericLiteralNode(n) {
-		return true
-	}
-	if n.Kind == ast.KindConditionalExpression {
-		ce := n.AsConditionalExpression()
-		return isNumericLiteralExprNode(ce.WhenTrue) && isNumericLiteralExprNode(ce.WhenFalse)
-	}
-	return false
-}
 
 func logicalAssignResultType(op, lhsType, rhsType string) string {
 	if op == "??=" || op == "||=" {
-		nonNull := removeNullishUnion(lhsType)
+		nonNull := types.RemoveNullishUnion(lhsType)
 		if nonNull == "never" {
 			return rhsType
 		}
@@ -4096,7 +3891,7 @@ func (c *hirCompiler) checkReadonlyPropertyWrite(recvType, prop string, recvNode
 		code = "r10-kernel-illegal-effect"
 		rule = "r01-kernel"
 	}
-	for _, arm := range splitUnionTopLevel(removeNullishUnion(recvType)) {
+	for _, arm := range types.SplitUnionTopLevel(types.RemoveNullishUnion(recvType)) {
 		if baseID := c.readonlyViewBase[arm]; baseID != "" {
 			baseName := baseID
 			if btd := c.typeByID[baseID]; btd != nil {
@@ -4116,7 +3911,7 @@ func (c *hirCompiler) checkReadonlyPropertyWrite(recvType, prop string, recvNode
 			return
 		}
 		if td := c.typeByID[arm]; td != nil {
-			if fIdx := findFieldIndex(td, prop); fIdx >= 0 && td.Fields[fIdx].Readonly {
+			if fIdx := schema.FindFieldIndex(td, prop); fIdx >= 0 && td.Fields[fIdx].Readonly {
 				if !(fb != nil && fb.fn != nil && fb.fn.Kind == "constructor" && isDirectThis) {
 					c.addError(code, rule, "types",
 						fmt.Sprintf("cannot assign to read-only property '%s' on '%s'", prop, td.Name), sf, diagNode)
@@ -4127,22 +3922,22 @@ func (c *hirCompiler) checkReadonlyPropertyWrite(recvType, prop string, recvNode
 	}
 }
 
-func (c *hirCompiler) checkInterveningCallPropWrite(recv *tsfgHirExpr, recvType, prop string, recvNode *ast.Node, sf *ast.SourceFile, diagNode *ast.Node) {
+func (c *hirCompiler) checkInterveningCallPropWrite(recv *schema.Expr, recvType, prop string, recvNode *ast.Node, sf *ast.SourceFile, diagNode *ast.Node) {
 	if recv == nil || recvNode == nil || prop == "" || !c.symMayBeMutatedByInterveningCall(recvNode) {
 		return
 	}
-	if removeNullishUnion(recv.Type) != recv.Type {
+	if types.RemoveNullishUnion(recv.Type) != recv.Type {
 		c.addError("r01-d-scalar-type", "r01-conversions", "types",
 			fmt.Sprintf("cannot access property '%s' on nullable captured/global '%s' after an intervening call; re-check nullability or bind to a local const", prop, recv.Type), sf, diagNode)
 		return
 	}
-	if uParts := splitUnionTopLevel(recvType); len(uParts) > 1 {
+	if uParts := types.SplitUnionTopLevel(recvType); len(uParts) > 1 {
 		missingOnArm := false
 		for _, p := range uParts {
 			if p == "null" || p == "undefined" {
 				continue
 			}
-			if _, _, okB := resolveBuiltinField(p, prop); okB {
+			if _, _, okB := compat.ResolveBuiltinField(p, prop); okB {
 				continue
 			}
 			if ft, fIdx := c.resolveMemberField(p, prop); (ft != "" && ft != "unknown") || fIdx >= 0 {
@@ -4163,9 +3958,9 @@ func (c *hirCompiler) checkInterveningCallPropWrite(recv *tsfgHirExpr, recvType,
 		}
 		return
 	}
-	if cleanBase := removeNullishUnion(recvType); cleanBase != "" {
+	if cleanBase := types.RemoveNullishUnion(recvType); cleanBase != "" {
 		hasOnBase := false
-		if _, _, okB := resolveBuiltinField(cleanBase, prop); okB {
+		if _, _, okB := compat.ResolveBuiltinField(cleanBase, prop); okB {
 			hasOnBase = true
 		} else if ft, fIdx := c.resolveMemberField(cleanBase, prop); (ft != "" && ft != "unknown") || fIdx >= 0 {
 			hasOnBase = true
@@ -4182,9 +3977,9 @@ func (c *hirCompiler) checkInterveningCallPropWrite(recv *tsfgHirExpr, recvType,
 	}
 }
 
-func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope *hirScope, sp tsfgHirSpan) *tsfgHirExpr {
+func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope *hirScope, sp schema.Span) *schema.Expr {
 	be := node.AsBinaryExpression()
-	op := tokenToOpStr(be.OperatorToken.Kind)
+	op := schema.TokenToOpStr(be.OperatorToken.Kind)
 	fb := scope.fn
 	sf := fb.file
 
@@ -4192,7 +3987,7 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 		lhs := c.lowerExpr(be.Left, "", scope)
 		sym := c.resolveStaticClassAliasSym(be.Right, 0)
 		if td, ok := c.typeBySym[sym]; ok && td != nil {
-			return &tsfgHirExpr{Kind: "instanceof", Type: "bool", Left: lhs, Target: td.ID, Span: sp}
+			return &schema.Expr{Kind: "instanceof", Type: "bool", Left: lhs, Target: td.ID, Span: sp}
 		}
 		if clsDecl, isGenCls := c.classDecls[sym]; isGenCls && clsDecl != nil {
 			clsName := ""
@@ -4201,7 +3996,7 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 			}
 			c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
 				fmt.Sprintf("'instanceof' on generic class '%s' is unsupported because specializations are monomorphized; use a concrete non-generic base class or discriminant tag", clsName), sf, node)
-			return &tsfgHirExpr{Kind: "bool_lit", Type: "bool", BoolVal: false, Span: sp}
+			return &schema.Expr{Kind: "bool_lit", Type: "bool", BoolVal: false, Span: sp}
 		}
 		rhsNode := be.Right
 		for rhsNode != nil && rhsNode.Kind == ast.KindParenthesizedExpression {
@@ -4209,22 +4004,22 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 		}
 		if rhsNode != nil && rhsNode.Kind == ast.KindIdentifier && c.isPreludeBuiltin(rhsNode) {
 			if rhsName := rhsNode.Text(); rhsName == "Map" || rhsName == "Set" {
-				return &tsfgHirExpr{Kind: "instanceof", Type: "bool", Left: lhs, Target: "builtin:" + rhsName, Span: sp}
+				return &schema.Expr{Kind: "instanceof", Type: "bool", Left: lhs, Target: "builtin:" + rhsName, Span: sp}
 			} else if rhsName == "Error" {
 				errTD := c.ensureBuiltinErrorType(c.resolveSymbol(c.check.GetSymbolAtLocation(rhsNode)))
-				return &tsfgHirExpr{Kind: "instanceof", Type: "bool", Left: lhs, Target: errTD.ID, Span: sp}
+				return &schema.Expr{Kind: "instanceof", Type: "bool", Left: lhs, Target: errTD.ID, Span: sp}
 			}
 		}
 		c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
 			"'instanceof' requires a concrete non-generic class constructor", sf, node)
-		return &tsfgHirExpr{Kind: "bool_lit", Type: "bool", BoolVal: false, Span: sp}
+		return &schema.Expr{Kind: "bool_lit", Type: "bool", BoolVal: false, Span: sp}
 	}
 
 	// Comma operator (`(a, b)`) -> evaluate left then right, yielding right's value and type!
 	if be.OperatorToken.Kind == ast.KindCommaToken {
 		lhs := c.lowerExpr(be.Left, "", scope)
 		rhs := c.lowerExpr(be.Right, expectedType, scope)
-		return &tsfgHirExpr{Kind: "seq", Type: rhs.Type, Args: []*tsfgHirExpr{lhs, rhs}, Span: sp}
+		return &schema.Expr{Kind: "seq", Type: rhs.Type, Args: []*schema.Expr{lhs, rhs}, Span: sp}
 	}
 
 	if op == "??" {
@@ -4233,8 +4028,8 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 			lhsExpected = mergeHirUnionTypes(expectedType, "null|undefined")
 		}
 		lhs := c.lowerExpr(be.Left, lhsExpected, scope)
-		nonNull := removeNullishUnion(lhs.Type)
-		hasUnknown := nonNull == "unknown" || slices.Contains(splitUnionTopLevel(nonNull), "unknown")
+		nonNull := types.RemoveNullishUnion(lhs.Type)
+		hasUnknown := nonNull == "unknown" || slices.Contains(types.SplitUnionTopLevel(nonNull), "unknown")
 		rhsTarget := expectedType
 		if rhsTarget == "" || rhsTarget == "unknown" {
 			if nonNull != "never" && !hasUnknown {
@@ -4242,7 +4037,7 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 			}
 		}
 		rhs := c.lowerExpr(be.Right, rhsTarget, scope)
-		rhsHasUnknown := rhs.Type == "unknown" || slices.Contains(splitUnionTopLevel(rhs.Type), "unknown")
+		rhsHasUnknown := rhs.Type == "unknown" || slices.Contains(types.SplitUnionTopLevel(rhs.Type), "unknown")
 		var resType string
 		if hasUnknown || rhsHasUnknown {
 			resType = "unknown"
@@ -4253,13 +4048,13 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 		} else if nonNull == rhs.Type {
 			resType = nonNull
 		} else {
-			rhsNonNull := removeNullishUnion(rhs.Type)
+			rhsNonNull := types.RemoveNullishUnion(rhs.Type)
 			if rhsNonNull != "never" && rhsNonNull != "" {
 				rhsToLhsErr, _ := c.runSpeculative(func() { c.checkScalarCompatDepth(nonNull, rhsNonNull, nil, nil, 0) })
 				if !rhsToLhsErr {
 					resType = nonNull
-					for _, rp := range splitUnionTopLevel(rhs.Type) {
-						if (rp == "null" || rp == "undefined") && !slices.Contains(splitUnionTopLevel(resType), rp) {
+					for _, rp := range types.SplitUnionTopLevel(rhs.Type) {
+						if (rp == "null" || rp == "undefined") && !slices.Contains(types.SplitUnionTopLevel(resType), rp) {
 							resType = mergeHirUnionTypes(resType, rp)
 						}
 					}
@@ -4275,10 +4070,10 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 				resType = mergeHirUnionTypes(nonNull, rhs.Type)
 			}
 		}
-		return &tsfgHirExpr{Kind: "nullish", Type: resType, Left: lhs, Right: rhs, Span: sp}
+		return &schema.Expr{Kind: "nullish", Type: resType, Left: lhs, Right: rhs, Span: sp}
 	}
 
-	if isAssignOp(op) {
+	if schema.IsAssignOp(op) {
 		isShiftAssign := op == "<<=" || op == ">>=" || op == ">>>="
 		isBitAssign := op == "&=" || op == "|=" || op == "^="
 		lhsNode := be.Left
@@ -4314,17 +4109,17 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 						if setter.FunctionID != "" {
 							fb.directCalls[setter.FunctionID] = true
 						}
-						var recvExpr *tsfgHirExpr
+						var recvExpr *schema.Expr
 						if b, defScope := scope.lookup(nil, "this"); b != nil && defScope.fn != fb {
 							recvExpr = c.captureBinding(nil, b, defScope, fb, sp)
 						} else {
-							recvExpr = &tsfgHirExpr{Kind: "this", Type: fb.ownerClass, Span: sp}
+							recvExpr = &schema.Expr{Kind: "this", Type: fb.ownerClass, Span: sp}
 						}
 						tmpNew := fb.allocTemp("val", paramT, sp)
-						newLocal := &tsfgHirExpr{Kind: "local", Type: paramT, Name: tmpNew, Span: sp}
-						var steps []*tsfgHirExpr
+						newLocal := &schema.Expr{Kind: "local", Type: paramT, Name: tmpNew, Span: sp}
+						var steps []*schema.Expr
 						if op != "=" {
-							var curVal *tsfgHirExpr
+							var curVal *schema.Expr
 							if getter := c.findMethod(baseTD, prop, "getter"); getter != nil {
 								if getter.FunctionID != "" {
 									fb.directCalls[getter.FunctionID] = true
@@ -4340,48 +4135,48 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 								} else if getter.ReturnType != "" {
 									getRet = getter.ReturnType
 								}
-								curVal = &tsfgHirExpr{
+								curVal = &schema.Expr{
 									Kind: "super_method", Type: getRet, Name: prop, Target: getter.FunctionID,
-									OwnerType: baseTD.ID, Receiver: recvExpr, Span: nodeHirSpan(sf, be.Left),
+									OwnerType: baseTD.ID, Receiver: recvExpr, Span: schema.NodeSpan(sf, be.Left),
 								}
 							} else {
 								if c.checkWriteOnlySetterRead(baseTD.ID, prop, sf, be.Left) {
-									return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+									return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 								}
 								fType, fIdx := c.resolveMemberField(baseTD.ID, prop)
-								curVal = &tsfgHirExpr{
+								curVal = &schema.Expr{
 									Kind: "prop_get", Type: fType, Name: prop, OwnerType: baseTD.ID,
-									FieldIndex: fIdx, Receiver: recvExpr, Span: nodeHirSpan(sf, be.Left),
+									FieldIndex: fIdx, Receiver: recvExpr, Span: schema.NodeSpan(sf, be.Left),
 								}
 							}
 							binOp := strings.TrimSuffix(op, "=")
 							if binOp == "??" {
-								c.checkScalarCompat(paramT, removeNullishUnion(curVal.Type), sf, be.Left)
+								c.checkScalarCompat(paramT, types.RemoveNullishUnion(curVal.Type), sf, be.Left)
 							} else {
 								c.validateAssignOpScalars(op, curVal.Type, rhs.Type, isShiftAssign, isBitAssign, sf, be.Left, be.Right)
 								c.checkScalarCompat(paramT, curVal.Type, sf, be.Left)
 							}
-							var computed *tsfgHirExpr
+							var computed *schema.Expr
 							if binOp == "+" && (curVal.Type == "string" || rhs.Type == "string") {
 								fb.effects["alloc"] = true
 								fb.effects["managed_ref"] = true
-								computed = &tsfgHirExpr{Kind: "str_op", Op: "concat", Type: "string", Left: curVal, Right: rhs, Span: sp}
+								computed = &schema.Expr{Kind: "str_op", Op: "concat", Type: "string", Left: curVal, Right: rhs, Span: sp}
 							} else if binOp == "**" {
-								computed = &tsfgHirExpr{Kind: "math_op", Op: "pow", Type: "f64", Args: []*tsfgHirExpr{curVal, rhs}, Span: sp}
+								computed = &schema.Expr{Kind: "math_op", Op: "pow", Type: "f64", Args: []*schema.Expr{curVal, rhs}, Span: sp}
 							} else if binOp == "??" {
-								computed = &tsfgHirExpr{Kind: "nullish", Type: paramT, Left: curVal, Right: rhs, Span: sp}
+								computed = &schema.Expr{Kind: "nullish", Type: paramT, Left: curVal, Right: rhs, Span: sp}
 							} else {
-								computed = &tsfgHirExpr{Kind: "binary", Type: paramT, Op: binOp, Left: curVal, Right: rhs, Span: sp}
+								computed = &schema.Expr{Kind: "binary", Type: paramT, Op: binOp, Left: curVal, Right: rhs, Span: sp}
 							}
-							steps = append(steps, &tsfgHirExpr{Kind: "assign", Type: paramT, Op: "=", Left: newLocal, Right: computed, Span: sp})
+							steps = append(steps, &schema.Expr{Kind: "assign", Type: paramT, Op: "=", Left: newLocal, Right: computed, Span: sp})
 						} else {
-							steps = append(steps, &tsfgHirExpr{Kind: "assign", Type: paramT, Op: "=", Left: newLocal, Right: rhs, Span: sp})
+							steps = append(steps, &schema.Expr{Kind: "assign", Type: paramT, Op: "=", Left: newLocal, Right: rhs, Span: sp})
 						}
 						steps = append(steps,
-							&tsfgHirExpr{Kind: "super_method", Type: "void", Name: prop, Target: setter.FunctionID, OwnerType: baseTD.ID, Receiver: recvExpr, Args: []*tsfgHirExpr{newLocal}, Span: sp},
+							&schema.Expr{Kind: "super_method", Type: "void", Name: prop, Target: setter.FunctionID, OwnerType: baseTD.ID, Receiver: recvExpr, Args: []*schema.Expr{newLocal}, Span: sp},
 							newLocal,
 						)
-						return &tsfgHirExpr{Kind: "seq", Type: paramT, Args: steps, Span: sp}
+						return &schema.Expr{Kind: "seq", Type: paramT, Args: steps, Span: sp}
 					}
 				}
 			}
@@ -4421,10 +4216,10 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 						}
 					}
 					tmpNew := fb.allocTemp("val", paramT, sp)
-					newLocal := &tsfgHirExpr{Kind: "local", Type: paramT, Name: tmpNew, Span: sp}
-					var steps []*tsfgHirExpr
+					newLocal := &schema.Expr{Kind: "local", Type: paramT, Name: tmpNew, Span: sp}
+					var steps []*schema.Expr
 					if op != "=" {
-						var curVal *tsfgHirExpr
+						var curVal *schema.Expr
 						if sGetterFn != nil || sGetterSlot != nil {
 							getterID := ""
 							getRet := paramT
@@ -4445,42 +4240,42 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 									fb.effects["host_call"] = true
 								}
 							}
-							curVal = &tsfgHirExpr{Kind: "call", Type: getRet, Name: prop, Target: getterID, Span: nodeHirSpan(sf, be.Left)}
+							curVal = &schema.Expr{Kind: "call", Type: getRet, Name: prop, Target: getterID, Span: schema.NodeSpan(sf, be.Left)}
 						} else {
 							c.addError("r01-d-scalar-type", "r01-conversions", "types",
 								fmt.Sprintf("cannot read write-only static setter property '%s'", prop), sf, be.Left)
-							return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+							return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 						}
 						binOp := strings.TrimSuffix(op, "=")
 						if curVal.Type != "undefined" {
 							if binOp == "??" {
-								c.checkScalarCompat(paramT, removeNullishUnion(curVal.Type), sf, be.Left)
+								c.checkScalarCompat(paramT, types.RemoveNullishUnion(curVal.Type), sf, be.Left)
 							} else {
 								c.validateAssignOpScalars(op, curVal.Type, rhs.Type, isShiftAssign, isBitAssign, sf, be.Left, be.Right)
 								c.checkScalarCompat(paramT, curVal.Type, sf, be.Left)
 							}
 						}
-						var computed *tsfgHirExpr
+						var computed *schema.Expr
 						if binOp == "+" && (curVal.Type == "string" || rhs.Type == "string") {
 							fb.effects["alloc"] = true
 							fb.effects["managed_ref"] = true
-							computed = &tsfgHirExpr{Kind: "str_op", Op: "concat", Type: "string", Left: curVal, Right: rhs, Span: sp}
+							computed = &schema.Expr{Kind: "str_op", Op: "concat", Type: "string", Left: curVal, Right: rhs, Span: sp}
 						} else if binOp == "**" {
-							computed = &tsfgHirExpr{Kind: "math_op", Op: "pow", Type: "f64", Args: []*tsfgHirExpr{curVal, rhs}, Span: sp}
+							computed = &schema.Expr{Kind: "math_op", Op: "pow", Type: "f64", Args: []*schema.Expr{curVal, rhs}, Span: sp}
 						} else if binOp == "??" {
-							computed = &tsfgHirExpr{Kind: "nullish", Type: paramT, Left: curVal, Right: rhs, Span: sp}
+							computed = &schema.Expr{Kind: "nullish", Type: paramT, Left: curVal, Right: rhs, Span: sp}
 						} else {
-							computed = &tsfgHirExpr{Kind: "binary", Type: paramT, Op: binOp, Left: curVal, Right: rhs, Span: sp}
+							computed = &schema.Expr{Kind: "binary", Type: paramT, Op: binOp, Left: curVal, Right: rhs, Span: sp}
 						}
-						steps = append(steps, &tsfgHirExpr{Kind: "assign", Type: paramT, Op: "=", Left: newLocal, Right: computed, Span: sp})
+						steps = append(steps, &schema.Expr{Kind: "assign", Type: paramT, Op: "=", Left: newLocal, Right: computed, Span: sp})
 					} else {
-						steps = append(steps, &tsfgHirExpr{Kind: "assign", Type: paramT, Op: "=", Left: newLocal, Right: rhs, Span: sp})
+						steps = append(steps, &schema.Expr{Kind: "assign", Type: paramT, Op: "=", Left: newLocal, Right: rhs, Span: sp})
 					}
 					steps = append(steps,
-						&tsfgHirExpr{Kind: "call", Type: "void", Name: prop, Target: setterID, Args: []*tsfgHirExpr{newLocal}, Span: sp},
+						&schema.Expr{Kind: "call", Type: "void", Name: prop, Target: setterID, Args: []*schema.Expr{newLocal}, Span: sp},
 						newLocal,
 					)
-					return &tsfgHirExpr{Kind: "seq", Type: paramT, Args: steps, Span: sp}
+					return &schema.Expr{Kind: "seq", Type: paramT, Args: steps, Span: sp}
 				}
 				recv := c.lowerExpr(pa.Expression, "", scope)
 				c.recordWriteEffect(recv, fb)
@@ -4516,15 +4311,15 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 						// Evaluate receiver ONCE into a temp local so side-effecting receivers (`getH(h).val += 5`)
 						// are NEVER double-evaluated, and yield the assigned value (not setter's `void`)!
 						tmpRecv := fb.allocTemp("recv", td.ID, sp)
-						recvLocal := &tsfgHirExpr{Kind: "local", Type: td.ID, Name: tmpRecv, Span: sp}
-						recvAssign := &tsfgHirExpr{Kind: "assign", Type: td.ID, Op: "=", Left: recvLocal, Right: recv, Span: sp}
+						recvLocal := &schema.Expr{Kind: "local", Type: td.ID, Name: tmpRecv, Span: sp}
+						recvAssign := &schema.Expr{Kind: "assign", Type: td.ID, Op: "=", Left: recvLocal, Right: recv, Span: sp}
 
 						tmpNew := fb.allocTemp("val", paramT, sp)
-						newLocal := &tsfgHirExpr{Kind: "local", Type: paramT, Name: tmpNew, Span: sp}
-						steps := []*tsfgHirExpr{recvAssign}
+						newLocal := &schema.Expr{Kind: "local", Type: paramT, Name: tmpNew, Span: sp}
+						steps := []*schema.Expr{recvAssign}
 
 						if op != "=" {
-							var curVal *tsfgHirExpr
+							var curVal *schema.Expr
 							if getter := c.findMethod(td, prop, "getter"); getter != nil {
 								if getter.FunctionID != "" {
 									fb.directCalls[getter.FunctionID] = true
@@ -4542,57 +4337,57 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 								if getRet == "" || getRet == "void" {
 									getRet = paramT
 								}
-								curVal = &tsfgHirExpr{
+								curVal = &schema.Expr{
 									Kind: "method_call", Type: getRet, Name: prop, Target: getter.FunctionID,
 									OwnerType: td.ID, VtableSlot: getter.VtableSlot, Receiver: recvLocal,
-									Span: nodeHirSpan(sf, be.Left),
+									Span: schema.NodeSpan(sf, be.Left),
 								}
 							} else {
 								if c.checkWriteOnlySetterRead(td.ID, prop, sf, be.Left) {
-									return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+									return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 								}
 								fType, fIdx := c.resolveMemberField(td.ID, prop)
-								curVal = &tsfgHirExpr{
+								curVal = &schema.Expr{
 									Kind: "prop_get", Type: fType, Name: prop, OwnerType: td.ID,
-									FieldIndex: fIdx, Receiver: recvLocal, Span: nodeHirSpan(sf, be.Left),
+									FieldIndex: fIdx, Receiver: recvLocal, Span: schema.NodeSpan(sf, be.Left),
 								}
 							}
 							binOp := strings.TrimSuffix(op, "=")
 							if binOp == "??" {
-								c.checkScalarCompat(paramT, removeNullishUnion(curVal.Type), sf, be.Left)
+								c.checkScalarCompat(paramT, types.RemoveNullishUnion(curVal.Type), sf, be.Left)
 							} else {
 								c.validateAssignOpScalars(op, curVal.Type, rhs.Type, isShiftAssign, isBitAssign, sf, be.Left, be.Right)
 								c.checkScalarCompat(paramT, curVal.Type, sf, be.Left)
 							}
-							var computed *tsfgHirExpr
+							var computed *schema.Expr
 							if binOp == "+" && (curVal.Type == "string" || rhs.Type == "string") {
 								fb.effects["alloc"] = true
 								fb.effects["managed_ref"] = true
-								computed = &tsfgHirExpr{Kind: "str_op", Op: "concat", Type: "string", Left: curVal, Right: rhs, Span: sp}
+								computed = &schema.Expr{Kind: "str_op", Op: "concat", Type: "string", Left: curVal, Right: rhs, Span: sp}
 							} else if binOp == "**" {
-								computed = &tsfgHirExpr{Kind: "math_op", Op: "pow", Type: "f64", Args: []*tsfgHirExpr{curVal, rhs}, Span: sp}
+								computed = &schema.Expr{Kind: "math_op", Op: "pow", Type: "f64", Args: []*schema.Expr{curVal, rhs}, Span: sp}
 							} else if binOp == "??" {
-								computed = &tsfgHirExpr{Kind: "nullish", Type: paramT, Left: curVal, Right: rhs, Span: sp}
+								computed = &schema.Expr{Kind: "nullish", Type: paramT, Left: curVal, Right: rhs, Span: sp}
 							} else {
-								computed = &tsfgHirExpr{Kind: "binary", Type: paramT, Op: binOp, Left: curVal, Right: rhs, Span: sp}
+								computed = &schema.Expr{Kind: "binary", Type: paramT, Op: binOp, Left: curVal, Right: rhs, Span: sp}
 							}
-							steps = append(steps, &tsfgHirExpr{Kind: "assign", Type: paramT, Op: "=", Left: newLocal, Right: computed, Span: sp})
+							steps = append(steps, &schema.Expr{Kind: "assign", Type: paramT, Op: "=", Left: newLocal, Right: computed, Span: sp})
 						} else {
-							steps = append(steps, &tsfgHirExpr{Kind: "assign", Type: paramT, Op: "=", Left: newLocal, Right: rhs, Span: sp})
+							steps = append(steps, &schema.Expr{Kind: "assign", Type: paramT, Op: "=", Left: newLocal, Right: rhs, Span: sp})
 						}
-						setterCall := &tsfgHirExpr{
+						setterCall := &schema.Expr{
 							Kind: "method_call", Type: "void", Name: prop, Target: setter.FunctionID,
 							OwnerType: td.ID, VtableSlot: setter.VtableSlot, Receiver: recvLocal,
-							Args: []*tsfgHirExpr{newLocal}, Span: sp,
+							Args: []*schema.Expr{newLocal}, Span: sp,
 						}
 						steps = append(steps, setterCall, newLocal)
-						return &tsfgHirExpr{Kind: "seq", Type: paramT, Args: steps, Span: sp}
+						return &schema.Expr{Kind: "seq", Type: paramT, Args: steps, Span: sp}
 					}
 				}
 				// Plain property assignment (including union receivers, builtin `.length`, & compound `+=`, `-=`, etc.)!
 				fType, fIdx := c.resolveMemberField(recvType, prop)
 				if fType == "unknown" || fType == "" {
-					if bt, ro, ok := resolveBuiltinField(removeNullishUnion(recvType), prop); ok {
+					if bt, ro, ok := compat.ResolveBuiltinField(types.RemoveNullishUnion(recvType), prop); ok {
 						fType = bt
 						if ro {
 							c.addError("r01-span-readonly", "r01-spans", "types",
@@ -4607,14 +4402,14 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 				if isShiftAssign {
 					rhsTarget = "i32"
 				} else if op == "??=" || op == "||=" {
-					if nn := removeNullishUnion(fType); nn != "" && nn != "never" {
+					if nn := types.RemoveNullishUnion(fType); nn != "" && nn != "never" {
 						rhsTarget = nn
 					}
 				}
 				rhs := c.lowerExpr(be.Right, rhsTarget, scope)
-				if unionParts := splitUnionTopLevel(removeNullishUnion(recvType)); len(unionParts) > 1 {
+				if unionParts := types.SplitUnionTopLevel(types.RemoveNullishUnion(recvType)); len(unionParts) > 1 {
 					if op != "=" && c.checkWriteOnlySetterRead(recvType, prop, sf, be.Left) {
-						return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+						return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 					}
 					anyAccessor := false
 					for _, arm := range unionParts {
@@ -4654,7 +4449,7 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 									if armReadT != "" && armReadT != "unknown" {
 										if strings.TrimSuffix(op, "=") == "??" {
 											if armT != "" {
-												c.checkScalarCompat(armT, removeNullishUnion(armReadT), sf, be.Left)
+												c.checkScalarCompat(armT, types.RemoveNullishUnion(armReadT), sf, be.Left)
 											}
 										} else {
 											c.validateAssignOpScalars(op, armReadT, rhs.Type, isShiftAssign, isBitAssign, sf, be.Left, be.Right)
@@ -4673,28 +4468,28 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 					}
 					if anyAccessor && op != "=" {
 						tmpRecv := fb.allocTemp("recv", recvType, sp)
-						recvLocal := &tsfgHirExpr{Kind: "local", Type: recvType, Name: tmpRecv, Span: sp}
-						recvAssign := &tsfgHirExpr{Kind: "assign", Type: recvType, Op: "=", Left: recvLocal, Right: recv, Span: sp}
-						curVal := &tsfgHirExpr{Kind: "method_call", Type: fType, Name: prop, OwnerType: recvType, Receiver: recvLocal, Span: nodeHirSpan(sf, be.Left)}
+						recvLocal := &schema.Expr{Kind: "local", Type: recvType, Name: tmpRecv, Span: sp}
+						recvAssign := &schema.Expr{Kind: "assign", Type: recvType, Op: "=", Left: recvLocal, Right: recv, Span: sp}
+						curVal := &schema.Expr{Kind: "method_call", Type: fType, Name: prop, OwnerType: recvType, Receiver: recvLocal, Span: schema.NodeSpan(sf, be.Left)}
 						binOp := strings.TrimSuffix(op, "=")
 						resT := logicalAssignResultType(op, fType, rhs.Type)
-						var computed *tsfgHirExpr
+						var computed *schema.Expr
 						if binOp == "+" && (curVal.Type == "string" || rhs.Type == "string") {
 							fb.effects["alloc"] = true
 							fb.effects["managed_ref"] = true
-							computed = &tsfgHirExpr{Kind: "str_op", Op: "concat", Type: "string", Left: curVal, Right: rhs, Span: sp}
+							computed = &schema.Expr{Kind: "str_op", Op: "concat", Type: "string", Left: curVal, Right: rhs, Span: sp}
 						} else if binOp == "**" {
-							computed = &tsfgHirExpr{Kind: "math_op", Op: "pow", Type: "f64", Args: []*tsfgHirExpr{curVal, rhs}, Span: sp}
+							computed = &schema.Expr{Kind: "math_op", Op: "pow", Type: "f64", Args: []*schema.Expr{curVal, rhs}, Span: sp}
 						} else if binOp == "??" {
-							computed = &tsfgHirExpr{Kind: "nullish", Type: resT, Left: curVal, Right: rhs, Span: sp}
+							computed = &schema.Expr{Kind: "nullish", Type: resT, Left: curVal, Right: rhs, Span: sp}
 						} else {
-							computed = &tsfgHirExpr{Kind: "binary", Type: resT, Op: binOp, Left: curVal, Right: rhs, Span: sp}
+							computed = &schema.Expr{Kind: "binary", Type: resT, Op: binOp, Left: curVal, Right: rhs, Span: sp}
 						}
 						tmpNew := fb.allocTemp("val", resT, sp)
-						newLocal := &tsfgHirExpr{Kind: "local", Type: resT, Name: tmpNew, Span: sp}
-						newAssign := &tsfgHirExpr{Kind: "assign", Type: resT, Op: "=", Left: newLocal, Right: computed, Span: sp}
-						writeExpr := &tsfgHirExpr{Kind: "prop_set", Type: resT, Op: "=", Name: prop, OwnerType: recvType, FieldIndex: -1, Receiver: recvLocal, Right: newLocal, Span: sp}
-						return &tsfgHirExpr{Kind: "seq", Type: resT, Args: []*tsfgHirExpr{recvAssign, newAssign, writeExpr, newLocal}, Span: sp}
+						newLocal := &schema.Expr{Kind: "local", Type: resT, Name: tmpNew, Span: sp}
+						newAssign := &schema.Expr{Kind: "assign", Type: resT, Op: "=", Left: newLocal, Right: computed, Span: sp}
+						writeExpr := &schema.Expr{Kind: "prop_set", Type: resT, Op: "=", Name: prop, OwnerType: recvType, FieldIndex: -1, Receiver: recvLocal, Right: newLocal, Span: sp}
+						return &schema.Expr{Kind: "seq", Type: resT, Args: []*schema.Expr{recvAssign, newAssign, writeExpr, newLocal}, Span: sp}
 					}
 				} else {
 					c.validateAssignOpScalars(op, fType, rhs.Type, isShiftAssign, isBitAssign, sf, be.Left, be.Right)
@@ -4703,14 +4498,14 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 					fb.effects["alloc"] = true
 				}
 				propResT := logicalAssignResultType(op, fType, rhs.Type)
-				return &tsfgHirExpr{
+				return &schema.Expr{
 					Kind: "prop_set", Type: propResT, Op: op, Name: prop, OwnerType: recvType,
 					FieldIndex: fIdx, Receiver: recv, Right: rhs, Span: sp,
 				}
 			}
 		}
 
-		var lhs *tsfgHirExpr
+		var lhs *schema.Expr
 		if op == "=" {
 			lhs = c.lowerAssignTargetExpr(be.Left, scope)
 		} else {
@@ -4721,7 +4516,7 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 		if isShiftAssign {
 			rhsTarget = "i32"
 		} else if op == "??=" || op == "||=" {
-			if nn := removeNullishUnion(lhs.Type); nn != "" && nn != "never" {
+			if nn := types.RemoveNullishUnion(lhs.Type); nn != "" && nn != "never" {
 				rhsTarget = nn
 			}
 		}
@@ -4736,24 +4531,24 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 		}
 		assignResT := logicalAssignResultType(op, lhs.Type, rhs.Type)
 		if lhs.Kind == "elem_get" {
-			return &tsfgHirExpr{
+			return &schema.Expr{
 				Kind: "elem_set", Type: assignResT, Op: op, Receiver: lhs.Receiver,
 				Args: append(lhs.Args, rhs), Span: sp,
 			}
 		}
-		return &tsfgHirExpr{Kind: "assign", Type: assignResT, Op: op, Left: lhs, Right: rhs, Span: sp}
+		return &schema.Expr{Kind: "assign", Type: assignResT, Op: op, Left: lhs, Right: rhs, Span: sp}
 	}
 
 	// Bidirectional contextual typing for untyped numeric literals (`a + 1` where `a: i8`, `1 + a`, `x < 3.5` where `x: f32`, `a + (c ? 1.0 : 2.0)`)!
-	var lhs, rhs *tsfgHirExpr
-	leftLit := isNumericLiteralExprNode(be.Left)
-	rightLit := isNumericLiteralExprNode(be.Right)
+	var lhs, rhs *schema.Expr
+	leftLit := schema.IsNumericLiteralExprNode(be.Left)
+	rightLit := schema.IsNumericLiteralExprNode(be.Right)
 	isShift := op == "<<" || op == ">>" || op == ">>>"
 	isBitwise := op == "&" || op == "|" || op == "^"
 	if isShift {
 		lhs = c.lowerExpr(be.Left, expectedType, scope)
 		if lhs.Type != "" && lhs.Type != "unknown" {
-			if _, isInt := tsfgIntScalars[lhs.Type]; !isInt {
+			if _, isInt := prelude.IntScalars[lhs.Type]; !isInt {
 				c.addError("r01-d-scalar-type", "r01-shifts", "types",
 					fmt.Sprintf("shift operand must be an integer scalar, got '%s'", lhs.Type), sf, be.Left)
 			}
@@ -4794,7 +4589,7 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 	scalarMismatch := false
 	if isShift {
 		if lhs.Type != "" && lhs.Type != "unknown" {
-			if _, isInt := tsfgIntScalars[lhs.Type]; !isInt {
+			if _, isInt := prelude.IntScalars[lhs.Type]; !isInt {
 				scalarMismatch = true
 			}
 		}
@@ -4804,14 +4599,14 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 	}
 	if isBitwise {
 		if lhs.Type != "" && lhs.Type != "unknown" {
-			if _, isInt := tsfgIntScalars[lhs.Type]; !isInt {
+			if _, isInt := prelude.IntScalars[lhs.Type]; !isInt {
 				scalarMismatch = true
 				c.addError("r01-d-scalar-type", "r01-conversions", "types",
 					fmt.Sprintf("bitwise '%s' operand must be an integer scalar, got '%s'", op, lhs.Type), sf, be.Left)
 			}
 		}
 		if rhs.Type != "" && rhs.Type != "unknown" {
-			if _, isInt := tsfgIntScalars[rhs.Type]; !isInt {
+			if _, isInt := prelude.IntScalars[rhs.Type]; !isInt {
 				scalarMismatch = true
 				c.addError("r01-d-scalar-type", "r01-conversions", "types",
 					fmt.Sprintf("bitwise '%s' operand must be an integer scalar, got '%s'", op, rhs.Type), sf, be.Right)
@@ -4822,16 +4617,16 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 	// Enforce R01 Section 4.1/4.2 no implicit mixed fixed-width numeric operations (including symmetric scalar vs scalar-union comparisons!)
 	if !isShift && op != "&&" && op != "||" && op != "+" {
 		if op == "===" || op == "!==" {
-			lParts := splitUnionTopLevel(lhs.Type)
-			rParts := splitUnionTopLevel(rhs.Type)
+			lParts := types.SplitUnionTopLevel(lhs.Type)
+			rParts := types.SplitUnionTopLevel(rhs.Type)
 			var lScalars, rScalars []string
 			for _, p := range lParts {
-				if tsfgScalarTypes[p] {
+				if prelude.ScalarTypes[p] {
 					lScalars = append(lScalars, p)
 				}
 			}
 			for _, p := range rParts {
-				if tsfgScalarTypes[p] {
+				if prelude.ScalarTypes[p] {
 					rScalars = append(rScalars, p)
 				}
 			}
@@ -4848,8 +4643,8 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 						fmt.Sprintf("cannot compare distinct fixed-width scalar types '%s' and '%s' with '%s'; use an explicit conversion", lhs.Type, rhs.Type, op), sf, node)
 				}
 			} else {
-				lBase := removeNullishUnion(lhs.Type)
-				rBase := removeNullishUnion(rhs.Type)
+				lBase := types.RemoveNullishUnion(lhs.Type)
+				rBase := types.RemoveNullishUnion(rhs.Type)
 				if lBase != "" && rBase != "" && lBase != "never" && rBase != "never" && lBase != "undefined" && lBase != "null" && rBase != "undefined" && rBase != "null" && lBase != rBase {
 					errLR, _ := c.runSpeculative(func() {
 						c.checkScalarCompat(lBase, rBase, sf, node)
@@ -4860,8 +4655,8 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 						})
 						if errRL {
 							armOverlap := false
-							for _, lp := range splitUnionTopLevel(lBase) {
-								for _, rp := range splitUnionTopLevel(rBase) {
+							for _, lp := range types.SplitUnionTopLevel(lBase) {
+								for _, rp := range types.SplitUnionTopLevel(rBase) {
 									if lp == rp {
 										armOverlap = true
 										break
@@ -4888,7 +4683,7 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 					}
 				}
 			}
-		} else if tsfgScalarTypes[lhs.Type] && tsfgScalarTypes[rhs.Type] {
+		} else if prelude.ScalarTypes[lhs.Type] && prelude.ScalarTypes[rhs.Type] {
 			if (op == "<" || op == "<=" || op == ">" || op == ">=" || op == "-" || op == "*" || op == "/" || op == "%" || op == "**") && (lhs.Type == "bool" || rhs.Type == "bool") {
 				scalarMismatch = true
 				c.addError("r01-d-scalar-type", "r01-conversions", "types",
@@ -4898,10 +4693,10 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 				c.addError("r01-d-scalar-type", "r01-conversions", "types",
 					fmt.Sprintf("cannot mix distinct fixed-width numeric types '%s' and '%s' with '%s'; use an explicit conversion", lhs.Type, rhs.Type, op), sf, node)
 			}
-		} else if (tsfgScalarTypes[lhs.Type] || len(splitUnionTopLevel(lhs.Type)) > 1) && (tsfgScalarTypes[rhs.Type] || len(splitUnionTopLevel(rhs.Type)) > 1) {
+		} else if (prelude.ScalarTypes[lhs.Type] || len(types.SplitUnionTopLevel(lhs.Type)) > 1) && (prelude.ScalarTypes[rhs.Type] || len(types.SplitUnionTopLevel(rhs.Type)) > 1) {
 			prevDiags := c.diagCount()
 			if (op == "<" || op == "<=" || op == ">" || op == ">=" || op == "-" || op == "*" || op == "/" || op == "%" || op == "**") &&
-				(slices.Contains(splitUnionTopLevel(lhs.Type), "bool") || slices.Contains(splitUnionTopLevel(rhs.Type), "bool")) {
+				(slices.Contains(types.SplitUnionTopLevel(lhs.Type), "bool") || slices.Contains(types.SplitUnionTopLevel(rhs.Type), "bool")) {
 				c.addError("r01-d-scalar-type", "r01-conversions", "types",
 					fmt.Sprintf("operator '%s' is not allowed on 'bool' operands ('%s' and '%s')", op, lhs.Type, rhs.Type), sf, node)
 			}
@@ -4924,26 +4719,26 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 			if lhs.Type == "void" {
 				c.addError("r01-d-scalar-type", "r01-conversions", "types",
 					"cannot concatenate 'void' with 'string'", sf, be.Left)
-			} else if spanTypeHasAny(lhs.Type) {
+			} else if types.SpanTypeHasAny(lhs.Type) {
 				c.addError("r01-span-escape", "r01-spans", "types",
 					fmt.Sprintf("cannot coerce non-escaping view type '%s' to string", lhs.Type), sf, be.Left)
 			}
-			lhs = &tsfgHirExpr{Kind: "str_op", Op: "to_string", Type: "string", Left: lhs, Span: lhs.Span}
+			lhs = &schema.Expr{Kind: "str_op", Op: "to_string", Type: "string", Left: lhs, Span: lhs.Span}
 		}
 		if rhs.Type != "string" {
 			if rhs.Type == "void" {
 				c.addError("r01-d-scalar-type", "r01-conversions", "types",
 					"cannot concatenate 'void' with 'string'", sf, be.Right)
-			} else if spanTypeHasAny(rhs.Type) {
+			} else if types.SpanTypeHasAny(rhs.Type) {
 				c.addError("r01-span-escape", "r01-spans", "types",
 					fmt.Sprintf("cannot coerce non-escaping view type '%s' to string", rhs.Type), sf, be.Right)
 			}
-			rhs = &tsfgHirExpr{Kind: "str_op", Op: "to_string", Type: "string", Left: rhs, Span: rhs.Span}
+			rhs = &schema.Expr{Kind: "str_op", Op: "to_string", Type: "string", Left: rhs, Span: rhs.Span}
 		}
-		return &tsfgHirExpr{Kind: "str_op", Op: "concat", Type: "string", Left: lhs, Right: rhs, Span: sp}
+		return &schema.Expr{Kind: "str_op", Op: "concat", Type: "string", Left: lhs, Right: rhs, Span: sp}
 	}
 	if op == "+" {
-		if tsfgScalarTypes[lhs.Type] && tsfgScalarTypes[rhs.Type] {
+		if prelude.ScalarTypes[lhs.Type] && prelude.ScalarTypes[rhs.Type] {
 			if lhs.Type == "bool" || rhs.Type == "bool" {
 				scalarMismatch = true
 				c.addError("r01-d-scalar-type", "r01-conversions", "types",
@@ -4953,9 +4748,9 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 				c.addError("r01-d-scalar-type", "r01-conversions", "types",
 					fmt.Sprintf("cannot mix distinct fixed-width numeric types '%s' and '%s' with '+'; use an explicit conversion", lhs.Type, rhs.Type), sf, node)
 			}
-		} else if (tsfgScalarTypes[lhs.Type] || len(splitUnionTopLevel(lhs.Type)) > 1) && (tsfgScalarTypes[rhs.Type] || len(splitUnionTopLevel(rhs.Type)) > 1) {
+		} else if (prelude.ScalarTypes[lhs.Type] || len(types.SplitUnionTopLevel(lhs.Type)) > 1) && (prelude.ScalarTypes[rhs.Type] || len(types.SplitUnionTopLevel(rhs.Type)) > 1) {
 			prevDiags := c.diagCount()
-			if slices.Contains(splitUnionTopLevel(lhs.Type), "bool") || slices.Contains(splitUnionTopLevel(rhs.Type), "bool") {
+			if slices.Contains(types.SplitUnionTopLevel(lhs.Type), "bool") || slices.Contains(types.SplitUnionTopLevel(rhs.Type), "bool") {
 				c.addError("r01-d-scalar-type", "r01-conversions", "types",
 					fmt.Sprintf("operator '+' is not allowed on 'bool' operands ('%s' and '%s')", lhs.Type, rhs.Type), sf, node)
 			}
@@ -4974,7 +4769,7 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 	if op == "**" {
 		c.checkScalarCompat("f64", lhs.Type, sf, be.Left)
 		c.checkScalarCompat("f64", rhs.Type, sf, be.Right)
-		return &tsfgHirExpr{Kind: "math_op", Op: "pow", Type: "f64", Args: []*tsfgHirExpr{lhs, rhs}, Span: sp}
+		return &schema.Expr{Kind: "math_op", Op: "pow", Type: "f64", Args: []*schema.Expr{lhs, rhs}, Span: sp}
 	}
 
 	resType := lhs.Type
@@ -4983,8 +4778,8 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 		resType = "bool"
 	case "&&", "||":
 		if lhs.Type == "unknown" || rhs.Type == "unknown" ||
-			slices.Contains(splitUnionTopLevel(lhs.Type), "unknown") ||
-			slices.Contains(splitUnionTopLevel(rhs.Type), "unknown") {
+			slices.Contains(types.SplitUnionTopLevel(lhs.Type), "unknown") ||
+			slices.Contains(types.SplitUnionTopLevel(rhs.Type), "unknown") {
 			resType = "unknown"
 		} else if lhs.Type == "bool" && rhs.Type == "bool" {
 			resType = "bool"
@@ -4998,12 +4793,12 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 			resType = "unknown"
 		}
 	}
-	return &tsfgHirExpr{Kind: "binary", Type: resType, Op: op, Left: lhs, Right: rhs, Span: sp}
+	return &schema.Expr{Kind: "binary", Type: resType, Op: op, Left: lhs, Right: rhs, Span: sp}
 }
 
 func (c *hirCompiler) checkBinaryScalarOperands(op, lhsType, rhsType string, sf *ast.SourceFile, node *ast.Node) {
-	lScalars := extractScalarMembers(lhsType)
-	rScalars := extractScalarMembers(rhsType)
+	lScalars := types.ExtractScalarMembers(lhsType)
+	rScalars := types.ExtractScalarMembers(rhsType)
 	if len(lScalars) == 0 || len(rScalars) == 0 {
 		return
 	}
@@ -5021,7 +4816,7 @@ func (c *hirCompiler) checkBinaryScalarOperands(op, lhsType, rhsType string, sf 
 func (c *hirCompiler) validateAssignOpScalars(op, lhsType, rhsType string, isShiftAssign, isBitAssign bool, sf *ast.SourceFile, lhsNode, rhsNode *ast.Node) {
 	if isShiftAssign {
 		if lhsType != "" && lhsType != "unknown" {
-			if _, isInt := tsfgIntScalars[lhsType]; !isInt {
+			if _, isInt := prelude.IntScalars[lhsType]; !isInt {
 				c.addError("r01-d-scalar-type", "r01-shifts", "types",
 					fmt.Sprintf("shift operand must be an integer scalar, got '%s'", lhsType), sf, lhsNode)
 			}
@@ -5032,7 +4827,7 @@ func (c *hirCompiler) validateAssignOpScalars(op, lhsType, rhsType string, isShi
 		}
 	} else if isBitAssign {
 		if lhsType != "" && lhsType != "unknown" {
-			if _, isInt := tsfgIntScalars[lhsType]; !isInt {
+			if _, isInt := prelude.IntScalars[lhsType]; !isInt {
 				c.addError("r01-d-scalar-type", "r01-conversions", "types",
 					fmt.Sprintf("bitwise '%s' operand must be an integer scalar, got '%s'", op, lhsType), sf, lhsNode)
 			}
@@ -5047,7 +4842,7 @@ func (c *hirCompiler) validateAssignOpScalars(op, lhsType, rhsType string, isShi
 		if rhsType == "void" {
 			c.addError("r01-d-scalar-type", "r01-conversions", "types",
 				"cannot concatenate 'void' onto 'string'", sf, rhsNode)
-		} else if spanTypeHasAny(rhsType) {
+		} else if types.SpanTypeHasAny(rhsType) {
 			c.addError("r01-span-escape", "r01-spans", "types",
 				fmt.Sprintf("cannot coerce non-escaping view type '%s' to string", rhsType), sf, rhsNode)
 		}
@@ -5060,18 +4855,18 @@ func (c *hirCompiler) validateAssignOpScalars(op, lhsType, rhsType string, isShi
 }
 
 func spreadElemTypes(spreadType string) []string {
-	base := removeNullishUnion(spreadType)
+	base := types.RemoveNullishUnion(spreadType)
 	var out []string
-	for _, part := range splitUnionTopLevel(base) {
-		if elems := extractIndexableElems(part); len(elems) > 0 {
+	for _, part := range types.SplitUnionTopLevel(base) {
+		if elems := types.ExtractIndexableElems(part); len(elems) > 0 {
 			out = append(out, elems...)
-		} else if el, ok := parseGenericTypeArg(part, "Set"); ok {
+		} else if el, ok := types.ParseGenericArg(part, "Set"); ok {
 			out = append(out, el)
-		} else if el, ok := parseGenericTypeArg(part, "ReadonlySet"); ok {
+		} else if el, ok := types.ParseGenericArg(part, "ReadonlySet"); ok {
 			out = append(out, el)
-		} else if k, v, ok := parseTwoGenericTypeArgs(part, "Map"); ok {
+		} else if k, v, ok := types.ParseTwoGenericArgs(part, "Map"); ok {
 			out = append(out, "["+k+","+v+"]")
-		} else if k, v, ok := parseTwoGenericTypeArgs(part, "ReadonlyMap"); ok {
+		} else if k, v, ok := types.ParseTwoGenericArgs(part, "ReadonlyMap"); ok {
 			out = append(out, "["+k+","+v+"]")
 		}
 	}
@@ -5079,17 +4874,17 @@ func spreadElemTypes(spreadType string) []string {
 }
 
 func resolveIndexedSlotType(srcType string, idx int) string {
-	base := removeNullishUnion(srcType)
-	parts := splitUnionTopLevel(base)
+	base := types.RemoveNullishUnion(srcType)
+	parts := types.SplitUnionTopLevel(base)
 	var slotTypes []string
 	for _, p := range parts {
-		if tup := parseTupleTypes(p); len(tup) > 0 {
+		if tup := types.ParseTupleTypes(p); len(tup) > 0 {
 			if idx < len(tup) {
 				slotTypes = append(slotTypes, tup[idx])
 			} else {
 				return "unknown"
 			}
-		} else if el, ok := extractIndexableElem(p); ok {
+		} else if el, ok := types.ExtractIndexableElem(p); ok {
 			slotTypes = append(slotTypes, el)
 		} else {
 			return "unknown"
@@ -5098,20 +4893,20 @@ func resolveIndexedSlotType(srcType string, idx int) string {
 	if len(slotTypes) == 0 {
 		return "unknown"
 	}
-	return canonicalUnion(slotTypes)
+	return types.CanonicalUnion(slotTypes)
 }
 
-func (c *hirCompiler) lowerArrayLiteral(node *ast.Node, expectedType string, scope *hirScope, sp tsfgHirSpan) *tsfgHirExpr {
+func (c *hirCompiler) lowerArrayLiteral(node *ast.Node, expectedType string, scope *hirScope, sp schema.Span) *schema.Expr {
 	al := node.AsArrayLiteralExpression()
 	sf := scope.fn.file
-	nonNullExp := removeNullishUnion(expectedType)
-	tupleElems, _, isTupleExp := parseTupleOrEmpty(nonNullExp)
+	nonNullExp := types.RemoveNullishUnion(expectedType)
+	tupleElems, _, isTupleExp := types.ParseTupleOrEmpty(nonNullExp)
 	tupleTarget := nonNullExp
-	elemExp, hasElem := extractIndexableElem(nonNullExp)
+	elemExp, hasElem := types.ExtractIndexableElem(nonNullExp)
 	// Handle non-nullish union contextual expectations (e.g. `i8[] | string`, `ReadSpan<i8> | string`, `[i8, f32] | string`, `[] | string`)
 	// when all matching array/indexable/tuple arms agree on the element type!
 	if !isTupleExp && !hasElem && nonNullExp != "" {
-		if expParts := splitUnionTopLevel(nonNullExp); len(expParts) > 1 {
+		if expParts := types.SplitUnionTopLevel(nonNullExp); len(expParts) > 1 {
 			var arrElems []string
 			var matchedTuples []string
 			litHasSpread := false
@@ -5122,9 +4917,9 @@ func (c *hirCompiler) lowerArrayLiteral(node *ast.Node, expectedType string, sco
 				}
 			}
 			for _, p := range expParts {
-				if ae, ok := extractIndexableElem(p); ok {
+				if ae, ok := types.ExtractIndexableElem(p); ok {
 					arrElems = append(arrElems, ae)
-				} else if te, _, isTup := parseTupleOrEmpty(p); isTup && (litHasSpread || len(te) == len(al.Elements.Nodes)) {
+				} else if te, _, isTup := types.ParseTupleOrEmpty(p); isTup && (litHasSpread || len(te) == len(al.Elements.Nodes)) {
 					matchedTuples = append(matchedTuples, p)
 				}
 			}
@@ -5132,32 +4927,32 @@ func (c *hirCompiler) lowerArrayLiteral(node *ast.Node, expectedType string, sco
 				if el == nil || el.Kind == ast.KindSpreadElement || targetT == "" || targetT == "unknown" {
 					return true
 				}
-				if cur, negated, okNum := unwrapNumericLiteralNode(el); okNum {
-					rawTok := trimmedNodeText(sf, cur)
+				if cur, negated, okNum := schema.UnwrapNumericLiteralNode(el); okNum {
+					rawTok := schema.TrimmedNodeText(sf, cur)
 					if rawTok == "" {
 						rawTok = cur.Text()
 					}
 					isFloatTok := strings.ContainsAny(rawTok, ".eE") && !strings.HasPrefix(rawTok, "0x") && !strings.HasPrefix(rawTok, "0X")
-					for _, arm := range splitUnionTopLevel(targetT) {
+					for _, arm := range types.SplitUnionTopLevel(targetT) {
 						if arm == "unknown" || arm == "any" {
 							return true
 						}
-						if !tsfgScalarTypes[arm] || arm == "bool" {
+						if !prelude.ScalarTypes[arm] || arm == "bool" {
 							continue
 						}
 						if isFloatTok {
 							if arm == "f16" || arm == "f32" || arm == "f64" {
-								if _, _, okF := parseFloatLiteralToTarget(rawTok, negated, arm); okF {
+								if _, _, okF := compat.ParseFloatLiteralToTarget(rawTok, negated, arm); okF {
 									return true
 								}
 							}
 						} else {
-							if _, isInt := tsfgIntScalars[arm]; isInt {
-								if val, okI := parseExactIntLiteral(rawTok, negated); okI && checkIntLiteralInRange(val, arm) {
+							if _, isInt := prelude.IntScalars[arm]; isInt {
+								if val, okI := compat.ParseExactIntLiteral(rawTok, negated); okI && compat.CheckIntLiteralInRange(val, arm) {
 									return true
 								}
 							} else if arm == "f16" || arm == "f32" || arm == "f64" {
-								if _, _, okF := parseFloatLiteralToTarget(rawTok, negated, arm); okF {
+								if _, _, okF := compat.ParseFloatLiteralToTarget(rawTok, negated, arm); okF {
 									return true
 								}
 							}
@@ -5169,19 +4964,19 @@ func (c *hirCompiler) lowerArrayLiteral(node *ast.Node, expectedType string, sco
 				if et == "" || et == "unknown" {
 					return true
 				}
-				if targetT != et && !slices.Contains(splitUnionTopLevel(targetT), et) {
-					if tsfgScalarTypes[targetT] || tsfgScalarTypes[et] || targetT == "string" || et == "string" {
+				if targetT != et && !slices.Contains(types.SplitUnionTopLevel(targetT), et) {
+					if prelude.ScalarTypes[targetT] || prelude.ScalarTypes[et] || targetT == "string" || et == "string" {
 						return false
 					}
 				}
 				return true
 			}
 			litIsFloat := func(el *ast.Node) bool {
-				cur, _, okNum := unwrapNumericLiteralNode(el)
+				cur, _, okNum := schema.UnwrapNumericLiteralNode(el)
 				if !okNum {
 					return false
 				}
-				rawTok := trimmedNodeText(sf, cur)
+				rawTok := schema.TrimmedNodeText(sf, cur)
 				if rawTok == "" {
 					rawTok = cur.Text()
 				}
@@ -5215,18 +5010,18 @@ func (c *hirCompiler) lowerArrayLiteral(node *ast.Node, expectedType string, sco
 					return cands[0]
 				}
 				for _, cand := range cands {
-					ct, _, _ := parseTupleOrEmpty(cand)
+					ct, _, _ := types.ParseTupleOrEmpty(cand)
 					if len(ct) != len(al.Elements.Nodes) {
 						continue
 					}
 					allDefault := true
 					for i, el := range al.Elements.Nodes {
-						if _, _, okNum := unwrapNumericLiteralNode(el); okNum {
+						if _, _, okNum := schema.UnwrapNumericLiteralNode(el); okNum {
 							want := "i32"
 							if litIsFloat(el) {
 								want = "f64"
 							}
-							if ct[i] != want && !slices.Contains(splitUnionTopLevel(ct[i]), want) {
+							if ct[i] != want && !slices.Contains(types.SplitUnionTopLevel(ct[i]), want) {
 								allDefault = false
 								break
 							}
@@ -5246,7 +5041,7 @@ func (c *hirCompiler) lowerArrayLiteral(node *ast.Node, expectedType string, sco
 						break
 					}
 				}
-				tupleElems, _, isTupleExp = parseTupleOrEmpty(tupleTarget)
+				tupleElems, _, isTupleExp = types.ParseTupleOrEmpty(tupleTarget)
 			} else if len(arrElems) > 0 && len(matchedTuples) == 0 {
 				var compatArr []string
 				for _, ae := range arrElems {
@@ -5280,12 +5075,12 @@ func (c *hirCompiler) lowerArrayLiteral(node *ast.Node, expectedType string, sco
 				}
 			} else if len(arrElems) == 0 && len(matchedTuples) == 1 {
 				tupleTarget = matchedTuples[0]
-				tupleElems, _, isTupleExp = parseTupleOrEmpty(tupleTarget)
+				tupleElems, _, isTupleExp = types.ParseTupleOrEmpty(tupleTarget)
 			} else if len(arrElems) == 0 && len(matchedTuples) > 1 {
 				// Narrow candidate tuple union arms (`[bool, string] | [i32, f32]`, `[i8, string] | [f32, string]`) using inferred element types and literal ranges!
 				var narrowed []string
 				for _, cand := range matchedTuples {
-					ct, _, _ := parseTupleOrEmpty(cand)
+					ct, _, _ := types.ParseTupleOrEmpty(cand)
 					if len(ct) != len(al.Elements.Nodes) {
 						continue
 					}
@@ -5302,22 +5097,22 @@ func (c *hirCompiler) lowerArrayLiteral(node *ast.Node, expectedType string, sco
 				}
 				if len(narrowed) > 0 {
 					tupleTarget = pickBestTuple(narrowed)
-					tupleElems, _, isTupleExp = parseTupleOrEmpty(tupleTarget)
+					tupleElems, _, isTupleExp = types.ParseTupleOrEmpty(tupleTarget)
 				} else if !litHasSpread {
 					// Emit an exact tuple literal (never fall through to homogeneous array literal!).
-					args := make([]*tsfgHirExpr, len(al.Elements.Nodes))
+					args := make([]*schema.Expr, len(al.Elements.Nodes))
 					elemTypes := make([]string, len(al.Elements.Nodes))
 					for i, el := range al.Elements.Nodes {
 						le := c.lowerExpr(el, "", scope)
 						args[i] = le
 						elemTypes[i] = le.Type
 					}
-					return &tsfgHirExpr{Kind: "tuple_lit", Type: "[" + strings.Join(elemTypes, ",") + "]", Args: args, Span: sp}
+					return &schema.Expr{Kind: "tuple_lit", Type: "[" + strings.Join(elemTypes, ",") + "]", Args: args, Span: sp}
 				}
 			} else if len(arrElems) > 0 && len(matchedTuples) > 0 {
 				var narrowed []string
 				for _, cand := range matchedTuples {
-					ct, _, _ := parseTupleOrEmpty(cand)
+					ct, _, _ := types.ParseTupleOrEmpty(cand)
 					if len(ct) != len(al.Elements.Nodes) {
 						continue
 					}
@@ -5347,19 +5142,19 @@ func (c *hirCompiler) lowerArrayLiteral(node *ast.Node, expectedType string, sco
 				}
 				if len(narrowed) > 0 && (len(compatArrElems) == 0 || checker.IsTupleType(c.check.GetTypeAtLocation(node))) {
 					tupleTarget = pickBestTuple(narrowed)
-					tupleElems, _, isTupleExp = parseTupleOrEmpty(tupleTarget)
+					tupleElems, _, isTupleExp = types.ParseTupleOrEmpty(tupleTarget)
 				} else if len(compatArrElems) > 0 {
 					elemExp = pickBestArrElem(compatArrElems)
 					hasElem = true
 				} else if len(narrowed) > 0 {
 					tupleTarget = pickBestTuple(narrowed)
-					tupleElems, _, isTupleExp = parseTupleOrEmpty(tupleTarget)
+					tupleElems, _, isTupleExp = types.ParseTupleOrEmpty(tupleTarget)
 				}
 			}
 		}
 	}
 	if isTupleExp {
-		args := make([]*tsfgHirExpr, 0, len(al.Elements.Nodes))
+		args := make([]*schema.Expr, 0, len(al.Elements.Nodes))
 		slotIdx := 0
 		for _, el := range al.Elements.Nodes {
 			et := ""
@@ -5368,7 +5163,7 @@ func (c *hirCompiler) lowerArrayLiteral(node *ast.Node, expectedType string, sco
 			}
 			le := c.lowerExpr(el, et, scope)
 			if le.Kind == "spread" {
-				if sTuple := parseTupleTypes(removeNullishUnion(le.Type)); len(sTuple) > 0 {
+				if sTuple := types.ParseTupleTypes(types.RemoveNullishUnion(le.Type)); len(sTuple) > 0 {
 					for _, se := range sTuple {
 						if slotIdx < len(tupleElems) {
 							c.checkScalarCompat(tupleElems[slotIdx], se, sf, el)
@@ -5390,16 +5185,16 @@ func (c *hirCompiler) lowerArrayLiteral(node *ast.Node, expectedType string, sco
 			}
 			args = append(args, le)
 		}
-		return &tsfgHirExpr{Kind: "tuple_lit", Type: tupleTarget, Args: args, Span: sp}
+		return &schema.Expr{Kind: "tuple_lit", Type: tupleTarget, Args: args, Span: sp}
 	}
 	if !hasElem && len(al.Elements.Nodes) == 0 {
 		// Empty array literal with no indexable contextual annotation (`const a = []`, `const a: unknown = []`, `g([])`):
 		// inspect checker type and never fabricate `Array<f64>`.
 		t := c.resolveCheckerType(c.check.GetTypeAtLocation(node), scope.fn.checkerSubst, 0)
-		if _, _, isTup := parseTupleOrEmpty(t); isTup {
-			return &tsfgHirExpr{Kind: "tuple_lit", Type: t, Span: sp}
+		if _, _, isTup := types.ParseTupleOrEmpty(t); isTup {
+			return &schema.Expr{Kind: "tuple_lit", Type: t, Span: sp}
 		}
-		if ae, ok := extractIndexableElem(t); ok {
+		if ae, ok := types.ExtractIndexableElem(t); ok {
 			elemExp = ae
 			hasElem = true
 		} else {
@@ -5410,20 +5205,20 @@ func (c *hirCompiler) lowerArrayLiteral(node *ast.Node, expectedType string, sco
 	if !hasElem && len(al.Elements.Nodes) > 0 {
 		// Check if checker says this is a tuple (e.g. `as const` or inferred tuple context) when unannotated
 		if expectedType == "" && checker.IsTupleType(c.check.GetTypeAtLocation(node)) {
-			args := make([]*tsfgHirExpr, len(al.Elements.Nodes))
+			args := make([]*schema.Expr, len(al.Elements.Nodes))
 			elemTypes := make([]string, len(al.Elements.Nodes))
 			for i, el := range al.Elements.Nodes {
 				le := c.lowerExpr(el, "", scope)
 				args[i] = le
 				elemTypes[i] = le.Type
 			}
-			return &tsfgHirExpr{Kind: "tuple_lit", Type: "[" + strings.Join(elemTypes, ",") + "]", Args: args, Span: sp}
+			return &schema.Expr{Kind: "tuple_lit", Type: "[" + strings.Join(elemTypes, ",") + "]", Args: args, Span: sp}
 		}
 		// Uncontextualized or non-indexable target (e.g. `const xs = [x]`, `[1, ...xs]`, `Object = [1 as i8, 2.5 as f32]`):
 		// preserve exact fixed-width scalars and ALWAYS enforce scalar-mixing checks!
 		litHint := ""
 		for _, el := range al.Elements.Nodes {
-			if isNumericLiteralNode(el) {
+			if schema.IsNumericLiteralNode(el) {
 				continue
 			}
 			if el.Kind == ast.KindSpreadElement {
@@ -5440,24 +5235,24 @@ func (c *hirCompiler) lowerArrayLiteral(node *ast.Node, expectedType string, sco
 				break
 			}
 		}
-		args := make([]*tsfgHirExpr, 0, len(al.Elements.Nodes))
+		args := make([]*schema.Expr, 0, len(al.Elements.Nodes))
 		inferredElem := ""
 		for _, el := range al.Elements.Nodes {
 			hint := ""
-			if isNumericLiteralNode(el) && tsfgScalarTypes[litHint] && litHint != "bool" {
+			if schema.IsNumericLiteralNode(el) && prelude.ScalarTypes[litHint] && litHint != "bool" {
 				hint = litHint
 			}
 			le := c.lowerExpr(el, hint, scope)
 			elTypes := []string{le.Type}
 			if le.Kind == "spread" {
-				if tupElems, _, isTup := parseTupleOrEmpty(removeNullishUnion(le.Type)); isTup && len(tupElems) == 0 {
+				if tupElems, _, isTup := types.ParseTupleOrEmpty(types.RemoveNullishUnion(le.Type)); isTup && len(tupElems) == 0 {
 					elTypes = nil
 				} else if se := spreadElemTypes(le.Type); len(se) > 0 {
 					elTypes = se
 				}
 			}
 			for _, elType := range elTypes {
-				if elType == "unknown" || slices.Contains(splitUnionTopLevel(elType), "unknown") {
+				if elType == "unknown" || slices.Contains(types.SplitUnionTopLevel(elType), "unknown") {
 					inferredElem = "unknown"
 					continue
 				}
@@ -5465,7 +5260,7 @@ func (c *hirCompiler) lowerArrayLiteral(node *ast.Node, expectedType string, sco
 					if inferredElem == "" {
 						inferredElem = elType
 					} else if inferredElem != elType {
-						if tsfgScalarTypes[inferredElem] && tsfgScalarTypes[elType] && inferredElem != "bool" && elType != "bool" {
+						if prelude.ScalarTypes[inferredElem] && prelude.ScalarTypes[elType] && inferredElem != "bool" && elType != "bool" {
 							c.addError("r01-d-scalar-type", "r01-conversions", "types",
 								fmt.Sprintf("array literal cannot mix distinct fixed-width scalar types '%s' and '%s'", inferredElem, elType), sf, el)
 						} else {
@@ -5480,9 +5275,9 @@ func (c *hirCompiler) lowerArrayLiteral(node *ast.Node, expectedType string, sco
 			inferredElem = "never"
 		}
 		scope.fn.effects["alloc"] = true
-		return &tsfgHirExpr{Kind: "array_lit", Type: "Array<" + inferredElem + ">", Args: args, Span: sp}
+		return &schema.Expr{Kind: "array_lit", Type: "Array<" + inferredElem + ">", Args: args, Span: sp}
 	}
-	args := make([]*tsfgHirExpr, 0, len(al.Elements.Nodes))
+	args := make([]*schema.Expr, 0, len(al.Elements.Nodes))
 	inferredElem := elemExp
 	for _, el := range al.Elements.Nodes {
 		elHint := elemExp
@@ -5505,15 +5300,15 @@ func (c *hirCompiler) lowerArrayLiteral(node *ast.Node, expectedType string, sco
 		inferredElem = "never"
 	}
 	scope.fn.effects["alloc"] = true
-	return &tsfgHirExpr{Kind: "array_lit", Type: "Array<" + inferredElem + ">", Args: args, Span: sp}
+	return &schema.Expr{Kind: "array_lit", Type: "Array<" + inferredElem + ">", Args: args, Span: sp}
 }
 
-func (c *hirCompiler) collectSpreadProps(spreadType string) []tsfgHirField {
-	base := removeNullishUnion(spreadType)
+func (c *hirCompiler) collectSpreadProps(spreadType string) []schema.Field {
+	base := types.RemoveNullishUnion(spreadType)
 	if td := c.typeByID[base]; td != nil {
 		return c.collectReadableTypeProps(td)
 	}
-	parts := splitUnionTopLevel(base)
+	parts := types.SplitUnionTopLevel(base)
 	if len(parts) <= 1 {
 		return nil
 	}
@@ -5538,25 +5333,25 @@ func (c *hirCompiler) collectSpreadProps(spreadType string) []tsfgHirField {
 	if validArms == 0 {
 		return nil
 	}
-	out := make([]tsfgHirField, 0, len(propOrder))
+	out := make([]schema.Field, 0, len(propOrder))
 	for _, k := range propOrder {
-		ft := canonicalUnion(propTypes[k])
+		ft := types.CanonicalUnion(propTypes[k])
 		opt := propCount[k] < validArms
 		if opt {
-			ft = addUndefinedUnion(ft)
+			ft = types.AddUndefinedUnion(ft)
 		}
-		out = append(out, tsfgHirField{Name: k, Type: ft, Optional: opt})
+		out = append(out, schema.Field{Name: k, Type: ft, Optional: opt})
 	}
 	return out
 }
 
-func (c *hirCompiler) lowerObjectLiteral(node *ast.Node, expectedType string, scope *hirScope, sp tsfgHirSpan) *tsfgHirExpr {
+func (c *hirCompiler) lowerObjectLiteral(node *ast.Node, expectedType string, scope *hirScope, sp schema.Span) *schema.Expr {
 	ol := node.AsObjectLiteralExpression()
 	sf := scope.fn.file
 	scope.fn.effects["alloc"] = true
-	props := make([]tsfgHirObjProp, 0, len(ol.Properties.Nodes))
-	nonNullExp := removeNullishUnion(expectedType)
-	isMultiUnionExp := expectedType != "" && len(splitUnionTopLevel(nonNullExp)) > 1
+	props := make([]schema.ObjProp, 0, len(ol.Properties.Nodes))
+	nonNullExp := types.RemoveNullishUnion(expectedType)
+	isMultiUnionExp := expectedType != "" && len(types.SplitUnionTopLevel(nonNullExp)) > 1
 	propCtxExp := expectedType
 	var multiUnionFieldHint map[string]string
 	if isMultiUnionExp {
@@ -5568,11 +5363,11 @@ func (c *hirCompiler) lowerObjectLiteral(node *ast.Node, expectedType string, sc
 		for _, p := range ol.Properties.Nodes {
 			switch p.Kind {
 			case ast.KindPropertyAssignment:
-				if k, ok := safePropNameText(p.AsPropertyAssignment().Name()); ok {
+				if k, ok := schema.SafePropNameText(p.AsPropertyAssignment().Name()); ok {
 					litKeys[k] = true
 				}
 			case ast.KindShorthandPropertyAssignment:
-				if k, ok := safePropNameText(p.AsShorthandPropertyAssignment().Name()); ok {
+				if k, ok := schema.SafePropNameText(p.AsShorthandPropertyAssignment().Name()); ok {
 					litKeys[k] = true
 				}
 			case ast.KindSpreadAssignment:
@@ -5580,8 +5375,8 @@ func (c *hirCompiler) lowerObjectLiteral(node *ast.Node, expectedType string, sc
 			}
 		}
 		if !litHasSpread && len(litKeys) > 0 {
-			var candArms []*tsfgHirTypeDecl
-			for _, part := range splitUnionTopLevel(nonNullExp) {
+			var candArms []*schema.TypeDecl
+			for _, part := range types.SplitUnionTopLevel(nonNullExp) {
 				td := c.typeByID[part]
 				if td == nil {
 					continue
@@ -5589,7 +5384,7 @@ func (c *hirCompiler) lowerObjectLiteral(node *ast.Node, expectedType string, sc
 				c.ensureTypePopulated(td)
 				armMatch := true
 				for k := range litKeys {
-					if findFieldIndex(td, k) < 0 && c.findMethod(td, k, "setter") == nil {
+					if schema.FindFieldIndex(td, k) < 0 && c.findMethod(td, k, "setter") == nil {
 						armMatch = false
 						break
 					}
@@ -5644,8 +5439,8 @@ func (c *hirCompiler) lowerObjectLiteral(node *ast.Node, expectedType string, sc
 	var spreadRecordVals []string
 	collectRecordSpreadVals := func(t string) bool {
 		found := false
-		for _, part := range splitUnionTopLevel(removeNullishUnion(t)) {
-			if _, rv, isRec := parseTwoGenericTypeArgs(part, "Record"); isRec && rv != "" {
+		for _, part := range types.SplitUnionTopLevel(types.RemoveNullishUnion(t)) {
+			if _, rv, isRec := types.ParseTwoGenericArgs(part, "Record"); isRec && rv != "" {
 				spreadRecordVals = append(spreadRecordVals, rv)
 				found = true
 			} else if ov := c.structLitOpenVal[part]; ov != "" {
@@ -5659,13 +5454,13 @@ func (c *hirCompiler) lowerObjectLiteral(node *ast.Node, expectedType string, sc
 		if ft, _ := c.resolveMemberField(ownerT, k); ft != "" && ft != "unknown" {
 			return ft
 		}
-		if td := c.typeByID[removeNullishUnion(ownerT)]; td != nil {
+		if td := c.typeByID[types.RemoveNullishUnion(ownerT)]; td != nil {
 			c.ensureTypePopulated(td)
 			if ms := c.findMethod(td, k, "method"); ms != nil {
 				ps, rt := c.resolveMethodSlotSig(*ms)
-				sig := formatFnSigType(ps, rt)
+				sig := types.FormatFnSigType(ps, rt)
 				if ms.Optional {
-					return addUndefinedUnion(sig)
+					return types.AddUndefinedUnion(sig)
 				}
 				return sig
 			}
@@ -5683,7 +5478,7 @@ func (c *hirCompiler) lowerObjectLiteral(node *ast.Node, expectedType string, sc
 		switch p.Kind {
 		case ast.KindPropertyAssignment:
 			pa := p.AsPropertyAssignment()
-			k, ok := safePropNameText(pa.Name())
+			k, ok := schema.SafePropNameText(pa.Name())
 			if !ok {
 				if k != "__proto__" {
 					c.addError("r01-forbid-computed-prop", "r01-input-boundary", "semantic",
@@ -5707,23 +5502,23 @@ func (c *hirCompiler) lowerObjectLiteral(node *ast.Node, expectedType string, sc
 				// For fresh unaliased object literals targeting a union field (e.g. optional `b?: f32` -> `f32|undefined`
 				// or nullable `next: Node | null`), preserve the contextual slot union type once validated so
 				// downstream `checkMutableSlotInvariant` does not spuriously reject the fresh literal.
-				if !hadErr && val.Type != "unknown" && len(splitUnionTopLevel(fType)) > 1 {
+				if !hadErr && val.Type != "unknown" && len(types.SplitUnionTopLevel(fType)) > 1 {
 					recordedT = fType
 				}
 			}
 			setField(k, recordedT)
 			explicitKeys[k] = true
-			props = append(props, tsfgHirObjProp{Key: k, Value: val})
+			props = append(props, schema.ObjProp{Key: k, Value: val})
 		case ast.KindShorthandPropertyAssignment:
 			spa := p.AsShorthandPropertyAssignment()
-			k, ok := safePropNameText(spa.Name())
+			k, ok := schema.SafePropNameText(spa.Name())
 			if !ok {
 				continue
 			}
 			// Use GetShorthandAssignmentValueSymbol so `{ x }` resolves to the lexical variable `x`
 			// instead of the object property symbol (fixing outer-variable closure capture!).
 			valSym := c.resolveSymbol(c.check.GetShorthandAssignmentValueSymbol(p))
-			val := c.lowerIdentifierWithSym(valSym, k, spa.Name(), scope, nodeHirSpan(sf, p))
+			val := c.lowerIdentifierWithSym(valSym, k, spa.Name(), scope, schema.NodeSpan(sf, p))
 			recordedT := val.Type
 			fType := resolvePropCtxType(propCtxExp, k)
 			if fType == "" && multiUnionFieldHint != nil {
@@ -5736,25 +5531,25 @@ func (c *hirCompiler) lowerObjectLiteral(node *ast.Node, expectedType string, sc
 				for _, d := range captured {
 					c.appendDiag(d)
 				}
-				if !hadErr && val.Type != "unknown" && len(splitUnionTopLevel(fType)) > 1 {
+				if !hadErr && val.Type != "unknown" && len(types.SplitUnionTopLevel(fType)) > 1 {
 					recordedT = fType
 				}
 			}
 			setField(k, recordedT)
 			explicitKeys[k] = true
-			props = append(props, tsfgHirObjProp{Key: k, Value: val})
+			props = append(props, schema.ObjProp{Key: k, Value: val})
 		case ast.KindSpreadAssignment:
 			hasSpread = true
 			sa := p.AsSpreadAssignment()
 			val := c.lowerExpr(sa.Expression, "", scope)
 			// Reject spreading non-object/builtin/container/primitive values (`{ ...arr }`, `{ ...map }`, `{ ...123 }`, `{ ...str }`).
-			spreadNonNull := removeNullishUnion(val.Type)
+			spreadNonNull := types.RemoveNullishUnion(val.Type)
 			if spreadNonNull != "" && spreadNonNull != "never" {
-				for _, arm := range splitUnionTopLevel(spreadNonNull) {
+				for _, arm := range types.SplitUnionTopLevel(spreadNonNull) {
 					if arm == "" || arm == "never" || arm == "null" || arm == "undefined" {
 						continue
 					}
-					if spanTypeHasAny(arm) {
+					if types.SpanTypeHasAny(arm) {
 						c.addError("r01-span-escape", "r01-spans", "types",
 							fmt.Sprintf("cannot spread non-escaping borrow view '%s' into an object literal", arm), sf, p)
 						continue
@@ -5762,7 +5557,7 @@ func (c *hirCompiler) lowerObjectLiteral(node *ast.Node, expectedType string, sc
 					if c.typeByID[arm] != nil {
 						continue
 					}
-					if _, _, isRec := parseTwoGenericTypeArgs(arm, "Record"); isRec {
+					if _, _, isRec := types.ParseTwoGenericArgs(arm, "Record"); isRec {
 						continue
 					}
 					c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
@@ -5778,7 +5573,7 @@ func (c *hirCompiler) lowerObjectLiteral(node *ast.Node, expectedType string, sc
 			for _, sfField := range c.collectSpreadProps(val.Type) {
 				setField(sfField.Name, sfField.Type)
 			}
-			props = append(props, tsfgHirObjProp{Spread: true, Value: val})
+			props = append(props, schema.ObjProp{Spread: true, Value: val})
 		case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor:
 			c.addError("r01-unsupported-obj-method", "r01-expressions", "lowering",
 				"object literal methods and accessors are not supported in tsfg; declare a class instead", sf, p)
@@ -5790,13 +5585,13 @@ func (c *hirCompiler) lowerObjectLiteral(node *ast.Node, expectedType string, sc
 	// Resolve nominal or synthesized struct_lit type preserving exact fixed-width field scalars
 	// (including open Record<K, V> spreads & non-nullish union targets so caller checkScalarCompat validates the actual literal!).
 	objType := expectedType
-	_, _, isRecordExp := parseTwoGenericTypeArgs(removeNullishUnion(objType), "Record")
+	_, _, isRecordExp := types.ParseTwoGenericArgs(types.RemoveNullishUnion(objType), "Record")
 	expHasMethodSlots := false
 	if expTD := c.typeByID[objType]; expTD != nil && len(expTD.Methods) > 0 {
 		expHasMethodSlots = true
 	}
-	_, isPromiseExp := extractPromiseElem(removeNullishUnion(objType))
-	isBuiltinExp := isKnownBuiltinContainer(removeNullishUnion(objType)) || isPromiseExp
+	_, isPromiseExp := types.ExtractPromiseElem(types.RemoveNullishUnion(objType))
+	isBuiltinExp := types.IsKnownBuiltinContainer(types.RemoveNullishUnion(objType)) || isPromiseExp
 	// Align fresh object literals targeting an interface or struct_lit layout (e.g. `interface O { a: i32; b?: i32; }`)
 	// with the target's exact field order and slot count so omitted optional fields initialize to `undefined`.
 	adoptTargetID := ""
@@ -5817,7 +5612,7 @@ func (c *hirCompiler) lowerObjectLiteral(node *ast.Node, expectedType string, sc
 			allLitInExp := allReqPresent
 			if allLitInExp {
 				for k := range explicitKeys {
-					if findFieldIndex(expTD, k) < 0 {
+					if schema.FindFieldIndex(expTD, k) < 0 {
 						allLitInExp = false
 						break
 					}
@@ -5829,7 +5624,7 @@ func (c *hirCompiler) lowerObjectLiteral(node *ast.Node, expectedType string, sc
 		}
 	}
 	if len(spreadRecordVals) > 0 {
-		rvUnion := canonicalUnion(spreadRecordVals)
+		rvUnion := types.CanonicalUnion(spreadRecordVals)
 		spreadRecType := "Record<string," + rvUnion + ">"
 		if len(fieldOrder) == 0 {
 			objType = spreadRecType
@@ -5837,12 +5632,12 @@ func (c *hirCompiler) lowerObjectLiteral(node *ast.Node, expectedType string, sc
 			// Widen any key that can be overwritten by a later open Record spread
 			for _, k := range fieldOrder {
 				if !explicitKeys[k] {
-					fieldMap[k] = canonicalUnion([]string{fieldMap[k], rvUnion})
+					fieldMap[k] = types.CanonicalUnion([]string{fieldMap[k], rvUnion})
 				}
 			}
 			if expectedType != "" {
-				expClean := removeNullishUnion(expectedType)
-				if _, _, isRec := parseTwoGenericTypeArgs(expClean, "Record"); isRec || len(splitUnionTopLevel(expectedType)) > 1 {
+				expClean := types.RemoveNullishUnion(expectedType)
+				if _, _, isRec := types.ParseTwoGenericArgs(expClean, "Record"); isRec || len(types.SplitUnionTopLevel(expectedType)) > 1 {
 					c.checkScalarCompat(expectedType, spreadRecType, sf, node)
 				} else if expTD := c.typeByID[expClean]; expTD != nil {
 					c.ensureTypePopulated(expTD)
@@ -5853,21 +5648,21 @@ func (c *hirCompiler) lowerObjectLiteral(node *ast.Node, expectedType string, sc
 					}
 				}
 			}
-			fields := make([]tsfgHirField, len(fieldOrder))
+			fields := make([]schema.Field, len(fieldOrder))
 			for i, k := range fieldOrder {
-				fields[i] = tsfgHirField{Name: k, Type: fieldMap[k]}
+				fields[i] = schema.Field{Name: k, Type: fieldMap[k]}
 			}
 			objType = c.internStructLitWithOpenVal(fields, nil, rvUnion)
 		}
 	} else if adoptTargetID != "" {
 		objType = adoptTargetID
-	} else if objType == "" || strings.HasPrefix(objType, "iface:") || isNullishUnion(objType) || isMultiUnionExp || hasSpread || isRecordExp || isBuiltinExp || expHasMethodSlots {
-		if _, recV, isRec := parseTwoGenericTypeArgs(removeNullishUnion(expectedType), "Record"); isRec && recV == "unknown" && !hasSpread {
+	} else if objType == "" || strings.HasPrefix(objType, "iface:") || types.IsNullishUnion(objType) || isMultiUnionExp || hasSpread || isRecordExp || isBuiltinExp || expHasMethodSlots {
+		if _, recV, isRec := types.ParseTwoGenericArgs(types.RemoveNullishUnion(expectedType), "Record"); isRec && recV == "unknown" && !hasSpread {
 			objType = "Record<string,unknown>"
 		} else if len(fieldOrder) > 0 {
-			fields := make([]tsfgHirField, len(fieldOrder))
+			fields := make([]schema.Field, len(fieldOrder))
 			for i, k := range fieldOrder {
-				fields[i] = tsfgHirField{Name: k, Type: fieldMap[k]}
+				fields[i] = schema.Field{Name: k, Type: fieldMap[k]}
 			}
 			objType = c.internStructLit(fields)
 		} else if hasSpread {
@@ -5877,28 +5672,28 @@ func (c *hirCompiler) lowerObjectLiteral(node *ast.Node, expectedType string, sc
 			objType = c.resolveCheckerType(ct, scope.fn.checkerSubst, 0)
 		}
 	}
-	return &tsfgHirExpr{Kind: "object_lit", Type: objType, Props: props, Span: sp}
+	return &schema.Expr{Kind: "object_lit", Type: objType, Props: props, Span: sp}
 }
 
-func (c *hirCompiler) lowerDestructuringAssign(lhsNode, rhsNode *ast.Node, scope *hirScope, sp tsfgHirSpan) *tsfgHirExpr {
+func (c *hirCompiler) lowerDestructuringAssign(lhsNode, rhsNode *ast.Node, scope *hirScope, sp schema.Span) *schema.Expr {
 	fb := scope.fn
 	rhs := c.lowerExpr(rhsNode, "", scope)
 	tmpSrc := fb.allocTemp("dsrc", rhs.Type, sp)
-	srcLocal := &tsfgHirExpr{Kind: "local", Type: rhs.Type, Name: tmpSrc, Span: sp}
-	steps := []*tsfgHirExpr{
+	srcLocal := &schema.Expr{Kind: "local", Type: rhs.Type, Name: tmpSrc, Span: sp}
+	steps := []*schema.Expr{
 		{Kind: "assign", Type: rhs.Type, Op: "=", Left: srcLocal, Right: rhs, Span: sp},
 	}
 	steps = append(steps, c.lowerDestructuringAssignFromExpr(lhsNode, srcLocal, rhs.Type, scope, sp)...)
 	steps = append(steps, srcLocal)
-	return &tsfgHirExpr{Kind: "seq", Type: rhs.Type, Args: steps, Span: sp}
+	return &schema.Expr{Kind: "seq", Type: rhs.Type, Args: steps, Span: sp}
 }
 
-func (c *hirCompiler) lowerDestructuringAssignFromExpr(lhsNode *ast.Node, srcExpr *tsfgHirExpr, srcType string, scope *hirScope, sp tsfgHirSpan) []*tsfgHirExpr {
+func (c *hirCompiler) lowerDestructuringAssignFromExpr(lhsNode *ast.Node, srcExpr *schema.Expr, srcType string, scope *hirScope, sp schema.Span) []*schema.Expr {
 	fb := scope.fn
 	sf := fb.file
-	var steps []*tsfgHirExpr
-	var assignTarget func(target *ast.Node, val *tsfgHirExpr, valType string)
-	assignTarget = func(target *ast.Node, val *tsfgHirExpr, valType string) {
+	var steps []*schema.Expr
+	var assignTarget func(target *ast.Node, val *schema.Expr, valType string)
+	assignTarget = func(target *ast.Node, val *schema.Expr, valType string) {
 		if target == nil || target.Kind == ast.KindOmittedExpression {
 			return
 		}
@@ -5912,16 +5707,16 @@ func (c *hirCompiler) lowerDestructuringAssignFromExpr(lhsNode *ast.Node, srcExp
 		}
 		if target.Kind == ast.KindBinaryExpression && target.AsBinaryExpression().OperatorToken.Kind == ast.KindEqualsToken {
 			be := target.AsBinaryExpression()
-			val = c.lowerDefaultOnUndefined(fb, val, valType, be.Right, scope, sf, nodeHirSpan(sf, target))
+			val = c.lowerDefaultOnUndefined(fb, val, valType, be.Right, scope, sf, schema.NodeSpan(sf, target))
 			valType = val.Type
 			target = be.Left
 		}
 		switch target.Kind {
 		case ast.KindArrayLiteralExpression:
 			al := target.AsArrayLiteralExpression()
-			nestedTmp := fb.allocTemp("darr", valType, nodeHirSpan(sf, target))
-			nestedLocal := &tsfgHirExpr{Kind: "local", Type: valType, Name: nestedTmp, Span: nodeHirSpan(sf, target)}
-			steps = append(steps, &tsfgHirExpr{Kind: "assign", Type: valType, Op: "=", Left: nestedLocal, Right: val, Span: nodeHirSpan(sf, target)})
+			nestedTmp := fb.allocTemp("darr", valType, schema.NodeSpan(sf, target))
+			nestedLocal := &schema.Expr{Kind: "local", Type: valType, Name: nestedTmp, Span: schema.NodeSpan(sf, target)}
+			steps = append(steps, &schema.Expr{Kind: "assign", Type: valType, Op: "=", Left: nestedLocal, Right: val, Span: schema.NodeSpan(sf, target)})
 			for i, el := range al.Elements.Nodes {
 				if el.Kind == ast.KindOmittedExpression {
 					continue
@@ -5930,10 +5725,10 @@ func (c *hirCompiler) lowerDestructuringAssignFromExpr(lhsNode *ast.Node, srcExp
 					se := el.AsSpreadElement()
 					restT := resolveArrayRestSliceType(valType, i)
 					fb.effects["alloc"] = true
-					sliceExpr := &tsfgHirExpr{
+					sliceExpr := &schema.Expr{
 						Kind: "arr_op", Op: "slice", Type: restT, Receiver: nestedLocal,
-						Args: []*tsfgHirExpr{{Kind: "int_lit", Type: "i32", IntVal: strconv.Itoa(i), Span: nodeHirSpan(sf, el)}},
-						Span: nodeHirSpan(sf, el),
+						Args: []*schema.Expr{{Kind: "int_lit", Type: "i32", IntVal: strconv.Itoa(i), Span: schema.NodeSpan(sf, el)}},
+						Span: schema.NodeSpan(sf, el),
 					}
 					assignTarget(se.Expression, sliceExpr, restT)
 					continue
@@ -5944,14 +5739,14 @@ func (c *hirCompiler) lowerDestructuringAssignFromExpr(lhsNode *ast.Node, srcExp
 					unwrappedEl = unwrappedEl.AsParenthesizedExpression().Expression
 				}
 				hasDefault := unwrappedEl.Kind == ast.KindBinaryExpression && unwrappedEl.AsBinaryExpression().OperatorToken.Kind == ast.KindEqualsToken
-				elemExpr, elemT := c.lowerBoundedArrayDestrElem(nestedLocal, valType, i, elT, hasDefault, nodeHirSpan(sf, el))
+				elemExpr, elemT := c.lowerBoundedArrayDestrElem(nestedLocal, valType, i, elT, hasDefault, schema.NodeSpan(sf, el))
 				assignTarget(el, elemExpr, elemT)
 			}
 		case ast.KindObjectLiteralExpression:
 			ol := target.AsObjectLiteralExpression()
-			nestedTmp := fb.allocTemp("dobj", valType, nodeHirSpan(sf, target))
-			nestedLocal := &tsfgHirExpr{Kind: "local", Type: valType, Name: nestedTmp, Span: nodeHirSpan(sf, target)}
-			steps = append(steps, &tsfgHirExpr{Kind: "assign", Type: valType, Op: "=", Left: nestedLocal, Right: val, Span: nodeHirSpan(sf, target)})
+			nestedTmp := fb.allocTemp("dobj", valType, schema.NodeSpan(sf, target))
+			nestedLocal := &schema.Expr{Kind: "local", Type: valType, Name: nestedTmp, Span: schema.NodeSpan(sf, target)}
+			steps = append(steps, &schema.Expr{Kind: "assign", Type: valType, Op: "=", Left: nestedLocal, Right: val, Span: schema.NodeSpan(sf, target)})
 			for _, prop := range ol.Properties.Nodes {
 				switch prop.Kind {
 				case ast.KindSpreadAssignment:
@@ -5959,7 +5754,7 @@ func (c *hirCompiler) lowerDestructuringAssignFromExpr(lhsNode *ast.Node, srcExp
 						"rest elements (...rest) in destructuring assignment are not supported in tsfg", sf, prop)
 				case ast.KindShorthandPropertyAssignment:
 					spa := prop.AsShorthandPropertyAssignment()
-					key, ok := safePropNameText(spa.Name())
+					key, ok := schema.SafePropNameText(spa.Name())
 					if !ok {
 						continue
 					}
@@ -5968,13 +5763,13 @@ func (c *hirCompiler) lowerDestructuringAssignFromExpr(lhsNode *ast.Node, srcExp
 						continue
 					}
 					if spa.ObjectAssignmentInitializer != nil {
-						propExpr = c.lowerDefaultOnUndefined(fb, propExpr, fT, spa.ObjectAssignmentInitializer, scope, sf, nodeHirSpan(sf, prop))
+						propExpr = c.lowerDefaultOnUndefined(fb, propExpr, fT, spa.ObjectAssignmentInitializer, scope, sf, schema.NodeSpan(sf, prop))
 						fT = propExpr.Type
 					}
 					assignTarget(spa.Name(), propExpr, fT)
 				case ast.KindPropertyAssignment:
 					pa := prop.AsPropertyAssignment()
-					key, ok := safePropNameText(pa.Name())
+					key, ok := schema.SafePropNameText(pa.Name())
 					if !ok {
 						continue
 					}
@@ -5992,11 +5787,11 @@ func (c *hirCompiler) lowerDestructuringAssignFromExpr(lhsNode *ast.Node, srcExp
 				if td := c.typeByID[fb.ownerClass]; td != nil && td.BaseClass != "" {
 					if baseTD := c.typeByID[td.BaseClass]; baseTD != nil {
 						c.ensureTypePopulated(baseTD)
-						var recvExpr *tsfgHirExpr
+						var recvExpr *schema.Expr
 						if b, defScope := scope.lookup(nil, "this"); b != nil && defScope.fn != fb {
 							recvExpr = c.captureBinding(nil, b, defScope, fb, sp)
 						} else {
-							recvExpr = &tsfgHirExpr{Kind: "this", Type: fb.ownerClass, Span: sp}
+							recvExpr = &schema.Expr{Kind: "this", Type: fb.ownerClass, Span: sp}
 						}
 						if setter := c.findMethod(baseTD, prop, "setter"); setter != nil {
 							paramT := ""
@@ -6015,17 +5810,17 @@ func (c *hirCompiler) lowerDestructuringAssignFromExpr(lhsNode *ast.Node, srcExp
 									fb.effects["host_call"] = true
 								}
 							}
-							steps = append(steps, &tsfgHirExpr{
+							steps = append(steps, &schema.Expr{
 								Kind: "super_method", Type: "void", Name: prop, Target: setter.FunctionID,
-								OwnerType: baseTD.ID, Receiver: recvExpr, Args: []*tsfgHirExpr{val}, Span: nodeHirSpan(sf, target),
+								OwnerType: baseTD.ID, Receiver: recvExpr, Args: []*schema.Expr{val}, Span: schema.NodeSpan(sf, target),
 							})
 							return
 						}
 						fType, fIdx := c.resolveMemberField(baseTD.ID, prop)
 						c.checkScalarCompat(fType, valType, sf, target)
-						steps = append(steps, &tsfgHirExpr{
+						steps = append(steps, &schema.Expr{
 							Kind: "prop_set", Type: fType, Op: "=", Name: prop, OwnerType: baseTD.ID,
-							FieldIndex: fIdx, Receiver: recvExpr, Right: val, Span: nodeHirSpan(sf, target),
+							FieldIndex: fIdx, Receiver: recvExpr, Right: val, Span: schema.NodeSpan(sf, target),
 						})
 						return
 					}
@@ -6054,9 +5849,9 @@ func (c *hirCompiler) lowerDestructuringAssignFromExpr(lhsNode *ast.Node, srcExp
 							fb.effects["host_call"] = true
 						}
 					}
-					steps = append(steps, &tsfgHirExpr{
+					steps = append(steps, &schema.Expr{
 						Kind: "call", Type: "void", Name: prop, Target: setterID,
-						Args: []*tsfgHirExpr{val}, Span: nodeHirSpan(sf, target),
+						Args: []*schema.Expr{val}, Span: schema.NodeSpan(sf, target),
 					})
 					return
 				}
@@ -6080,15 +5875,15 @@ func (c *hirCompiler) lowerDestructuringAssignFromExpr(lhsNode *ast.Node, srcExp
 								fb.effects["host_call"] = true
 							}
 						}
-						steps = append(steps, &tsfgHirExpr{
+						steps = append(steps, &schema.Expr{
 							Kind: "method_call", Type: "void", Name: prop, Target: setter.FunctionID,
 							OwnerType: td.ID, VtableSlot: setter.VtableSlot, Receiver: recv,
-							Args: []*tsfgHirExpr{val}, Span: nodeHirSpan(sf, target),
+							Args: []*schema.Expr{val}, Span: schema.NodeSpan(sf, target),
 						})
 						return
 					}
 				}
-				if unionParts := splitUnionTopLevel(removeNullishUnion(recvType)); len(unionParts) > 1 {
+				if unionParts := types.SplitUnionTopLevel(types.RemoveNullishUnion(recvType)); len(unionParts) > 1 {
 					for _, arm := range unionParts {
 						armT := ""
 						if armTD := c.typeByID[arm]; armTD != nil {
@@ -6113,36 +5908,36 @@ func (c *hirCompiler) lowerDestructuringAssignFromExpr(lhsNode *ast.Node, srcExp
 						c.checkScalarCompat(armT, valType, sf, target)
 					}
 					fType, _ := c.resolveMemberField(recvType, prop)
-					steps = append(steps, &tsfgHirExpr{
+					steps = append(steps, &schema.Expr{
 						Kind: "prop_set", Type: fType, Op: "=", Name: prop, OwnerType: recvType,
-						FieldIndex: -1, Receiver: recv, Right: val, Span: nodeHirSpan(sf, target),
+						FieldIndex: -1, Receiver: recv, Right: val, Span: schema.NodeSpan(sf, target),
 					})
 					return
 				}
 				fType, fIdx := c.resolveMemberField(recvType, prop)
 				c.checkScalarCompat(fType, valType, sf, target)
-				steps = append(steps, &tsfgHirExpr{
+				steps = append(steps, &schema.Expr{
 					Kind: "prop_set", Type: fType, Op: "=", Name: prop, OwnerType: recvType,
-					FieldIndex: fIdx, Receiver: recv, Right: val, Span: nodeHirSpan(sf, target),
+					FieldIndex: fIdx, Receiver: recv, Right: val, Span: schema.NodeSpan(sf, target),
 				})
 				return
 			}
 			lhs := c.lowerAssignTargetExpr(target, scope)
 			c.recordWriteEffect(lhs, fb)
 			c.checkScalarCompat(lhs.Type, valType, sf, target)
-			steps = append(steps, &tsfgHirExpr{Kind: "assign", Type: lhs.Type, Op: "=", Left: lhs, Right: val, Span: nodeHirSpan(sf, target)})
+			steps = append(steps, &schema.Expr{Kind: "assign", Type: lhs.Type, Op: "=", Left: lhs, Right: val, Span: schema.NodeSpan(sf, target)})
 		default:
 			lhs := c.lowerAssignTargetExpr(target, scope)
 			c.recordWriteEffect(lhs, fb)
 			if lhs.Kind == "elem_get" {
 				c.validateElemWrite(lhs, "=", valType, false, false, sf, target, target)
-				steps = append(steps, &tsfgHirExpr{
+				steps = append(steps, &schema.Expr{
 					Kind: "elem_set", Type: lhs.Type, Op: "=", Receiver: lhs.Receiver,
-					Args: append(lhs.Args, val), Span: nodeHirSpan(sf, target),
+					Args: append(lhs.Args, val), Span: schema.NodeSpan(sf, target),
 				})
 			} else {
 				c.checkScalarCompat(lhs.Type, valType, sf, target)
-				steps = append(steps, &tsfgHirExpr{Kind: "assign", Type: lhs.Type, Op: "=", Left: lhs, Right: val, Span: nodeHirSpan(sf, target)})
+				steps = append(steps, &schema.Expr{Kind: "assign", Type: lhs.Type, Op: "=", Left: lhs, Right: val, Span: schema.NodeSpan(sf, target)})
 			}
 		}
 	}
@@ -6150,11 +5945,11 @@ func (c *hirCompiler) lowerDestructuringAssignFromExpr(lhsNode *ast.Node, srcExp
 	return steps
 }
 
-func (c *hirCompiler) lowerPropAccess(node *ast.Node, scope *hirScope, sp tsfgHirSpan) *tsfgHirExpr {
+func (c *hirCompiler) lowerPropAccess(node *ast.Node, scope *hirScope, sp schema.Span) *schema.Expr {
 	return c.lowerPropAccessWithRecv(node, scope, sp, nil, false)
 }
 
-func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, sp tsfgHirSpan, recvOverride *tsfgHirExpr, outerChainGuarded bool) *tsfgHirExpr {
+func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, sp schema.Span, recvOverride *schema.Expr, outerChainGuarded bool) *schema.Expr {
 	pa := node.AsPropertyAccessExpression()
 	fb := scope.fn
 	prop := c.propAccessMemberName(pa.Name())
@@ -6175,13 +5970,13 @@ func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, s
 					} else if getter.ReturnType != "" {
 						retT = getter.ReturnType
 					}
-					var recvExpr *tsfgHirExpr
+					var recvExpr *schema.Expr
 					if b, defScope := scope.lookup(nil, "this"); b != nil && defScope.fn != fb {
 						recvExpr = c.captureBinding(nil, b, defScope, fb, sp)
 					} else {
-						recvExpr = &tsfgHirExpr{Kind: "this", Type: fb.ownerClass, Span: sp}
+						recvExpr = &schema.Expr{Kind: "this", Type: fb.ownerClass, Span: sp}
 					}
-					return &tsfgHirExpr{
+					return &schema.Expr{
 						Kind: "super_method", Type: retT, Name: prop, Target: getter.FunctionID,
 						OwnerType: baseTD.ID, Receiver: recvExpr, Span: sp,
 					}
@@ -6205,14 +6000,14 @@ func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, s
 		case jsnum.Number:
 			fv := float64(v)
 			if float64(int64(fv)) == fv && fv >= -2147483648 && fv <= 2147483647 {
-				return &tsfgHirExpr{Kind: "int_lit", Type: "i32", IntVal: strconv.FormatInt(int64(fv), 10), Span: sp}
+				return &schema.Expr{Kind: "int_lit", Type: "i32", IntVal: strconv.FormatInt(int64(fv), 10), Span: sp}
 			}
-			return &tsfgHirExpr{Kind: "float_lit", Type: "f64", FloatVal: strconv.FormatFloat(fv, 'g', -1, 64), FloatBits: fmt.Sprintf("%016x", math.Float64bits(fv)), Span: sp}
+			return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: strconv.FormatFloat(fv, 'g', -1, 64), FloatBits: fmt.Sprintf("%016x", math.Float64bits(fv)), Span: sp}
 		case float64:
 			if float64(int64(v)) == v && v >= -2147483648 && v <= 2147483647 {
-				return &tsfgHirExpr{Kind: "int_lit", Type: "i32", IntVal: strconv.FormatInt(int64(v), 10), Span: sp}
+				return &schema.Expr{Kind: "int_lit", Type: "i32", IntVal: strconv.FormatInt(int64(v), 10), Span: sp}
 			}
-			return &tsfgHirExpr{Kind: "float_lit", Type: "f64", FloatVal: strconv.FormatFloat(v, 'g', -1, 64), FloatBits: fmt.Sprintf("%016x", math.Float64bits(v)), Span: sp}
+			return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: strconv.FormatFloat(v, 'g', -1, 64), FloatBits: fmt.Sprintf("%016x", math.Float64bits(v)), Span: sp}
 		}
 	}
 
@@ -6224,35 +6019,35 @@ func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, s
 			if baseName == "Math" {
 				switch prop {
 				case "PI":
-					return &tsfgHirExpr{Kind: "float_lit", Type: "f64", FloatVal: "3.141592653589793", FloatBits: "400921fb54442d18", Span: sp}
+					return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "3.141592653589793", FloatBits: "400921fb54442d18", Span: sp}
 				case "E":
-					return &tsfgHirExpr{Kind: "float_lit", Type: "f64", FloatVal: "2.718281828459045", FloatBits: "4005bf0a8b145769", Span: sp}
+					return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "2.718281828459045", FloatBits: "4005bf0a8b145769", Span: sp}
 				case "SQRT2":
-					return &tsfgHirExpr{Kind: "float_lit", Type: "f64", FloatVal: "1.4142135623730951", FloatBits: "3ff6a09e667f3bcc", Span: sp}
+					return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "1.4142135623730951", FloatBits: "3ff6a09e667f3bcc", Span: sp}
 				case "LN2":
-					return &tsfgHirExpr{Kind: "float_lit", Type: "f64", FloatVal: "0.6931471805599453", FloatBits: "3fe62e42fefa39ef", Span: sp}
+					return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "0.6931471805599453", FloatBits: "3fe62e42fefa39ef", Span: sp}
 				case "LN10":
-					return &tsfgHirExpr{Kind: "float_lit", Type: "f64", FloatVal: "2.302585092994046", FloatBits: "40026bb1bbb55516", Span: sp}
+					return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "2.302585092994046", FloatBits: "40026bb1bbb55516", Span: sp}
 				}
 			}
 			if baseName == "Number" {
 				switch prop {
 				case "NaN":
-					return &tsfgHirExpr{Kind: "float_lit", Type: "f64", FloatVal: "NaN", FloatBits: "7ff8000000000000", Span: sp}
+					return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "NaN", FloatBits: "7ff8000000000000", Span: sp}
 				case "POSITIVE_INFINITY":
-					return &tsfgHirExpr{Kind: "float_lit", Type: "f64", FloatVal: "Infinity", FloatBits: "7ff0000000000000", Span: sp}
+					return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "Infinity", FloatBits: "7ff0000000000000", Span: sp}
 				case "NEGATIVE_INFINITY":
-					return &tsfgHirExpr{Kind: "float_lit", Type: "f64", FloatVal: "-Infinity", FloatBits: "fff0000000000000", Span: sp}
+					return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "-Infinity", FloatBits: "fff0000000000000", Span: sp}
 				case "MAX_SAFE_INTEGER":
-					return &tsfgHirExpr{Kind: "float_lit", Type: "f64", FloatVal: "9007199254740991", FloatBits: "433fffffffffffff", Span: sp}
+					return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "9007199254740991", FloatBits: "433fffffffffffff", Span: sp}
 				case "MIN_SAFE_INTEGER":
-					return &tsfgHirExpr{Kind: "float_lit", Type: "f64", FloatVal: "-9007199254740991", FloatBits: "c33fffffffffffff", Span: sp}
+					return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "-9007199254740991", FloatBits: "c33fffffffffffff", Span: sp}
 				}
 			}
 			if baseName == "Math" || baseName == "Number" || baseName == "console" {
 				c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
 					fmt.Sprintf("prelude intrinsic '%s.%s' must be called directly, not passed as a first-class value", baseName, prop), fb.file, node)
-				return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+				return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 			}
 		}
 	}
@@ -6283,72 +6078,72 @@ func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, s
 		}
 		optStatic := pa.QuestionDotToken != nil || ast.IsOptionalChain(node)
 		if optStatic {
-			retT = addUndefinedUnion(retT)
+			retT = types.AddUndefinedUnion(retT)
 		} else {
 			retT = c.narrowNullishByCFA(node, retT)
 		}
-		return &tsfgHirExpr{Kind: "call", Type: retT, Name: prop, Target: getterID, Optional: optStatic, Span: sp}
+		return &schema.Expr{Kind: "call", Type: retT, Name: prop, Target: getterID, Optional: optStatic, Span: sp}
 	}
 	if node != nil && c.resolveStaticClassAliasSym(node, 0) != nil {
 		c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
 			fmt.Sprintf("class constructor '%s' cannot be used as a runtime first-class value; construct directly with 'new' or access static members", prop), fb.file, node)
-		return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+		return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 	}
 	if sym != nil {
 		if g, ok := c.globalDecls[sym]; ok {
-			if decl := c.globalDeclByID[g.ID]; decl != nil && decl.Kind == ast.KindPropertyDeclaration && hasStaticModifier(decl) && c.resolveStaticClassAliasSym(pa.Expression, 0) == nil {
+			if decl := c.globalDeclByID[g.ID]; decl != nil && decl.Kind == ast.KindPropertyDeclaration && schema.HasStaticModifier(decl) && c.resolveStaticClassAliasSym(pa.Expression, 0) == nil {
 				c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
 					fmt.Sprintf("dynamic static field access '.%s' on non-constant class expression is unsupported", prop), fb.file, node)
-				return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+				return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 			}
 			gType := c.ensureGlobalType(g)
 			fb.effects["read:"+g.Name] = true
 			if c.isManagedRefType(gType) {
 				fb.effects["managed_ref"] = true
 			}
-			return &tsfgHirExpr{Kind: "global", Type: gType, Name: g.Name, Target: g.ID, Span: sp}
+			return &schema.Expr{Kind: "global", Type: gType, Name: g.Name, Target: g.ID, Span: sp}
 		}
 		if fnDecl, ok := c.funcDecls[sym]; ok {
 			if fd := fnDecl.AsFunctionDeclaration(); fd.TypeParameters != nil && len(fd.TypeParameters.Nodes) > 0 {
 				c.addError("r01-unsupported-method-tearoff", "r01-expressions", "lowering",
 					fmt.Sprintf("generic function '%s' cannot be detached as an uninstantiated first-class value; wrap in an arrow function", prop), fb.file, node)
-				return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+				return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 			}
 		}
 		if hf, ok := c.fnBySym[sym]; ok {
 			c.ensureFunctionReturnType(hf)
 			fb.directCalls[hf.ID] = true
 			fb.effects["managed_ref"] = true
-			return &tsfgHirExpr{Kind: "fn_ref", Type: fnSignatureType(hf), Name: hf.Name, Target: hf.ID, Span: sp}
+			return &schema.Expr{Kind: "fn_ref", Type: fnSignatureType(hf), Name: hf.Name, Target: hf.ID, Span: sp}
 		}
 		if ambDecl, ok := c.ambientFuncDecls[sym]; ok {
 			if fd := ambDecl.AsFunctionDeclaration(); fd.TypeParameters != nil && len(fd.TypeParameters.Nodes) > 0 {
 				c.addError("r01-unsupported-method-tearoff", "r01-expressions", "lowering",
 					fmt.Sprintf("generic function '%s' cannot be detached as an uninstantiated first-class value; wrap in an arrow function", prop), fb.file, node)
-				return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+				return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 			}
 			sigT, ambName, ambID := c.ambientFuncSignature(ambDecl)
 			fb.effects["host_call"] = true
 			fb.effects["managed_ref"] = true
-			return &tsfgHirExpr{Kind: "fn_ref", Type: sigT, Name: ambName, Target: ambID, Span: sp}
+			return &schema.Expr{Kind: "fn_ref", Type: sigT, Name: ambName, Target: ambID, Span: sp}
 		}
-		if sym.ValueDeclaration != nil && sym.ValueDeclaration.Kind == ast.KindMethodDeclaration && hasStaticModifier(sym.ValueDeclaration) {
+		if sym.ValueDeclaration != nil && sym.ValueDeclaration.Kind == ast.KindMethodDeclaration && schema.HasStaticModifier(sym.ValueDeclaration) {
 			if md := sym.ValueDeclaration.AsMethodDeclaration(); md.TypeParameters != nil && len(md.TypeParameters.Nodes) > 0 {
 				c.addError("r01-unsupported-method-tearoff", "r01-expressions", "lowering",
 					fmt.Sprintf("generic static method '%s' cannot be detached as an uninstantiated first-class value; wrap in an arrow function", prop), fb.file, node)
-				return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+				return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 			}
 		}
 	}
 	// Static class method reference (`Counter.check`, `(Counter).check`, `const C = Counter; C.check`, `Sub.baseStatic`, `GenBox.make`) -> first-class `fn_ref`
-	emitStaticFnRef := func(sFn *tsfgHirFunction, sSlot *tsfgHirMethodSlot) *tsfgHirExpr {
+	emitStaticFnRef := func(sFn *schema.Function, sSlot *schema.MethodSlot) *schema.Expr {
 		targetID, fnName, sigT := "", prop, ""
 		if sFn != nil {
 			c.ensureFunctionReturnType(sFn)
 			targetID, fnName, sigT = sFn.ID, sFn.Name, fnSignatureType(sFn)
 		} else if sSlot != nil {
 			targetID, fnName = sSlot.FunctionID, sSlot.Name
-			sigT = formatFnSigType(sSlot.ParamTypes, sSlot.ReturnType)
+			sigT = types.FormatFnSigType(sSlot.ParamTypes, sSlot.ReturnType)
 		}
 		if targetID != "" {
 			fb.directCalls[targetID] = true
@@ -6356,11 +6151,11 @@ func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, s
 				fb.effects["host_call"] = true
 			}
 			fb.effects["managed_ref"] = true
-			return &tsfgHirExpr{Kind: "fn_ref", Type: sigT, Name: fnName, Target: targetID, Span: sp}
+			return &schema.Expr{Kind: "fn_ref", Type: sigT, Name: fnName, Target: targetID, Span: sp}
 		}
 		return nil
 	}
-	tryStaticOwnerSym := func(ownerSym *ast.Symbol) *tsfgHirExpr {
+	tryStaticOwnerSym := func(ownerSym *ast.Symbol) *schema.Expr {
 		if ownerSym == nil {
 			return nil
 		}
@@ -6385,15 +6180,15 @@ func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, s
 			return res
 		}
 	}
-	if sym != nil && sym.ValueDeclaration != nil && sym.ValueDeclaration.Kind == ast.KindMethodDeclaration && hasStaticModifier(sym.ValueDeclaration) {
+	if sym != nil && sym.ValueDeclaration != nil && sym.ValueDeclaration.Kind == ast.KindMethodDeclaration && schema.HasStaticModifier(sym.ValueDeclaration) {
 		c.addError("r01-unsupported-method-tearoff", "r01-expressions", "lowering",
 			fmt.Sprintf("static method '%s' cannot be detached from a dynamic or non-constant class expression; reference the class directly or wrap in an arrow function", prop), fb.file, node)
-		return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+		return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 	}
 
 	}
 
-	var recv *tsfgHirExpr
+	var recv *schema.Expr
 	if recvOverride != nil {
 		recv = recvOverride
 	} else {
@@ -6402,28 +6197,28 @@ func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, s
 	optional := !outerChainGuarded && (pa.QuestionDotToken != nil || ast.IsOptionalChain(node))
 	baseType := recv.Type
 	if optional {
-		baseType = removeNullishUnion(baseType)
+		baseType = types.RemoveNullishUnion(baseType)
 	}
 	baseType = c.narrowUnionTypeByCFA(baseType, pa.Expression, fb.typeSubst, fb.checkerSubst)
 	if optional && (baseType == "" || baseType == "never" || baseType == "null" || baseType == "undefined") {
-		return &tsfgHirExpr{
+		return &schema.Expr{
 			Kind: "seq",
 			Type: "undefined",
-			Args: []*tsfgHirExpr{recv, {Kind: "undef", Type: "undefined", Span: sp}},
+			Args: []*schema.Expr{recv, {Kind: "undef", Type: "undefined", Span: sp}},
 			Span: sp,
 		}
 	}
 	if recvOverride == nil && c.symMayBeMutatedByInterveningCall(pa.Expression) {
-		if !optional && removeNullishUnion(recv.Type) != recv.Type {
+		if !optional && types.RemoveNullishUnion(recv.Type) != recv.Type {
 			c.addError("r01-d-scalar-type", "r01-conversions", "types",
 				fmt.Sprintf("cannot access property '%s' on nullable captured/global '%s' after an intervening call; re-check nullability or bind to a local const", prop, recv.Type), fb.file, node)
-		} else if uParts := splitUnionTopLevel(baseType); len(uParts) > 1 {
+		} else if uParts := types.SplitUnionTopLevel(baseType); len(uParts) > 1 {
 			missingOnArm := false
 			for _, p := range uParts {
 				if p == "null" || p == "undefined" {
 					continue
 				}
-				if _, _, okB := resolveBuiltinField(p, prop); okB {
+				if _, _, okB := compat.ResolveBuiltinField(p, prop); okB {
 					continue
 				}
 				if ft, _ := c.resolveMemberField(p, prop); ft != "" && ft != "unknown" {
@@ -6442,9 +6237,9 @@ func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, s
 				c.addError("r01-d-scalar-type", "r01-conversions", "types",
 					fmt.Sprintf("cannot rely on narrowed variant property '%s' of mutable captured/global union '%s' across an intervening call; re-check discriminant or bind to a local const", prop, baseType), fb.file, node)
 			}
-		} else if cleanBase := removeNullishUnion(baseType); cleanBase != "" {
+		} else if cleanBase := types.RemoveNullishUnion(baseType); cleanBase != "" {
 			hasOnBase := false
-			if _, _, okB := resolveBuiltinField(cleanBase, prop); okB {
+			if _, _, okB := compat.ResolveBuiltinField(cleanBase, prop); okB {
 				hasOnBase = true
 			} else if ft, fIdx := c.resolveMemberField(cleanBase, prop); (ft != "" && ft != "unknown") || fIdx >= 0 {
 				hasOnBase = true
@@ -6453,8 +6248,8 @@ func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, s
 				if c.findMethod(pTD, prop, "getter") != nil || c.findMethod(pTD, prop, "method") != nil || c.structLitOpenVal[pTD.ID] != "" {
 					hasOnBase = true
 				}
-			} else if isKnownBuiltinContainer(cleanBase) {
-				if _, _, okBM := resolveBuiltinMethod(cleanBase, prop); okBM {
+			} else if types.IsKnownBuiltinContainer(cleanBase) {
+				if _, _, okBM := compat.ResolveBuiltinMethod(cleanBase, prop); okBM {
 					hasOnBase = true
 				}
 			}
@@ -6471,47 +6266,47 @@ func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, s
 	// Builtin `.length`, `.byteLength`, `.size`, `.value` (UniformBuffer)
 	wrapOptType := func(t string) string {
 		if optional {
-			return addUndefinedUnion(t)
+			return types.AddUndefinedUnion(t)
 		}
 		return t
 	}
 	if prop == "length" {
 		allIdx, allStr := allArmsIndexableLength(baseType)
 		if allStr {
-			return &tsfgHirExpr{Kind: "str_op", Op: "length", Type: wrapOptType("i32"), Receiver: recv, Optional: optional, Span: sp}
+			return &schema.Expr{Kind: "str_op", Op: "length", Type: wrapOptType("i32"), Receiver: recv, Optional: optional, Span: sp}
 		}
 		if allIdx {
-			return &tsfgHirExpr{Kind: "arr_op", Op: "length", Type: wrapOptType("u32"), Receiver: recv, Optional: optional, Span: sp}
+			return &schema.Expr{Kind: "arr_op", Op: "length", Type: wrapOptType("u32"), Receiver: recv, Optional: optional, Span: sp}
 		}
 	}
 	if prop == "byteLength" && baseType == "StringView" {
-		return &tsfgHirExpr{Kind: "string_view", Op: "byte_length", Type: wrapOptType("u32"), Receiver: recv, Optional: optional, Span: sp}
+		return &schema.Expr{Kind: "string_view", Op: "byte_length", Type: wrapOptType("u32"), Receiver: recv, Optional: optional, Span: sp}
 	}
 	if prop == "size" {
-		if _, _, ok := parseTwoGenericTypeArgs(baseType, "Map"); ok {
-			return &tsfgHirExpr{Kind: "map_op", Op: "size", Type: wrapOptType("i32"), Receiver: recv, Optional: optional, Span: sp}
+		if _, _, ok := types.ParseTwoGenericArgs(baseType, "Map"); ok {
+			return &schema.Expr{Kind: "map_op", Op: "size", Type: wrapOptType("i32"), Receiver: recv, Optional: optional, Span: sp}
 		}
-		if _, _, ok := parseTwoGenericTypeArgs(baseType, "ReadonlyMap"); ok {
-			return &tsfgHirExpr{Kind: "map_op", Op: "size", Type: wrapOptType("i32"), Receiver: recv, Optional: optional, Span: sp}
+		if _, _, ok := types.ParseTwoGenericArgs(baseType, "ReadonlyMap"); ok {
+			return &schema.Expr{Kind: "map_op", Op: "size", Type: wrapOptType("i32"), Receiver: recv, Optional: optional, Span: sp}
 		}
-		if _, ok := parseGenericTypeArg(baseType, "Set"); ok {
-			return &tsfgHirExpr{Kind: "set_op", Op: "size", Type: wrapOptType("i32"), Receiver: recv, Optional: optional, Span: sp}
+		if _, ok := types.ParseGenericArg(baseType, "Set"); ok {
+			return &schema.Expr{Kind: "set_op", Op: "size", Type: wrapOptType("i32"), Receiver: recv, Optional: optional, Span: sp}
 		}
-		if _, ok := parseGenericTypeArg(baseType, "ReadonlySet"); ok {
-			return &tsfgHirExpr{Kind: "set_op", Op: "size", Type: wrapOptType("i32"), Receiver: recv, Optional: optional, Span: sp}
+		if _, ok := types.ParseGenericArg(baseType, "ReadonlySet"); ok {
+			return &schema.Expr{Kind: "set_op", Op: "size", Type: wrapOptType("i32"), Receiver: recv, Optional: optional, Span: sp}
 		}
 	}
 	if prop == "value" {
-		if elem, ok := parseGenericTypeArg(baseType, "UniformBuffer"); ok {
-			return &tsfgHirExpr{Kind: "prop_get", Type: wrapOptType(elem), Name: "value", OwnerType: baseType, FieldIndex: 0, Receiver: recv, Optional: optional, Span: sp}
+		if elem, ok := types.ParseGenericArg(baseType, "UniformBuffer"); ok {
+			return &schema.Expr{Kind: "prop_get", Type: wrapOptType(elem), Name: "value", OwnerType: baseType, FieldIndex: 0, Receiver: recv, Optional: optional, Span: sp}
 		}
 	}
-	if _, ok := parseGenericTypeArg(baseType, "Handle"); ok {
+	if _, ok := types.ParseGenericArg(baseType, "Handle"); ok {
 		if prop == "index" {
-			return &tsfgHirExpr{Kind: "prop_get", Type: wrapOptType("u32"), Name: "index", OwnerType: baseType, FieldIndex: 0, Receiver: recv, Optional: optional, Span: sp}
+			return &schema.Expr{Kind: "prop_get", Type: wrapOptType("u32"), Name: "index", OwnerType: baseType, FieldIndex: 0, Receiver: recv, Optional: optional, Span: sp}
 		}
 		if prop == "generation" {
-			return &tsfgHirExpr{Kind: "prop_get", Type: wrapOptType("u32"), Name: "generation", OwnerType: baseType, FieldIndex: 1, Receiver: recv, Optional: optional, Span: sp}
+			return &schema.Expr{Kind: "prop_get", Type: wrapOptType("u32"), Name: "generation", OwnerType: baseType, FieldIndex: 1, Receiver: recv, Optional: optional, Span: sp}
 		}
 	}
 
@@ -6536,21 +6331,21 @@ func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, s
 				retT = c.makeDeepReadonlyType(retT, 0)
 			}
 			if optional {
-				retT = addUndefinedUnion(retT)
+				retT = types.AddUndefinedUnion(retT)
 			} else {
 				retT = c.narrowNullishByCFA(node, retT)
 			}
-			return &tsfgHirExpr{
+			return &schema.Expr{
 				Kind: "method_call", Type: retT, Name: prop, Target: getter.FunctionID,
 				OwnerType: td.ID, VtableSlot: getter.VtableSlot, Receiver: recv, Optional: optional, Span: sp,
 			}
 		}
 		if c.checkWriteOnlySetterRead(td.ID, prop, fb.file, node) {
-			return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+			return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 		}
-	} else if parts := splitUnionTopLevel(baseType); len(parts) > 1 {
+	} else if parts := types.SplitUnionTopLevel(baseType); len(parts) > 1 {
 		if c.checkWriteOnlySetterRead(baseType, prop, fb.file, node) {
-			return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+			return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 		}
 		anyGetter := false
 		allValid := true
@@ -6592,13 +6387,13 @@ func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, s
 			}
 		}
 		if allValid && anyGetter && len(armTypes) > 0 {
-			retT := canonicalUnion(armTypes)
+			retT := types.CanonicalUnion(armTypes)
 			if optional {
-				retT = addUndefinedUnion(retT)
+				retT = types.AddUndefinedUnion(retT)
 			} else {
 				retT = c.narrowNullishByCFA(node, retT)
 			}
-			return &tsfgHirExpr{
+			return &schema.Expr{
 				Kind: "method_call", Type: retT, Name: prop, OwnerType: baseType,
 				Receiver: recv, Optional: optional, Span: sp,
 			}
@@ -6663,14 +6458,14 @@ func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, s
 			if optional {
 				kind = "opt_prop"
 			}
-			return &tsfgHirExpr{
-				Kind: kind, Type: addUndefinedUnion(formatFnSigType(ps, rt)), Name: prop, OwnerType: baseType, FieldIndex: -1,
+			return &schema.Expr{
+				Kind: kind, Type: types.AddUndefinedUnion(types.FormatFnSigType(ps, rt)), Name: prop, OwnerType: baseType, FieldIndex: -1,
 				Receiver: recv, Optional: optional, Span: sp,
 			}
 		}
 		isDetachedMethod := mSlot != nil
-		if !isDetachedMethod && findFieldIndex(td, prop) < 0 && sym != nil && sym.ValueDeclaration != nil {
-			if (sym.ValueDeclaration.Kind == ast.KindMethodDeclaration && !hasStaticModifier(sym.ValueDeclaration)) ||
+		if !isDetachedMethod && schema.FindFieldIndex(td, prop) < 0 && sym != nil && sym.ValueDeclaration != nil {
+			if (sym.ValueDeclaration.Kind == ast.KindMethodDeclaration && !schema.HasStaticModifier(sym.ValueDeclaration)) ||
 				sym.ValueDeclaration.Kind == ast.KindMethodSignature {
 				isDetachedMethod = true
 			}
@@ -6678,11 +6473,11 @@ func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, s
 		if isDetachedMethod {
 			c.addError("r01-unsupported-method-tearoff", "r01-expressions", "lowering",
 				fmt.Sprintf("instance method '%s.%s' cannot be detached as a first-class function value; wrap in an arrow function", td.Name, prop), fb.file, node)
-			return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+			return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 		}
-	} else if parts := splitUnionTopLevel(baseType); len(parts) > 1 {
+	} else if parts := types.SplitUnionTopLevel(baseType); len(parts) > 1 {
 		var armMethodTypes []string
-		var armGetterSlots []*tsfgHirMethodSlot
+		var armGetterSlots []*schema.MethodSlot
 		sawMethod := false
 		anyOptionalOrNullable := optional
 		allCallableOrNullish := true
@@ -6701,10 +6496,10 @@ func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, s
 						firstMethodOwner = pTD.Name
 					}
 					ps, rt := c.resolveMethodSlotSig(*ms)
-					sigT := formatFnSigType(ps, rt)
+					sigT := types.FormatFnSigType(ps, rt)
 					if ms.Optional {
 						anyOptionalOrNullable = true
-						sigT = addUndefinedUnion(sigT)
+						sigT = types.AddUndefinedUnion(sigT)
 					}
 					armMethodTypes = append(armMethodTypes, sigT)
 				} else if found, fType, _, getterSlot, arms, hasNonCallable, hasNullish, hasUnknown := c.resolveCallableMemberField(pTD, prop); found {
@@ -6727,11 +6522,11 @@ func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, s
 					anyOptionalOrNullable = true
 					armMethodTypes = append(armMethodTypes, "undefined")
 				}
-			} else if isKnownBuiltinContainer(p) {
-				if _, _, okBM := resolveBuiltinMethod(p, prop); okBM {
+			} else if types.IsKnownBuiltinContainer(p) {
+				if _, _, okBM := compat.ResolveBuiltinMethod(p, prop); okBM {
 					c.addError("r01-unsupported-method-tearoff", "r01-expressions", "lowering",
 						fmt.Sprintf("builtin method '%s.%s' cannot be detached as a first-class function value; wrap in an arrow function", p, prop), fb.file, node)
-					return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+					return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 				}
 				allCallableOrNullish = false
 			} else {
@@ -6752,27 +6547,27 @@ func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, s
 				if optional {
 					kind = "opt_prop"
 				}
-				return &tsfgHirExpr{
-					Kind: kind, Type: canonicalUnion(armMethodTypes), Name: prop, OwnerType: baseType, FieldIndex: -1,
+				return &schema.Expr{
+					Kind: kind, Type: types.CanonicalUnion(armMethodTypes), Name: prop, OwnerType: baseType, FieldIndex: -1,
 					Receiver: recv, Optional: optional, Span: sp,
 				}
 			}
 			c.addError("r01-unsupported-method-tearoff", "r01-expressions", "lowering",
 				fmt.Sprintf("instance method '%s.%s' cannot be detached as a first-class function value; wrap in an arrow function", firstMethodOwner, prop), fb.file, node)
-			return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+			return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 		}
-	} else if isKnownBuiltinContainer(baseType) {
-		if _, _, okBM := resolveBuiltinMethod(baseType, prop); okBM {
+	} else if types.IsKnownBuiltinContainer(baseType) {
+		if _, _, okBM := compat.ResolveBuiltinMethod(baseType, prop); okBM {
 			c.addError("r01-unsupported-method-tearoff", "r01-expressions", "lowering",
 				fmt.Sprintf("builtin method '%s.%s' cannot be detached as a first-class function value; wrap in an arrow function", baseType, prop), fb.file, node)
-			return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+			return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 		}
 	}
 
 	if baseType == "unknown" {
 		c.addError("r01-unknown-narrowing", "r01-types", "types",
 			fmt.Sprintf("cannot access property '%s' on unnarrowed 'unknown' value; narrow with 'instanceof' or 'typeof' first", prop), fb.file, node)
-		return &tsfgHirExpr{Kind: "undef", Type: "never", Span: sp}
+		return &schema.Expr{Kind: "undef", Type: "never", Span: sp}
 	}
 
 	fType, fIdx := c.resolveNarrowedMemberField(baseType, prop, pa.Expression, fb.typeSubst, fb.checkerSubst)
@@ -6782,36 +6577,36 @@ func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, s
 	if hasCtorTypeArm(baseType) && fIdx < 0 {
 		c.addError("r01-unsupported-method-tearoff", "r01-expressions", "lowering",
 			fmt.Sprintf("constructor member '%s.%s' cannot be detached dynamically as a property access; reference the class directly or wrap in an arrow function", baseType, prop), fb.file, node)
-		return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+		return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 	}
 	kind := "prop_get"
 	if optional {
 		kind = "opt_prop"
-		fType = addUndefinedUnion(fType)
+		fType = types.AddUndefinedUnion(fType)
 	} else {
 		fType = c.narrowNullishByCFA(node, fType)
 	}
-	if fIdx < 0 && tsfgScalarTypes[removeNullishUnion(baseType)] {
+	if fIdx < 0 && prelude.ScalarTypes[types.RemoveNullishUnion(baseType)] {
 		c.addError("r01-d-scalar-type", "r01-expressions", "types",
 			fmt.Sprintf("cannot access property '%s' on fixed-width scalar '%s'", prop, baseType), fb.file, node)
 	} else if fIdx < 0 {
-		if td := c.typeByID[removeNullishUnion(baseType)]; td != nil && td.Kind == "struct_lit" && c.structLitOpenVal[td.ID] == "" {
+		if td := c.typeByID[types.RemoveNullishUnion(baseType)]; td != nil && td.Kind == "struct_lit" && c.structLitOpenVal[td.ID] == "" {
 			c.addError("r01-d-scalar-type", "r01-expressions", "types",
 				fmt.Sprintf("property '%s' does not exist on object layout '%s'", prop, td.Name), fb.file, node)
 		}
 	}
-	return &tsfgHirExpr{
+	return &schema.Expr{
 		Kind: kind, Type: fType, Name: prop, OwnerType: baseType, FieldIndex: fIdx,
 		Receiver: recv, Optional: optional, Span: sp,
 	}
 }
 
 func (c *hirCompiler) resolveElemAccessType(baseType string, constIdx int, hasConstIdx bool) (string, bool, bool, bool, bool) {
-	clean := removeNullishUnion(baseType)
+	clean := types.RemoveNullishUnion(baseType)
 	if clean == "" || clean == "unknown" {
 		return "unknown", false, false, false, false
 	}
-	parts := splitUnionTopLevel(clean)
+	parts := types.SplitUnionTopLevel(clean)
 	var armElems []string
 	isIndexed := false
 	hasArray := false
@@ -6822,31 +6617,31 @@ func (c *hirCompiler) resolveElemAccessType(baseType string, constIdx int, hasCo
 		if arm == "null" || arm == "undefined" {
 			continue
 		}
-		if elem, ok := parseGenericTypeArg(arm, "Array"); ok {
+		if elem, ok := types.ParseGenericArg(arm, "Array"); ok {
 			isIndexed = true
 			hasArray = true
 			armElems = append(armElems, elem)
-		} else if elem, ok := parseGenericTypeArg(arm, "ReadonlyArray"); ok {
+		} else if elem, ok := types.ParseGenericArg(arm, "ReadonlyArray"); ok {
 			isIndexed = true
 			hasArray = true
 			armElems = append(armElems, elem)
-		} else if elem, ok := parseGenericTypeArg(arm, "ReadSpan"); ok {
+		} else if elem, ok := types.ParseGenericArg(arm, "ReadSpan"); ok {
 			isIndexed = true
 			armElems = append(armElems, elem)
-		} else if elem, ok := parseGenericTypeArg(arm, "Span"); ok {
+		} else if elem, ok := types.ParseGenericArg(arm, "Span"); ok {
 			isIndexed = true
 			armElems = append(armElems, elem)
-		} else if elem, ok := parseGenericTypeArg(arm, "StorageReadBuffer"); ok {
+		} else if elem, ok := types.ParseGenericArg(arm, "StorageReadBuffer"); ok {
 			isIndexed = true
 			armElems = append(armElems, elem)
-		} else if elem, ok := parseGenericTypeArg(arm, "StorageBuffer"); ok {
+		} else if elem, ok := types.ParseGenericArg(arm, "StorageBuffer"); ok {
 			isIndexed = true
 			armElems = append(armElems, elem)
 		} else if arm == "string" {
 			isIndexed = true
 			hasString = true
 			armElems = append(armElems, "string")
-		} else if tup, _, isTup := parseTupleOrEmpty(arm); isTup {
+		} else if tup, _, isTup := types.ParseTupleOrEmpty(arm); isTup {
 			isIndexed = true
 			if len(tup) == 0 {
 				armElems = append(armElems, "undefined")
@@ -6857,7 +6652,7 @@ func (c *hirCompiler) resolveElemAccessType(baseType string, constIdx int, hasCo
 			} else {
 				armElems = append(armElems, tup...)
 			}
-		} else if _, _, isRec := parseTwoGenericTypeArgs(arm, "Record"); isRec {
+		} else if _, _, isRec := types.ParseTwoGenericArgs(arm, "Record"); isRec {
 			hasRecord = true
 			allArmsResolved = false
 		} else {
@@ -6865,24 +6660,24 @@ func (c *hirCompiler) resolveElemAccessType(baseType string, constIdx int, hasCo
 		}
 	}
 	if allArmsResolved && len(armElems) > 0 {
-		return canonicalUnion(armElems), isIndexed, hasArray, hasString, hasRecord
+		return types.CanonicalUnion(armElems), isIndexed, hasArray, hasString, hasRecord
 	}
 	return "unknown", isIndexed, hasArray, hasString, hasRecord
 }
 
 func extractAllArrayElemUnion(t string) ([]string, string, bool, bool) {
-	clean := removeNullishUnion(t)
+	clean := types.RemoveNullishUnion(t)
 	if clean == "" || clean == "unknown" {
 		return nil, "", false, false
 	}
-	parts := splitUnionTopLevel(clean)
+	parts := types.SplitUnionTopLevel(clean)
 	if len(parts) == 0 {
 		return nil, "", false, false
 	}
 	var elems []string
 	hasRO := false
 	for _, p := range parts {
-		if el, isRO, ok := parseArrayLikeElem(p); ok {
+		if el, isRO, ok := types.ParseArrayLikeElem(p); ok {
 			elems = append(elems, el)
 			if isRO {
 				hasRO = true
@@ -6891,15 +6686,15 @@ func extractAllArrayElemUnion(t string) ([]string, string, bool, bool) {
 			return nil, "", false, false
 		}
 	}
-	return elems, canonicalUnion(elems), hasRO, true
+	return elems, types.CanonicalUnion(elems), hasRO, true
 }
 
 func allArmsIndexableLength(t string) (bool, bool) {
-	clean := removeNullishUnion(t)
+	clean := types.RemoveNullishUnion(t)
 	if clean == "" || clean == "unknown" {
 		return false, false
 	}
-	parts := splitUnionTopLevel(clean)
+	parts := types.SplitUnionTopLevel(clean)
 	if len(parts) == 0 {
 		return false, false
 	}
@@ -6911,7 +6706,7 @@ func allArmsIndexableLength(t string) (bool, bool) {
 			continue
 		}
 		allStrings = false
-		if _, ok := extractIndexableElem(p); ok || len(parseTupleTypes(p)) > 0 || p == "[]" || p == "ro:[]" {
+		if _, ok := types.ExtractIndexableElem(p); ok || len(types.ParseTupleTypes(p)) > 0 || p == "[]" || p == "ro:[]" {
 			continue
 		}
 		allIndexable = false
@@ -6919,7 +6714,7 @@ func allArmsIndexableLength(t string) (bool, bool) {
 	return allIndexable, allStrings
 }
 
-func (c *hirCompiler) validateElemWrite(lhs *tsfgHirExpr, op, rhsType string, isShiftAssign, isBitAssign bool, sf *ast.SourceFile, lhsNode, rhsNode *ast.Node) {
+func (c *hirCompiler) validateElemWrite(lhs *schema.Expr, op, rhsType string, isShiftAssign, isBitAssign bool, sf *ast.SourceFile, lhsNode, rhsNode *ast.Node) {
 	if lhs == nil || lhs.Receiver == nil {
 		c.validateAssignOpScalars(op, "", rhsType, isShiftAssign, isBitAssign, sf, lhsNode, rhsNode)
 		return
@@ -6932,18 +6727,18 @@ func (c *hirCompiler) validateElemWrite(lhs *tsfgHirExpr, op, rhsType string, is
 			hasConstIdx = true
 		}
 	}
-	parts := splitUnionTopLevel(removeNullishUnion(lhs.Receiver.Type))
+	parts := types.SplitUnionTopLevel(types.RemoveNullishUnion(lhs.Receiver.Type))
 	checkedAny := false
 	for _, arm := range parts {
 		if arm == "null" || arm == "undefined" {
 			continue
 		}
-		if isReadOnlyIndexableType(arm) {
+		if types.IsReadOnlyIndexableType(arm) {
 			c.addError("r01-span-readonly", "r01-spans", "types",
 				fmt.Sprintf("cannot write element into read-only view '%s'", arm), sf, lhsNode)
 			continue
 		}
-		if tup := parseTupleTypes(arm); len(tup) > 0 && !hasConstIdx {
+		if tup := types.ParseTupleTypes(arm); len(tup) > 0 && !hasConstIdx {
 			for _, slotT := range tup {
 				if slotT != "" && slotT != "unknown" {
 					checkedAny = true
@@ -6976,14 +6771,14 @@ func (c *hirCompiler) validateElemWrite(lhs *tsfgHirExpr, op, rhsType string, is
 	c.validateAssignOpScalars(op, lhs.Type, rhsType, isShiftAssign, isBitAssign, sf, lhsNode, rhsNode)
 }
 
-func (c *hirCompiler) lowerElemAccess(node *ast.Node, scope *hirScope, sp tsfgHirSpan) *tsfgHirExpr {
+func (c *hirCompiler) lowerElemAccess(node *ast.Node, scope *hirScope, sp schema.Span) *schema.Expr {
 	return c.lowerElemAccessWithRecv(node, scope, sp, nil, false)
 }
 
-func (c *hirCompiler) lowerElemAccessWithRecv(node *ast.Node, scope *hirScope, sp tsfgHirSpan, recvOverride *tsfgHirExpr, outerChainGuarded bool) *tsfgHirExpr {
+func (c *hirCompiler) lowerElemAccessWithRecv(node *ast.Node, scope *hirScope, sp schema.Span, recvOverride *schema.Expr, outerChainGuarded bool) *schema.Expr {
 	ea := node.AsElementAccessExpression()
 	sf := scope.fn.file
-	var recv *tsfgHirExpr
+	var recv *schema.Expr
 	if recvOverride != nil {
 		recv = recvOverride
 	} else {
@@ -6992,18 +6787,18 @@ func (c *hirCompiler) lowerElemAccessWithRecv(node *ast.Node, scope *hirScope, s
 	optional := !outerChainGuarded && (ea.QuestionDotToken != nil || ast.IsOptionalChain(node))
 	baseType := recv.Type
 	if optional {
-		baseType = removeNullishUnion(baseType)
+		baseType = types.RemoveNullishUnion(baseType)
 	}
 	baseType = c.narrowUnionTypeByCFA(baseType, ea.Expression, scope.fn.typeSubst, scope.fn.checkerSubst)
 	if optional && (baseType == "" || baseType == "never" || baseType == "null" || baseType == "undefined") {
-		return &tsfgHirExpr{
+		return &schema.Expr{
 			Kind: "seq",
 			Type: "undefined",
-			Args: []*tsfgHirExpr{recv, {Kind: "undef", Type: "undefined", Span: sp}},
+			Args: []*schema.Expr{recv, {Kind: "undef", Type: "undefined", Span: sp}},
 			Span: sp,
 		}
 	}
-	if recvOverride == nil && !optional && removeNullishUnion(recv.Type) != recv.Type && c.symMayBeMutatedByInterveningCall(ea.Expression) {
+	if recvOverride == nil && !optional && types.RemoveNullishUnion(recv.Type) != recv.Type && c.symMayBeMutatedByInterveningCall(ea.Expression) {
 		c.addError("r01-d-scalar-type", "r01-conversions", "types",
 			fmt.Sprintf("cannot index nullable captured/global '%s' after an intervening call; re-check nullability or bind to a local const", recv.Type), sf, node)
 	}
@@ -7022,7 +6817,7 @@ func (c *hirCompiler) lowerElemAccessWithRecv(node *ast.Node, scope *hirScope, s
 	}
 	if baseType == "string" {
 		if idx.Type != "" && idx.Type != "unknown" {
-			if _, isInt := tsfgIntScalars[idx.Type]; !isInt {
+			if _, isInt := prelude.IntScalars[idx.Type]; !isInt {
 				c.addError("r01-d-index-type", "r01-indexing", "types",
 					fmt.Sprintf("string index must be an integer scalar, got '%s'", idx.Type), sf, ea.ArgumentExpression)
 			}
@@ -7030,7 +6825,7 @@ func (c *hirCompiler) lowerElemAccessWithRecv(node *ast.Node, scope *hirScope, s
 		if !optional {
 			scope.fn.effects["alloc"] = true
 			scope.fn.effects["managed_ref"] = true
-			return &tsfgHirExpr{Kind: "str_op", Op: "index", Type: "string", Receiver: recv, Args: []*tsfgHirExpr{idx}, Span: sp}
+			return &schema.Expr{Kind: "str_op", Op: "index", Type: "string", Receiver: recv, Args: []*schema.Expr{idx}, Span: sp}
 		}
 	} else if hasString {
 		scope.fn.effects["alloc"] = true
@@ -7044,7 +6839,7 @@ func (c *hirCompiler) lowerElemAccessWithRecv(node *ast.Node, scope *hirScope, s
 			"dynamic string-keyed property indexing is forbidden in tsfg; use Map<K, V> or fixed field access", sf, node)
 	}
 	if isIndexedContainer && idx.Type != "" && idx.Type != "unknown" {
-		if _, isInt := tsfgIntScalars[idx.Type]; !isInt {
+		if _, isInt := prelude.IntScalars[idx.Type]; !isInt {
 			c.addError("r01-d-index-type", "r01-indexing", "types",
 				fmt.Sprintf("container element index must be an integer scalar, got '%s'", idx.Type), sf, ea.ArgumentExpression)
 		}
@@ -7058,11 +6853,11 @@ func (c *hirCompiler) lowerElemAccessWithRecv(node *ast.Node, scope *hirScope, s
 	kind := "elem_get"
 	if optional {
 		kind = "opt_elem"
-		resType = addUndefinedUnion(resType)
+		resType = types.AddUndefinedUnion(resType)
 	} else {
 		resType = c.narrowNullishByCFA(node, resType)
 	}
-	return &tsfgHirExpr{Kind: kind, Type: resType, Receiver: recv, Args: []*tsfgHirExpr{idx}, Optional: optional, Span: sp}
+	return &schema.Expr{Kind: kind, Type: resType, Receiver: recv, Args: []*schema.Expr{idx}, Optional: optional, Span: sp}
 }
 
 func (c *hirCompiler) resolveNewClassID(node *ast.Node, scope *hirScope) string {
@@ -7156,7 +6951,7 @@ func (c *hirCompiler) resolveNewClassID(node *ast.Node, scope *hirScope) string 
 							}
 							if a.Kind == ast.KindSpreadElement {
 								spType := c.inferExprHirType(a.AsSpreadElement().Expression, scope)
-								if sTuple := parseTupleTypes(removeNullishUnion(spType)); len(sTuple) > 0 {
+								if sTuple := types.ParseTupleTypes(types.RemoveNullishUnion(spType)); len(sTuple) > 0 {
 									for _, se := range sTuple {
 										if paramIdx >= len(ctorParams) {
 											break
@@ -7167,7 +6962,7 @@ func (c *hirCompiler) resolveNewClassID(node *ast.Node, scope *hirScope) string 
 										paramIdx++
 									}
 								} else if sElems := spreadElemTypes(spType); len(sElems) > 0 {
-									seUnion := canonicalUnion(sElems)
+									seUnion := types.CanonicalUnion(sElems)
 									for j := paramIdx; j < len(ctorParams); j++ {
 										if pd := ctorParams[j].AsParameterDeclaration(); pd.Type != nil {
 											c.unifyTypePattern(pd.Type, seUnion, curTpIdx, curBound)
@@ -7257,7 +7052,7 @@ func (c *hirCompiler) resolveNewClassID(node *ast.Node, scope *hirScope) string 
 	return ""
 }
 
-func (c *hirCompiler) lowerNewExpr(node *ast.Node, expectedType string, scope *hirScope, sp tsfgHirSpan) *tsfgHirExpr {
+func (c *hirCompiler) lowerNewExpr(node *ast.Node, expectedType string, scope *hirScope, sp schema.Span) *schema.Expr {
 	ne := node.AsNewExpression()
 	fb := scope.fn
 
@@ -7269,10 +7064,10 @@ func (c *hirCompiler) lowerNewExpr(node *ast.Node, expectedType string, scope *h
 	if newCallee != nil && newCallee.Kind == ast.KindIdentifier {
 		switch newCallee.Text() {
 		case "Proxy", "Function":
-			return &tsfgHirExpr{Kind: "undef", Type: "never", Span: sp}
+			return &schema.Expr{Kind: "undef", Type: "never", Span: sp}
 		case "Date", "Promise":
 			if c.isUnshadowedUnsupportedGlobal(newCallee, newCallee.Text()) {
-				return &tsfgHirExpr{Kind: "undef", Type: "never", Span: sp}
+				return &schema.Expr{Kind: "undef", Type: "never", Span: sp}
 			}
 		}
 	}
@@ -7285,10 +7080,10 @@ func (c *hirCompiler) lowerNewExpr(node *ast.Node, expectedType string, scope *h
 				k := c.resolveTypeNode(ne.TypeArguments.Nodes[0], fb.typeSubst, 0)
 				v := c.resolveTypeNode(ne.TypeArguments.Nodes[1], fb.typeSubst, 0)
 				t = "Map<" + k + "," + v + ">"
-			} else if k, v, ok := parseTwoGenericTypeArgs(removeNullishUnion(expectedType), "Map"); ok {
+			} else if k, v, ok := types.ParseTwoGenericArgs(types.RemoveNullishUnion(expectedType), "Map"); ok {
 				t = "Map<" + k + "," + v + ">"
 			}
-			return &tsfgHirExpr{Kind: "map_op", Op: "new", Type: t, Span: sp}
+			return &schema.Expr{Kind: "map_op", Op: "new", Type: t, Span: sp}
 		}
 		if cname == "Set" {
 			fb.effects["alloc"] = true
@@ -7296,10 +7091,10 @@ func (c *hirCompiler) lowerNewExpr(node *ast.Node, expectedType string, scope *h
 			if ne.TypeArguments != nil && len(ne.TypeArguments.Nodes) == 1 {
 				el := c.resolveTypeNode(ne.TypeArguments.Nodes[0], fb.typeSubst, 0)
 				t = "Set<" + el + ">"
-			} else if el, ok := parseGenericTypeArg(removeNullishUnion(expectedType), "Set"); ok {
+			} else if el, ok := types.ParseGenericArg(types.RemoveNullishUnion(expectedType), "Set"); ok {
 				t = "Set<" + el + ">"
 			}
-			return &tsfgHirExpr{Kind: "set_op", Op: "new", Type: t, Span: sp}
+			return &schema.Expr{Kind: "set_op", Op: "new", Type: t, Span: sp}
 		}
 		if cname == "Error" {
 			fb.effects["alloc"] = true
@@ -7308,7 +7103,7 @@ func (c *hirCompiler) lowerNewExpr(node *ast.Node, expectedType string, scope *h
 			ctorFn := c.fnByID[errTD.ConstructorID]
 			fb.directCalls[errTD.ConstructorID] = true
 			args := c.lowerCallArgs(ne.Arguments, ctorFn, 1, scope, sp)
-			return &tsfgHirExpr{Kind: "new", Type: errTD.ID, Target: errTD.ConstructorID, OwnerType: errTD.ID, Args: args, Span: sp}
+			return &schema.Expr{Kind: "new", Type: errTD.ID, Target: errTD.ConstructorID, OwnerType: errTD.ID, Args: args, Span: sp}
 		}
 	}
 
@@ -7317,7 +7112,7 @@ func (c *hirCompiler) lowerNewExpr(node *ast.Node, expectedType string, scope *h
 	if classID == "" || td == nil {
 		c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
 			"dynamic constructor instantiation is unsupported; construct a concrete class directly", fb.file, node)
-		return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+		return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 	}
 	c.ensureTypePopulated(td)
 	ctorID := td.ConstructorID
@@ -7330,14 +7125,14 @@ func (c *hirCompiler) lowerNewExpr(node *ast.Node, expectedType string, scope *h
 		fb.effects["alloc"] = true
 	}
 	args := c.lowerCallArgs(ne.Arguments, ctorFn, 1, scope, sp)
-	return &tsfgHirExpr{Kind: "new", Type: classID, Target: ctorID, OwnerType: classID, Args: args, Span: sp}
+	return &schema.Expr{Kind: "new", Type: classID, Target: ctorID, OwnerType: classID, Args: args, Span: sp}
 }
 
-func (c *hirCompiler) lowerCallExpr(node *ast.Node, expectedType string, scope *hirScope, sp tsfgHirSpan) *tsfgHirExpr {
+func (c *hirCompiler) lowerCallExpr(node *ast.Node, expectedType string, scope *hirScope, sp schema.Span) *schema.Expr {
 	return c.lowerCallExprWithRecv(node, expectedType, scope, sp, nil, false)
 }
 
-func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string, scope *hirScope, sp tsfgHirSpan, recvOverride *tsfgHirExpr, outerChainGuarded bool) *tsfgHirExpr {
+func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string, scope *hirScope, sp schema.Span, recvOverride *schema.Expr, outerChainGuarded bool) *schema.Expr {
 	ce := node.AsCallExpression()
 	fb := scope.fn
 	optional := ce.QuestionDotToken != nil
@@ -7356,29 +7151,29 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 			fb.directCalls[baseCtorID] = true
 		}
 		baseFn := c.fnByID[baseCtorID]
-		args := append([]*tsfgHirExpr{{Kind: "this", Type: fb.ownerClass, Span: sp}}, c.lowerCallArgs(ce.Arguments, baseFn, 1, scope, sp)...)
-		return &tsfgHirExpr{Kind: "super_ctor", Type: baseID, Target: baseCtorID, Args: args, Span: sp}
+		args := append([]*schema.Expr{{Kind: "this", Type: fb.ownerClass, Span: sp}}, c.lowerCallArgs(ce.Arguments, baseFn, 1, scope, sp)...)
+		return &schema.Expr{Kind: "super_ctor", Type: baseID, Target: baseCtorID, Args: args, Span: sp}
 	}
 
 	// 1b. Dynamic `import(...)` (already diagnosed with r01-forbid-dynamic-import / r01-forbid-js-import)
 	if recvOverride == nil && ce.Expression.Kind == ast.KindImportKeyword {
-		return &tsfgHirExpr{Kind: "undef", Type: "never", Span: sp}
+		return &schema.Expr{Kind: "undef", Type: "never", Span: sp}
 	}
 
 	// 1c. Calls targeting already-diagnosed prohibited or unsupported JS stdlib globals:
 	// short-circuit to `never` so callers do not emit cascading r01-d-scalar-type noise.
 	if recvOverride == nil && c.isDiagnosedProhibitedOrUnsupportedCallee(ce.Expression) {
-		return &tsfgHirExpr{Kind: "undef", Type: "never", Span: sp}
+		return &schema.Expr{Kind: "undef", Type: "never", Span: sp}
 	}
 
 	// 2. Direct builtin calls (`readSpan`, `mutSpan`, `stringView`, `stringViewLossy`, `stringFromUtf8`, `toI8..u64BitsToF64`, `checked_*_from_*`, `wrap_*_from_*`, `reinterpret_*_from_*`, `gpuGlobalInvocationId*`, `isNaN`, `isFinite`)
 	if recvOverride == nil && ce.Expression.Kind == ast.KindIdentifier && !optional && c.isPreludeBuiltin(ce.Expression) {
 		cname := ce.Expression.Text()
-		if conv, ok := tsfgConversionFuncs[cname]; ok && ce.Arguments != nil && len(ce.Arguments.Nodes) == 1 {
+		if conv, ok := prelude.ConversionFuncs[cname]; ok && ce.Arguments != nil && len(ce.Arguments.Nodes) == 1 {
 			argNode := ce.Arguments.Nodes[0]
-			srcHint := conv.source
-			wideIntTarget := conv.target == "i64" || conv.target == "u64" || conv.target == "isize" || conv.target == "usize" || conv.target == "u32"
-			if srcHint == "" && (conv.kind == "wrap" || (conv.kind == "checked" && wideIntTarget)) {
+			srcHint := conv.Source
+			wideIntTarget := conv.Target == "i64" || conv.Target == "u64" || conv.Target == "isize" || conv.Target == "usize" || conv.Target == "u32"
+			if srcHint == "" && (conv.Kind == "wrap" || (conv.Kind == "checked" && wideIntTarget)) {
 				// Allow wide untyped integer literals (`wrapI64(5000000000)`, `wrapI8(+5000000000)`, `toI64(5000000000)`)
 				// while keeping float tokens (`1.5`, `1.0`, `1e2`) typed as f64.
 				unwrapped := argNode
@@ -7401,18 +7196,18 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 					break
 				}
 				if unwrapped != nil && unwrapped.Kind == ast.KindNumericLiteral {
-					rawTok := trimmedNodeText(fb.file, unwrapped)
+					rawTok := schema.TrimmedNodeText(fb.file, unwrapped)
 					if rawTok == "" {
 						rawTok = unwrapped.Text()
 					}
 					isFloatTok := strings.ContainsAny(rawTok, ".eE") && !strings.HasPrefix(rawTok, "0x") && !strings.HasPrefix(rawTok, "0X")
 					if !isFloatTok {
-						if val, okInt := parseExactIntLiteral(rawTok, neg); okInt && !checkIntLiteralInRange(val, "i32") {
-							if conv.target == "u32" && checkIntLiteralInRange(val, "u32") {
+						if val, okInt := compat.ParseExactIntLiteral(rawTok, neg); okInt && !compat.CheckIntLiteralInRange(val, "i32") {
+							if conv.Target == "u32" && compat.CheckIntLiteralInRange(val, "u32") {
 								srcHint = "u32"
-							} else if checkIntLiteralInRange(val, "i64") {
+							} else if compat.CheckIntLiteralInRange(val, "i64") {
 								srcHint = "i64"
-							} else if checkIntLiteralInRange(val, "u64") {
+							} else if compat.CheckIntLiteralInRange(val, "u64") {
 								srcHint = "u64"
 							}
 						}
@@ -7420,16 +7215,16 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 				}
 			}
 			arg := c.lowerExpr(argNode, srcHint, scope)
-			if conv.source != "" && arg.Type != conv.source {
+			if conv.Source != "" && arg.Type != conv.Source {
 				c.addError("r01-d-scalar-type", "r01-conversions", "types",
-					fmt.Sprintf("%s requires source scalar '%s', got '%s'", cname, conv.source, arg.Type), fb.file, argNode)
-			} else if conv.kind == "wrap" && conv.source == "" {
-				if _, isInt := tsfgIntScalars[arg.Type]; !isInt {
+					fmt.Sprintf("%s requires source scalar '%s', got '%s'", cname, conv.Source, arg.Type), fb.file, argNode)
+			} else if conv.Kind == "wrap" && conv.Source == "" {
+				if _, isInt := prelude.IntScalars[arg.Type]; !isInt {
 					c.addError("r01-d-scalar-type", "r01-conversions", "types",
 						fmt.Sprintf("%s requires an integer source scalar, got '%s'", cname, arg.Type), fb.file, argNode)
 				}
 			}
-			return &tsfgHirExpr{Kind: "convert", Type: conv.target, ConvKind: conv.kind, Left: arg, Span: sp}
+			return &schema.Expr{Kind: "convert", Type: conv.Target, ConvKind: conv.Kind, Left: arg, Span: sp}
 		}
 		switch cname {
 		case "readSpan", "mutSpan":
@@ -7439,7 +7234,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 				length := c.lowerExpr(ce.Arguments.Nodes[2], "u32", scope)
 				c.checkScalarCompat("u32", start.Type, fb.file, ce.Arguments.Nodes[1])
 				c.checkScalarCompat("u32", length.Type, fb.file, ce.Arguments.Nodes[2])
-				elems, anyRO, allArrays := parseSpanOwnerArrayType(owner.Type)
+				elems, anyRO, allArrays := types.ParseSpanOwnerArrayType(owner.Type)
 				if cname == "mutSpan" && anyRO {
 					c.addError("r01-span-readonly", "r01-spans", "types",
 						fmt.Sprintf("cannot create mutable Span from read-only array '%s'", owner.Type), fb.file, ce.Arguments.Nodes[0])
@@ -7466,7 +7261,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 				if len(elems) == 1 {
 					elem = elems[0]
 				} else if len(elems) > 1 {
-					elem = canonicalUnion(elems)
+					elem = types.CanonicalUnion(elems)
 				}
 				kind := "read_span"
 				wrapper := "ReadSpan"
@@ -7474,7 +7269,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 					kind = "mut_span"
 					wrapper = "Span"
 				}
-				return &tsfgHirExpr{Kind: kind, Type: wrapper + "<" + elem + ">", Receiver: owner, Args: []*tsfgHirExpr{start, length}, Span: sp}
+				return &schema.Expr{Kind: kind, Type: wrapper + "<" + elem + ">", Receiver: owner, Args: []*schema.Expr{start, length}, Span: sp}
 			}
 		case "stringView", "stringViewLossy":
 			if ce.Arguments != nil && len(ce.Arguments.Nodes) == 1 {
@@ -7484,27 +7279,27 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 					op = "from_string_lossy"
 					fb.effects["alloc"] = true
 				}
-				return &tsfgHirExpr{Kind: "string_view", Op: op, Type: "StringView", Left: arg, Span: sp}
+				return &schema.Expr{Kind: "string_view", Op: op, Type: "StringView", Left: arg, Span: sp}
 			}
 		case "stringFromUtf8", "stringViewToString":
 			if ce.Arguments != nil && len(ce.Arguments.Nodes) == 1 {
 				fb.effects["alloc"] = true
 				arg := c.lowerExpr(ce.Arguments.Nodes[0], "StringView", scope)
-				return &tsfgHirExpr{Kind: "string_view", Op: "to_string", Type: "string", Left: arg, Span: sp}
+				return &schema.Expr{Kind: "string_view", Op: "to_string", Type: "string", Left: arg, Span: sp}
 			}
 		case "gpuGlobalInvocationIdX", "gpuGlobalInvocationIdY", "gpuGlobalInvocationIdZ":
-			return &tsfgHirExpr{Kind: "gpu_builtin", Op: cname, Type: "u32", Span: sp}
+			return &schema.Expr{Kind: "gpu_builtin", Op: cname, Type: "u32", Span: sp}
 		case "isNaN":
 			if ce.Arguments != nil && len(ce.Arguments.Nodes) == 1 {
 				arg := c.lowerExpr(ce.Arguments.Nodes[0], "f64", scope)
 				c.checkScalarCompat("f64", arg.Type, fb.file, ce.Arguments.Nodes[0])
-				return &tsfgHirExpr{Kind: "math_op", Op: "isNaN", Type: "bool", Args: []*tsfgHirExpr{arg}, Span: sp}
+				return &schema.Expr{Kind: "math_op", Op: "isNaN", Type: "bool", Args: []*schema.Expr{arg}, Span: sp}
 			}
 		case "isFinite":
 			if ce.Arguments != nil && len(ce.Arguments.Nodes) == 1 {
 				arg := c.lowerExpr(ce.Arguments.Nodes[0], "f64", scope)
 				c.checkScalarCompat("f64", arg.Type, fb.file, ce.Arguments.Nodes[0])
-				return &tsfgHirExpr{Kind: "math_op", Op: "isFinite", Type: "bool", Args: []*tsfgHirExpr{arg}, Span: sp}
+				return &schema.Expr{Kind: "math_op", Op: "isFinite", Type: "bool", Args: []*schema.Expr{arg}, Span: sp}
 			}
 		}
 	}
@@ -7531,11 +7326,11 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 			if td := c.typeByID[fb.ownerClass]; td != nil && td.BaseClass != "" {
 				if baseTD := c.typeByID[td.BaseClass]; baseTD != nil {
 					c.ensureTypePopulated(baseTD)
-					var recvExpr *tsfgHirExpr
+					var recvExpr *schema.Expr
 					if b, defScope := scope.lookup(nil, "this"); b != nil && defScope.fn != fb {
 						recvExpr = c.captureBinding(nil, b, defScope, fb, sp)
 					} else {
-						recvExpr = &tsfgHirExpr{Kind: "this", Type: fb.ownerClass, Span: sp}
+						recvExpr = &schema.Expr{Kind: "this", Type: fb.ownerClass, Span: sp}
 					}
 					if mSym := c.resolveSymbol(c.check.GetSymbolAtLocation(pa.Name())); mSym != nil && mSym.ValueDeclaration != nil && mSym.ValueDeclaration.Kind == ast.KindMethodDeclaration {
 						md := mSym.ValueDeclaration.AsMethodDeclaration()
@@ -7563,7 +7358,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 							if mfn != nil {
 								retT = c.ensureFunctionReturnType(mfn)
 							}
-							return &tsfgHirExpr{
+							return &schema.Expr{
 								Kind: "super_method", Type: retT, Name: mname, Target: fnID,
 								OwnerType: baseTD.ID, Receiver: recvExpr, Args: args, Span: sp,
 							}
@@ -7580,7 +7375,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 						if mfn != nil {
 							retT = c.ensureFunctionReturnType(mfn)
 						}
-						return &tsfgHirExpr{
+						return &schema.Expr{
 							Kind: "super_method", Type: retT, Name: mname, Target: mslot.FunctionID,
 							OwnerType: baseTD.ID, Receiver: recvExpr,
 							Args: args, Span: sp,
@@ -7605,7 +7400,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 					} else if mname == "fround" {
 						retT = "f32"
 					}
-					var args []*tsfgHirExpr
+					var args []*schema.Expr
 					if ce.Arguments != nil {
 						for _, a := range ce.Arguments.Nodes {
 							if a.Kind == ast.KindSpreadElement {
@@ -7621,52 +7416,52 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 							args = append(args, ae)
 						}
 					}
-					return &tsfgHirExpr{Kind: "math_op", Op: mname, Type: retT, Args: args, Span: sp}
+					return &schema.Expr{Kind: "math_op", Op: mname, Type: retT, Args: args, Span: sp}
 				case "Number":
 					switch mname {
 					case "isNaN", "isFinite", "isInteger":
 					default:
 						c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
 							fmt.Sprintf("unsupported builtin method 'Number.%s'", mname), fb.file, node)
-						return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+						return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 					}
-					var args []*tsfgHirExpr
+					var args []*schema.Expr
 					if ce.Arguments != nil {
 						for _, a := range ce.Arguments.Nodes {
 							ae := c.lowerExpr(a, "", scope)
-							if spanTypeHasAny(ae.Type) {
+							if types.SpanTypeHasAny(ae.Type) {
 								c.addError("r01-span-escape", "r01-spans", "types",
 									fmt.Sprintf("cannot pass non-escaping view type '%s' to 'Number.%s'", ae.Type, mname), fb.file, a)
 							}
 							args = append(args, ae)
 						}
 					}
-					return &tsfgHirExpr{Kind: "math_op", Op: "Number." + mname, Type: "bool", Args: args, Span: sp}
+					return &schema.Expr{Kind: "math_op", Op: "Number." + mname, Type: "bool", Args: args, Span: sp}
 				case "console":
 					fb.effects["host_call"] = true
-					var args []*tsfgHirExpr
+					var args []*schema.Expr
 					if ce.Arguments != nil {
 						for _, a := range ce.Arguments.Nodes {
 							ae := c.lowerExpr(a, "", scope)
-							if spanTypeHasAny(ae.Type) {
+							if types.SpanTypeHasAny(ae.Type) {
 								c.addError("r01-span-escape", "r01-spans", "types",
 									fmt.Sprintf("cannot pass non-escaping view type '%s' to 'console.%s'", ae.Type, mname), fb.file, a)
 							}
 							args = append(args, ae)
 						}
 					}
-					return &tsfgHirExpr{Kind: "seq", Op: "console." + mname, Type: "void", Args: args, Span: sp}
+					return &schema.Expr{Kind: "seq", Op: "console." + mname, Type: "void", Args: args, Span: sp}
 				}
 			}
 		}
 
 		// 3c. Static class method (including generic class static methods `Box.make()`!), static generic method, namespace function, or ambient `.d.ts` namespace call
 		staticOpt := optional || ast.IsOptionalChain(node) || (!unwrappedNonNull && pa.QuestionDotToken != nil)
-		wrapStaticCall := func(e *tsfgHirExpr) *tsfgHirExpr {
+		wrapStaticCall := func(e *schema.Expr) *schema.Expr {
 			if staticOpt && e != nil {
 				e.Kind = "opt_call"
 				e.Optional = true
-				e.Type = addUndefinedUnion(e.Type)
+				e.Type = types.AddUndefinedUnion(e.Type)
 			}
 			return e
 		}
@@ -7678,7 +7473,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 				fb.directCalls[hf.ID] = true
 				args := c.lowerCallArgs(ce.Arguments, hf, 0, scope, sp)
 				retT := c.ensureFunctionReturnType(hf)
-				return wrapStaticCall(&tsfgHirExpr{Kind: "call", Type: retT, Name: hf.Name, Target: hf.ID, Args: args, Span: sp})
+				return wrapStaticCall(&schema.Expr{Kind: "call", Type: retT, Name: hf.Name, Target: hf.ID, Args: args, Span: sp})
 			}
 			if ambDecl, ok := c.ambientFuncDecls[mSym]; ok {
 				return wrapStaticCall(c.lowerAmbientFuncCall(ce, ambDecl, expectedType, scope, sp))
@@ -7688,7 +7483,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 			if td, ok := c.typeBySym[recvSym]; ok {
 				c.ensureTypePopulated(td)
 				// Generic static method (`Util.id<T>(x)` or inferred `Util.id(x)`)
-				if mSym != nil && mSym.ValueDeclaration != nil && mSym.ValueDeclaration.Kind == ast.KindMethodDeclaration && hasStaticModifier(mSym.ValueDeclaration) {
+				if mSym != nil && mSym.ValueDeclaration != nil && mSym.ValueDeclaration.Kind == ast.KindMethodDeclaration && schema.HasStaticModifier(mSym.ValueDeclaration) {
 					md := mSym.ValueDeclaration.AsMethodDeclaration()
 					if md.TypeParameters != nil && len(md.TypeParameters.Nodes) > 0 {
 						strArgs, chSubst := c.extractCallTypeArgsWithExpected(ce, mSym.ValueDeclaration, nil, expectedType, scope)
@@ -7705,7 +7500,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 							retT = c.ensureFunctionReturnType(mfn)
 							name = mfn.Name
 						}
-						return wrapStaticCall(&tsfgHirExpr{Kind: "call", Type: retT, Name: name, Target: fnID, Args: args, Span: sp})
+						return wrapStaticCall(&schema.Expr{Kind: "call", Type: retT, Name: name, Target: fnID, Args: args, Span: sp})
 					}
 				}
 				if sm := c.findStaticMethodInHierarchy(td, mname, "static_method"); sm != nil {
@@ -7714,7 +7509,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 						fb.effects["host_call"] = true
 					}
 					mfn := c.fnByID[sm.FunctionID]
-					var args []*tsfgHirExpr
+					var args []*schema.Expr
 					if mfn != nil {
 						args = c.lowerCallArgs(ce.Arguments, mfn, 0, scope, sp)
 					} else {
@@ -7728,10 +7523,10 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 					} else if sm.ReturnType != "" {
 						retT = sm.ReturnType
 					}
-					return wrapStaticCall(&tsfgHirExpr{Kind: "call", Type: retT, Name: callName, Target: sm.FunctionID, Args: args, Span: sp})
+					return wrapStaticCall(&schema.Expr{Kind: "call", Type: retT, Name: callName, Target: sm.FunctionID, Args: args, Span: sp})
 				}
 			} else if clsDecl, isGenCls := c.classDecls[recvSym]; isGenCls && clsDecl != nil {
-				if mSym != nil && mSym.ValueDeclaration != nil && mSym.ValueDeclaration.Kind == ast.KindMethodDeclaration && hasStaticModifier(mSym.ValueDeclaration) {
+				if mSym != nil && mSym.ValueDeclaration != nil && mSym.ValueDeclaration.Kind == ast.KindMethodDeclaration && schema.HasStaticModifier(mSym.ValueDeclaration) {
 					md := mSym.ValueDeclaration.AsMethodDeclaration()
 					if md.TypeParameters != nil && len(md.TypeParameters.Nodes) > 0 {
 						strArgs, chSubst := c.extractCallTypeArgsWithExpected(ce, mSym.ValueDeclaration, nil, expectedType, scope)
@@ -7748,7 +7543,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 							retT = c.ensureFunctionReturnType(mfn)
 							name = mfn.Name
 						}
-						return wrapStaticCall(&tsfgHirExpr{Kind: "call", Type: retT, Name: name, Target: fnID, Args: args, Span: sp})
+						return wrapStaticCall(&schema.Expr{Kind: "call", Type: retT, Name: name, Target: fnID, Args: args, Span: sp})
 					}
 				}
 				if sFn, sSlot := c.findStaticMemberOnClassDecl(clsDecl, mname, "static_method"); sFn != nil || sSlot != nil {
@@ -7771,20 +7566,20 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 							fb.effects["host_call"] = true
 						}
 					}
-					var args []*tsfgHirExpr
+					var args []*schema.Expr
 					if sFn != nil {
 						args = c.lowerCallArgs(ce.Arguments, sFn, 0, scope, sp)
 					} else if sSlot != nil {
 						args = c.lowerAndCheckCallArgs(ce.Arguments, sSlot.ParamTypes, scope, sp, true)
 					}
-					return wrapStaticCall(&tsfgHirExpr{Kind: "call", Type: retT, Name: callName, Target: targetID, Args: args, Span: sp})
+					return wrapStaticCall(&schema.Expr{Kind: "call", Type: retT, Name: callName, Target: targetID, Args: args, Span: sp})
 				}
 			}
 		}
 		}
 
 		// 3d. Instance / receiver method call (including chained optional chains `o?.x.getY()` and `(p?.a.m)!()`)
-		var recv *tsfgHirExpr
+		var recv *schema.Expr
 		if recvOverride != nil {
 			recv = recvOverride
 		} else {
@@ -7795,10 +7590,10 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 		isOpt := optional || (!outerChainGuarded && ast.IsOptionalChain(node)) || (!unwrappedNonNull && (propOpt || optChainPa))
 		baseType := recv.Type
 		if isOpt || propOpt || optChainPa {
-			baseType = removeNullishUnion(baseType)
+			baseType = types.RemoveNullishUnion(baseType)
 		}
-		if unwrappedNonNull && !isOpt && (propOpt || optChainPa) && removeNullishUnion(recv.Type) != recv.Type {
-			recv = &tsfgHirExpr{Kind: "non_null", Type: removeNullishUnion(recv.Type), Left: recv, Span: recv.Span}
+		if unwrappedNonNull && !isOpt && (propOpt || optChainPa) && types.RemoveNullishUnion(recv.Type) != recv.Type {
+			recv = &schema.Expr{Kind: "non_null", Type: types.RemoveNullishUnion(recv.Type), Left: recv, Span: recv.Span}
 		}
 		baseType = c.narrowUnionTypeByCFA(baseType, pa.Expression, fb.typeSubst, fb.checkerSubst)
 
@@ -7830,9 +7625,9 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 			default:
 				c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
 					fmt.Sprintf("unsupported builtin string method '%s'", mname), fb.file, node)
-				return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+				return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 			}
-			var args []*tsfgHirExpr
+			var args []*schema.Expr
 			if ce.Arguments != nil {
 				for i, a := range ce.Arguments.Nodes {
 					argExp := variadicType
@@ -7875,9 +7670,9 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 				fb.effects["alloc"] = true
 			}
 			if isOpt {
-				retT = addUndefinedUnion(retT)
+				retT = types.AddUndefinedUnion(retT)
 			}
-			return &tsfgHirExpr{Kind: "str_op", Op: mname, Type: retT, Receiver: recv, Args: args, Optional: isOpt, Span: sp}
+			return &schema.Expr{Kind: "str_op", Op: mname, Type: retT, Receiver: recv, Args: args, Optional: isOpt, Span: sp}
 		}
 
 		// StringView.byteAt
@@ -7886,16 +7681,16 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 			c.checkScalarCompat("u32", idx.Type, fb.file, ce.Arguments.Nodes[0])
 			retT := "u8"
 			if isOpt {
-				retT = addUndefinedUnion(retT)
+				retT = types.AddUndefinedUnion(retT)
 			}
-			return &tsfgHirExpr{Kind: "string_view", Op: "byte_at", Type: retT, Receiver: recv, Args: []*tsfgHirExpr{idx}, Optional: isOpt, Span: sp}
+			return &schema.Expr{Kind: "string_view", Op: "byte_at", Type: retT, Receiver: recv, Args: []*schema.Expr{idx}, Optional: isOpt, Span: sp}
 		}
 
 		// Scalar toString / toFixed
-		if tsfgScalarTypes[baseType] && (mname == "toString" || mname == "toFixed") {
+		if prelude.ScalarTypes[baseType] && (mname == "toString" || mname == "toFixed") {
 			fb.effects["alloc"] = true
 			fb.effects["managed_ref"] = true
-			var args []*tsfgHirExpr
+			var args []*schema.Expr
 			if ce.Arguments != nil {
 				for i, a := range ce.Arguments.Nodes {
 					if i == 0 {
@@ -7909,9 +7704,9 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 			}
 			retT := "string"
 			if isOpt {
-				retT = addUndefinedUnion(retT)
+				retT = types.AddUndefinedUnion(retT)
 			}
-			return &tsfgHirExpr{Kind: "str_op", Op: "to_string", Type: retT, Left: recv, Args: args, Optional: isOpt, Span: sp}
+			return &schema.Expr{Kind: "str_op", Op: "to_string", Type: retT, Left: recv, Args: args, Optional: isOpt, Span: sp}
 		}
 
 		// Array methods & HOFs (`push`, `pop`, `shift`, `slice`, `concat`, `reverse`, `indexOf`, `includes`, `map`, `filter`, `reduce`, `find`, `every`, `some`, `forEach`, `join`)
@@ -7928,7 +7723,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 					c.checkScalarCompat(armEl, actualT, fb.file, argNode)
 				}
 			}
-			var args []*tsfgHirExpr
+			var args []*schema.Expr
 			if ce.Arguments != nil {
 				switch mname {
 				case "reduce":
@@ -7938,7 +7733,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 					} else if len(ce.Arguments.Nodes) >= 2 {
 						initArg := ce.Arguments.Nodes[1]
 						if expectedType != "" && expectedType != "unknown" && expectedType != "void" &&
-							(isNumericLiteralNode(initArg) || initArg.Kind == ast.KindArrayLiteralExpression || initArg.Kind == ast.KindObjectLiteralExpression) {
+							(schema.IsNumericLiteralNode(initArg) || initArg.Kind == ast.KindArrayLiteralExpression || initArg.Kind == ast.KindObjectLiteralExpression) {
 							initAccType = expectedType
 						} else {
 							initAccType = c.inferExprHirType(initArg, scope)
@@ -7954,7 +7749,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 					for i, a := range ce.Arguments.Nodes {
 						argExp := ""
 						if i == 0 {
-							argExp = formatFnSigType([]string{initAccType, elemType, "i32"}, initAccType)
+							argExp = types.FormatFnSigType([]string{initAccType, elemType, "i32"}, initAccType)
 						} else if i == 1 {
 							argExp = initAccType
 						}
@@ -7969,14 +7764,14 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 					if ce.TypeArguments != nil && len(ce.TypeArguments.Nodes) >= 1 {
 						mapRetElem = c.resolveTypeNode(ce.TypeArguments.Nodes[0], fb.typeSubst, 0)
 					} else if expectedType != "" {
-						if et, _, ok := parseArrayLikeElem(removeNullishUnion(expectedType)); ok {
+						if et, _, ok := types.ParseArrayLikeElem(types.RemoveNullishUnion(expectedType)); ok {
 							mapRetElem = et
 						}
 					}
 					for i, a := range ce.Arguments.Nodes {
 						argExp := ""
 						if i == 0 {
-							argExp = formatFnSigType([]string{elemType, "i32"}, mapRetElem)
+							argExp = types.FormatFnSigType([]string{elemType, "i32"}, mapRetElem)
 						}
 						ae := c.lowerExpr(a, argExp, scope)
 						if argExp != "" {
@@ -8012,7 +7807,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 					for i, a := range ce.Arguments.Nodes {
 						argExp := ""
 						if i == 0 {
-							argExp = formatFnSigType([]string{elemType, elemType}, "")
+							argExp = types.FormatFnSigType([]string{elemType, elemType}, "")
 						}
 						ae := c.lowerExpr(a, argExp, scope)
 						if i == 0 && ae.Type != "undefined" && ae.Kind != "undef" {
@@ -8027,8 +7822,8 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 							if mname == "push" || mname == "unshift" || mname == "concat" || (mname == "splice" && i >= 2) {
 								for _, se := range spreadElemTypes(argExpr.Type) {
 									if mname == "concat" {
-										for _, part := range splitUnionTopLevel(removeNullishUnion(se)) {
-											if rhsElems := extractIndexableElems(part); len(rhsElems) > 0 {
+										for _, part := range types.SplitUnionTopLevel(types.RemoveNullishUnion(se)) {
+											if rhsElems := types.ExtractIndexableElems(part); len(rhsElems) > 0 {
 												for _, re := range rhsElems {
 													checkPushElem(re, a)
 												}
@@ -8080,8 +7875,8 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 						}
 						argExpr := c.lowerExpr(a, argHint, scope)
 						if mname == "concat" {
-							for _, part := range splitUnionTopLevel(removeNullishUnion(argExpr.Type)) {
-								if rhsElems := extractIndexableElems(part); len(rhsElems) > 0 {
+							for _, part := range types.SplitUnionTopLevel(types.RemoveNullishUnion(argExpr.Type)) {
+								if rhsElems := types.ExtractIndexableElems(part); len(rhsElems) > 0 {
 									for _, re := range rhsElems {
 										checkPushElem(re, a)
 									}
@@ -8104,7 +7899,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 				fb.effects["alloc"] = true
 				retT = "u32"
 			case "pop", "shift", "find":
-				retT = addUndefinedUnion(elemType)
+				retT = types.AddUndefinedUnion(elemType)
 			case "slice", "concat", "reverse", "filter", "splice", "sort", "fill":
 				fb.effects["alloc"] = true
 				if len(arrArmElems) > 1 {
@@ -8115,13 +7910,13 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 			case "map":
 				fb.effects["alloc"] = true
 				if len(args) > 0 {
-					if _, cbRet, ok := parseFnSigType(args[0].Type); ok && cbRet != "" && cbRet != "unknown" {
+					if _, cbRet, ok := types.ParseFnSigType(args[0].Type); ok && cbRet != "" && cbRet != "unknown" {
 						retT = "Array<" + cbRet + ">"
 					}
 				}
 			case "reduce":
 				if len(args) > 0 {
-					if _, cbRet, ok := parseFnSigType(args[0].Type); ok && cbRet != "" && cbRet != "unknown" {
+					if _, cbRet, ok := types.ParseFnSigType(args[0].Type); ok && cbRet != "" && cbRet != "unknown" {
 						retT = cbRet
 					}
 				}
@@ -8138,32 +7933,32 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 			default:
 				c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
 					fmt.Sprintf("unsupported builtin array method '%s'", mname), fb.file, node)
-				return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+				return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 			}
 			if isOpt {
-				retT = addUndefinedUnion(retT)
+				retT = types.AddUndefinedUnion(retT)
 			}
-			return &tsfgHirExpr{Kind: "arr_op", Op: mname, Type: retT, Receiver: recv, Args: args, Optional: isOpt, Span: sp}
+			return &schema.Expr{Kind: "arr_op", Op: mname, Type: retT, Receiver: recv, Args: args, Optional: isOpt, Span: sp}
 		}
 
 		// Map<K, V> / ReadonlyMap<K, V> methods
-		kType, vType, isMap := parseTwoGenericTypeArgs(baseType, "Map")
+		kType, vType, isMap := types.ParseTwoGenericArgs(baseType, "Map")
 		isROMap := false
 		if !isMap {
-			kType, vType, isROMap = parseTwoGenericTypeArgs(baseType, "ReadonlyMap")
+			kType, vType, isROMap = types.ParseTwoGenericArgs(baseType, "ReadonlyMap")
 		}
 		if isMap || isROMap {
 			if isROMap && (mname == "set" || mname == "delete" || mname == "clear") {
 				c.addError("r01-span-readonly", "r01-spans", "types",
 					fmt.Sprintf("cannot call mutating method '%s' on read-only map '%s'", mname, baseType), fb.file, node)
-				return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+				return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 			}
 			switch mname {
 			case "get", "set", "has", "delete", "clear", "keys", "values", "entries":
 			default:
 				c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
 					fmt.Sprintf("unsupported builtin Map method '%s'", mname), fb.file, node)
-				return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+				return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 			}
 			var mapParams []string
 			if mname == "set" {
@@ -8175,7 +7970,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 			retT := "void"
 			switch mname {
 			case "get":
-				retT = addUndefinedUnion(vType)
+				retT = types.AddUndefinedUnion(vType)
 			case "set":
 				fb.effects["alloc"] = true
 				retT = baseType
@@ -8192,29 +7987,29 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 				retT = "Array<[" + kType + "," + vType + "]>"
 			}
 			if isOpt {
-				retT = addUndefinedUnion(retT)
+				retT = types.AddUndefinedUnion(retT)
 			}
-			return &tsfgHirExpr{Kind: "map_op", Op: mname, Type: retT, Receiver: recv, Args: args, Optional: isOpt, Span: sp}
+			return &schema.Expr{Kind: "map_op", Op: mname, Type: retT, Receiver: recv, Args: args, Optional: isOpt, Span: sp}
 		}
 
 		// Set<T> / ReadonlySet<T> methods
-		elemType, isSet := parseGenericTypeArg(baseType, "Set")
+		elemType, isSet := types.ParseGenericArg(baseType, "Set")
 		isROSet := false
 		if !isSet {
-			elemType, isROSet = parseGenericTypeArg(baseType, "ReadonlySet")
+			elemType, isROSet = types.ParseGenericArg(baseType, "ReadonlySet")
 		}
 		if isSet || isROSet {
 			if isROSet && (mname == "add" || mname == "delete" || mname == "clear") {
 				c.addError("r01-span-readonly", "r01-spans", "types",
 					fmt.Sprintf("cannot call mutating method '%s' on read-only set '%s'", mname, baseType), fb.file, node)
-				return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+				return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 			}
 			switch mname {
 			case "add", "has", "delete", "clear", "keys", "values", "entries":
 			default:
 				c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
 					fmt.Sprintf("unsupported builtin Set method '%s'", mname), fb.file, node)
-				return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+				return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 			}
 			var setParams []string
 			if mname == "add" || mname == "has" || mname == "delete" {
@@ -8236,9 +8031,9 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 				retT = "Array<[" + elemType + "," + elemType + "]>"
 			}
 			if isOpt {
-				retT = addUndefinedUnion(retT)
+				retT = types.AddUndefinedUnion(retT)
 			}
-			return &tsfgHirExpr{Kind: "set_op", Op: mname, Type: retT, Receiver: recv, Args: args, Optional: isOpt, Span: sp}
+			return &schema.Expr{Kind: "set_op", Op: mname, Type: retT, Receiver: recv, Args: args, Optional: isOpt, Span: sp}
 		}
 
 		// Class or polymorphic Interface method call (including generic class methods & imported `.d.ts` interfaces!)
@@ -8273,11 +8068,11 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 						fb.effects["host_call"] = true
 					}
 					mfn := c.fnByID[fnID]
-					var args []*tsfgHirExpr
+					var args []*schema.Expr
 					retT := "void"
 					vslot := 0
 					specMName := mname + "__" + monoSpecSuffix(strArgs)
-					var genSlot *tsfgHirMethodSlot
+					var genSlot *schema.MethodSlot
 					if declOwnerTD != nil {
 						genSlot = c.findMethod(declOwnerTD, specMName, "generic_method_spec")
 					}
@@ -8300,9 +8095,9 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 						retT = c.makeDeepReadonlyType(retT, 0)
 					}
 					if isOpt {
-						retT = addUndefinedUnion(retT)
+						retT = types.AddUndefinedUnion(retT)
 					}
-					mCall := &tsfgHirExpr{
+					mCall := &schema.Expr{
 						Kind: "method_call", Type: retT, Name: mname, Target: fnID,
 						OwnerType: td.ID, VtableSlot: vslot, Receiver: recv, Args: args, Optional: isOpt, Span: sp,
 					}
@@ -8315,7 +8110,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 						} else if genSlot != nil {
 							pSig = append(pSig, genSlot.ParamTypes...)
 						}
-						fnSig := formatFnSigType(pSig, removeUndefinedUnion(retT))
+						fnSig := types.FormatFnSigType(pSig, removeUndefinedUnion(retT))
 						return c.wrapOptionalMethodCallWithGuard(fb, recv, td.ID, mname, fnSig, mCall, isOpt, unwrappedNonNull, optional, sp)
 					}
 					return mCall
@@ -8329,7 +8124,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 					}
 				}
 				mfn := c.fnByID[mslot.FunctionID]
-				var args []*tsfgHirExpr
+				var args []*schema.Expr
 				if mfn != nil {
 					args = c.lowerCallArgs(ce.Arguments, mfn, 1, scope, sp)
 				} else {
@@ -8347,54 +8142,54 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 					retT = c.makeDeepReadonlyType(retT, 0)
 				}
 				if isOpt {
-					retT = addUndefinedUnion(retT)
+					retT = types.AddUndefinedUnion(retT)
 				}
-				mCall := &tsfgHirExpr{
+				mCall := &schema.Expr{
 					Kind: "method_call", Type: retT, Name: mname, Target: mslot.FunctionID,
 					OwnerType: td.ID, VtableSlot: mslot.VtableSlot, Receiver: recv, Args: args,
 					Optional: isOpt, Span: sp,
 				}
 				if mslot.Optional {
 					ps, rtSig := c.resolveMethodSlotSig(*mslot)
-					fnSig := formatFnSigType(ps, rtSig)
+					fnSig := types.FormatFnSigType(ps, rtSig)
 					return c.wrapOptionalMethodCallWithGuard(fb, recv, td.ID, mname, fnSig, mCall, isOpt, unwrappedNonNull, optional, sp)
 				}
 				return mCall
 			}
 			// Property holding a closure (`holder.cb(x)`, `p?.cb?.()`, `(p?.cb)!()`, `p?.cb!()`)!
-			if fIdx := findFieldIndex(td, mname); fIdx >= 0 {
+			if fIdx := schema.FindFieldIndex(td, mname); fIdx >= 0 {
 				ft := td.Fields[fIdx].Type
-				if unwrappedNonNull && isOpt && !optional && (propOpt || optChainPa) && removeNullishUnion(ft) != ft {
-					if removeNullishUnion(recv.Type) != recv.Type {
+				if unwrappedNonNull && isOpt && !optional && (propOpt || optChainPa) && types.RemoveNullishUnion(ft) != ft {
+					if types.RemoveNullishUnion(recv.Type) != recv.Type {
 						tmpRecv := fb.allocTemp("recv", recv.Type, sp)
-						recvLocal := &tsfgHirExpr{Kind: "local", Type: recv.Type, Name: tmpRecv, Span: sp}
-						recvAssign := &tsfgHirExpr{Kind: "assign", Type: recv.Type, Op: "=", Left: recvLocal, Right: recv, Span: sp}
-						isNullCond := &tsfgHirExpr{
+						recvLocal := &schema.Expr{Kind: "local", Type: recv.Type, Name: tmpRecv, Span: sp}
+						recvAssign := &schema.Expr{Kind: "assign", Type: recv.Type, Op: "=", Left: recvLocal, Right: recv, Span: sp}
+						isNullCond := &schema.Expr{
 							Kind: "binary", Op: "||", Type: "bool",
-							Left:  &tsfgHirExpr{Kind: "binary", Op: "===", Type: "bool", Left: recvLocal, Right: &tsfgHirExpr{Kind: "null", Type: "null", Span: sp}, Span: sp},
-							Right: &tsfgHirExpr{Kind: "binary", Op: "===", Type: "bool", Left: recvLocal, Right: &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}, Span: sp},
+							Left:  &schema.Expr{Kind: "binary", Op: "===", Type: "bool", Left: recvLocal, Right: &schema.Expr{Kind: "null", Type: "null", Span: sp}, Span: sp},
+							Right: &schema.Expr{Kind: "binary", Op: "===", Type: "bool", Left: recvLocal, Right: &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}, Span: sp},
 							Span:  sp,
 						}
-						nonNullRecv := &tsfgHirExpr{Kind: "local", Type: td.ID, Name: tmpRecv, Span: sp}
-						propGet := &tsfgHirExpr{
+						nonNullRecv := &schema.Expr{Kind: "local", Type: td.ID, Name: tmpRecv, Span: sp}
+						propGet := &schema.Expr{
 							Kind: "prop_get", Type: ft, Name: mname, OwnerType: td.ID, FieldIndex: fIdx,
 							Receiver: nonNullRecv, Optional: false, Span: sp,
 						}
-						nnProp := &tsfgHirExpr{Kind: "non_null", Type: removeNullishUnion(ft), Left: propGet, Span: sp}
+						nnProp := &schema.Expr{Kind: "non_null", Type: types.RemoveNullishUnion(ft), Left: propGet, Span: sp}
 						callExpr := c.lowerIndirectCall(nnProp, ce.Arguments, false, scope, sp, node)
-						retT := addUndefinedUnion(callExpr.Type)
-						tern := &tsfgHirExpr{
+						retT := types.AddUndefinedUnion(callExpr.Type)
+						tern := &schema.Expr{
 							Kind: "ternary", Type: retT,
-							Cond: isNullCond, Then: &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}, Else: callExpr,
+							Cond: isNullCond, Then: &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}, Else: callExpr,
 							Span: sp,
 						}
-						return &tsfgHirExpr{Kind: "seq", Type: retT, Args: []*tsfgHirExpr{recvAssign, tern}, Span: sp}
+						return &schema.Expr{Kind: "seq", Type: retT, Args: []*schema.Expr{recvAssign, tern}, Span: sp}
 					}
-					propGet := &tsfgHirExpr{
+					propGet := &schema.Expr{
 						Kind: "prop_get", Type: ft, Name: mname, OwnerType: td.ID, FieldIndex: fIdx,
 						Receiver: recv, Optional: false, Span: sp,
 					}
-					nnProp := &tsfgHirExpr{Kind: "non_null", Type: removeNullishUnion(ft), Left: propGet, Span: sp}
+					nnProp := &schema.Expr{Kind: "non_null", Type: types.RemoveNullishUnion(ft), Left: propGet, Span: sp}
 					return c.lowerIndirectCall(nnProp, ce.Arguments, false, scope, sp, node)
 				}
 				propKind := "prop_get"
@@ -8402,14 +8197,14 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 				if isOpt && (propOpt || optChainPa) {
 					propKind = "opt_prop"
 					propIsOpt = true
-					ft = addUndefinedUnion(ft)
+					ft = types.AddUndefinedUnion(ft)
 				}
-				propExpr := &tsfgHirExpr{
+				propExpr := &schema.Expr{
 					Kind: propKind, Type: ft, Name: mname, OwnerType: td.ID, FieldIndex: fIdx,
 					Receiver: recv, Optional: propIsOpt, Span: sp,
 				}
-				if unwrappedNonNull && !isOpt && removeNullishUnion(propExpr.Type) != propExpr.Type {
-					propExpr = &tsfgHirExpr{Kind: "non_null", Type: removeNullishUnion(propExpr.Type), Left: propExpr, Span: sp}
+				if unwrappedNonNull && !isOpt && types.RemoveNullishUnion(propExpr.Type) != propExpr.Type {
+					propExpr = &schema.Expr{Kind: "non_null", Type: types.RemoveNullishUnion(propExpr.Type), Left: propExpr, Span: sp}
 				}
 				return c.lowerIndirectCall(propExpr, ce.Arguments, isOpt, scope, sp, node)
 			}
@@ -8431,49 +8226,49 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 				if getRet == "" {
 					getRet = c.resolveCheckerType(c.check.GetTypeAtLocation(calleeNode), fb.checkerSubst, 0)
 				}
-				if !outerChainGuarded && removeNullishUnion(recv.Type) != recv.Type {
+				if !outerChainGuarded && types.RemoveNullishUnion(recv.Type) != recv.Type {
 					tmpRecv := fb.allocTemp("recv", recv.Type, sp)
-					recvLocal := &tsfgHirExpr{Kind: "local", Type: recv.Type, Name: tmpRecv, Span: sp}
-					recvAssign := &tsfgHirExpr{Kind: "assign", Type: recv.Type, Op: "=", Left: recvLocal, Right: recv, Span: sp}
-					isNullCond := &tsfgHirExpr{
+					recvLocal := &schema.Expr{Kind: "local", Type: recv.Type, Name: tmpRecv, Span: sp}
+					recvAssign := &schema.Expr{Kind: "assign", Type: recv.Type, Op: "=", Left: recvLocal, Right: recv, Span: sp}
+					isNullCond := &schema.Expr{
 						Kind: "binary", Op: "||", Type: "bool",
-						Left:  &tsfgHirExpr{Kind: "binary", Op: "===", Type: "bool", Left: recvLocal, Right: &tsfgHirExpr{Kind: "null", Type: "null", Span: sp}, Span: sp},
-						Right: &tsfgHirExpr{Kind: "binary", Op: "===", Type: "bool", Left: recvLocal, Right: &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}, Span: sp},
+						Left:  &schema.Expr{Kind: "binary", Op: "===", Type: "bool", Left: recvLocal, Right: &schema.Expr{Kind: "null", Type: "null", Span: sp}, Span: sp},
+						Right: &schema.Expr{Kind: "binary", Op: "===", Type: "bool", Left: recvLocal, Right: &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}, Span: sp},
 						Span:  sp,
 					}
-					nonNullRecv := &tsfgHirExpr{Kind: "local", Type: td.ID, Name: tmpRecv, Span: sp}
-					getCall := &tsfgHirExpr{
+					nonNullRecv := &schema.Expr{Kind: "local", Type: td.ID, Name: tmpRecv, Span: sp}
+					getCall := &schema.Expr{
 						Kind: "method_call", Type: getRet, Name: mname, Target: gslot.FunctionID,
 						OwnerType: td.ID, VtableSlot: gslot.VtableSlot, Receiver: nonNullRecv, Optional: false, Span: sp,
 					}
 					calleeExpr := getCall
-					if removeNullishUnion(getRet) != getRet {
-						calleeExpr = &tsfgHirExpr{Kind: "non_null", Type: removeNullishUnion(getRet), Left: getCall, Span: sp}
+					if types.RemoveNullishUnion(getRet) != getRet {
+						calleeExpr = &schema.Expr{Kind: "non_null", Type: types.RemoveNullishUnion(getRet), Left: getCall, Span: sp}
 					}
 					callExpr := c.lowerIndirectCall(calleeExpr, ce.Arguments, false, scope, sp, node)
-					retT := addUndefinedUnion(callExpr.Type)
-					tern := &tsfgHirExpr{
+					retT := types.AddUndefinedUnion(callExpr.Type)
+					tern := &schema.Expr{
 						Kind: "ternary", Type: retT,
-						Cond: isNullCond, Then: &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}, Else: callExpr,
+						Cond: isNullCond, Then: &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}, Else: callExpr,
 						Span: sp,
 					}
-					return &tsfgHirExpr{Kind: "seq", Type: retT, Args: []*tsfgHirExpr{recvAssign, tern}, Span: sp}
+					return &schema.Expr{Kind: "seq", Type: retT, Args: []*schema.Expr{recvAssign, tern}, Span: sp}
 				}
-				getCall := &tsfgHirExpr{
+				getCall := &schema.Expr{
 					Kind: "method_call", Type: getRet, Name: mname, Target: gslot.FunctionID,
 					OwnerType: td.ID, VtableSlot: gslot.VtableSlot, Receiver: recv, Optional: false, Span: sp,
 				}
 				calleeExpr := getCall
-				if unwrappedNonNull && !isOpt && removeNullishUnion(getRet) != getRet {
-					calleeExpr = &tsfgHirExpr{Kind: "non_null", Type: removeNullishUnion(getRet), Left: getCall, Span: sp}
+				if unwrappedNonNull && !isOpt && types.RemoveNullishUnion(getRet) != getRet {
+					calleeExpr = &schema.Expr{Kind: "non_null", Type: types.RemoveNullishUnion(getRet), Left: getCall, Span: sp}
 				}
 				return c.lowerIndirectCall(calleeExpr, ce.Arguments, isOpt, scope, sp, node)
 			}
-		} else if parts := splitUnionTopLevel(baseType); len(parts) > 1 {
+		} else if parts := types.SplitUnionTopLevel(baseType); len(parts) > 1 {
 			// Method call on a union of classes/interfaces (`(A | B).foo()`), including mixed method-slot
 			// and callable property/getter arms (`interface M1 { m?(): i8 } interface M2 { m?: () => i8 }`):
 			// dispatch polymorphically keeping OwnerType as the full union and preserving exact scalar return types!
-			var armSigs []hirCallableArm
+			var armSigs []schema.CallableArm
 			firstVSlot := 0
 			hasFirstVSlot := false
 			hasCallableFieldArm := false
@@ -8504,7 +8299,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 					if strings.HasPrefix(pTD.ID, "ro:deep:") && rt != "" && rt != "unknown" {
 						rt = c.makeDeepReadonlyType(rt, 0)
 					}
-					armSigs = append(armSigs, hirCallableArm{params: ps, ret: rt})
+					armSigs = append(armSigs, schema.CallableArm{Params: ps, Ret: rt})
 				} else if found, _, _, getterSlot, arms, hasNonCallable, hasNullish, hasUnknown := c.resolveCallableMemberField(pTD, mname); found && !hasNonCallable && !hasUnknown && (len(arms) > 0 || hasNullish) {
 					hasCallableFieldArm = true
 					if hasNullish {
@@ -8528,20 +8323,20 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 				}
 				var retTypes []string
 				for _, sig := range armSigs {
-					if sig.ret != "" && sig.ret != "unknown" {
-						retTypes = append(retTypes, sig.ret)
+					if sig.Ret != "" && sig.Ret != "unknown" {
+						retTypes = append(retTypes, sig.Ret)
 					}
 				}
 				// Lower arguments using parameter hints from the first matching arm, then verify scalar compatibility against ALL arms!
-				var args []*tsfgHirExpr
+				var args []*schema.Expr
 				paramIdx := 0
 				sawSpread := false
 				armParamCount := func(si int) int {
-					return len(armSigs[si].params)
+					return len(armSigs[si].Params)
 				}
 				armParamType := func(si, idx int) string {
-					if idx < len(armSigs[si].params) {
-						return armSigs[si].params[idx]
+					if idx < len(armSigs[si].Params) {
+						return armSigs[si].Params[idx]
 					}
 					return ""
 				}
@@ -8550,7 +8345,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 						if a.Kind == ast.KindSpreadElement {
 							sawSpread = true
 							argExpr := c.lowerExpr(a, "", scope)
-							if sTuple := parseTupleTypes(removeNullishUnion(argExpr.Type)); len(sTuple) > 0 {
+							if sTuple := types.ParseTupleTypes(types.RemoveNullishUnion(argExpr.Type)); len(sTuple) > 0 {
 								for _, se := range sTuple {
 									for si := range armSigs {
 										if armPt := armParamType(si, paramIdx); armPt != "" {
@@ -8602,17 +8397,17 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 						fmt.Sprintf("union method '%s' on '%s' has mismatched parameter arity across arms (%d vs %d); narrow the receiver before calling", mname, baseType, minArmParams, maxArmParams), fb.file, node)
 				} else if !sawSpread {
 					for j := paramIdx; j < maxArmParams; j++ {
-						args = append(args, &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp})
+						args = append(args, &schema.Expr{Kind: "undef", Type: "undefined", Span: sp})
 					}
 				}
 				retT := c.resolveCheckerType(c.check.GetTypeAtLocation(node), fb.checkerSubst, 0)
 				if len(retTypes) > 0 {
-					retT = canonicalUnion(retTypes)
+					retT = types.CanonicalUnion(retTypes)
 				}
 				if isOpt {
-					retT = addUndefinedUnion(retT)
+					retT = types.AddUndefinedUnion(retT)
 				}
-				mCall := &tsfgHirExpr{
+				mCall := &schema.Expr{
 					Kind: "method_call", Type: retT, Name: mname, Target: "",
 					OwnerType: baseType, VtableSlot: firstVSlot, Receiver: recv, Args: args,
 					Optional: isOpt, Span: sp,
@@ -8620,9 +8415,9 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 				if anyOptOrNullishArm {
 					var sigParts []string
 					for _, s := range armSigs {
-						sigParts = append(sigParts, formatFnSigType(s.params, s.ret))
+						sigParts = append(sigParts, types.FormatFnSigType(s.Params, s.Ret))
 					}
-					fnUnion := canonicalUnion(sigParts)
+					fnUnion := types.CanonicalUnion(sigParts)
 					return c.wrapOptionalMethodCallWithGuard(fb, recv, baseType, mname, fnUnion, mCall, isOpt, unwrappedNonNull, optional, sp)
 				}
 				return mCall
@@ -8637,7 +8432,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 			fb.directCalls[selfFn.ID] = true
 			args := c.lowerCallArgs(ce.Arguments, selfFn, 0, scope, sp)
 			retT := selfFn.ReturnType
-			return &tsfgHirExpr{Kind: "call", Type: retT, Name: selfFn.Name, Target: selfFn.ID, Args: args, Span: sp}
+			return &schema.Expr{Kind: "call", Type: retT, Name: selfFn.Name, Target: selfFn.ID, Args: args, Span: sp}
 		}
 		if fnDecl, ok := c.funcDecls[sym]; ok {
 			if _, defScope := scope.lookup(sym, ce.Expression.Text()); defScope == nil {
@@ -8655,8 +8450,8 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 	callOpt := optional || (!outerChainGuarded && ast.IsOptionalChain(node))
 	if recvOverride != nil && calleeNode != nil && calleeNode.Kind == ast.KindPropertyAccessExpression {
 		callee := c.lowerPropAccessWithRecv(calleeNode, scope, sp, recvOverride, outerChainGuarded)
-		if unwrappedNonNull && !callOpt && removeNullishUnion(callee.Type) != callee.Type {
-			callee = &tsfgHirExpr{Kind: "non_null", Type: removeNullishUnion(callee.Type), Left: callee, Span: sp}
+		if unwrappedNonNull && !callOpt && types.RemoveNullishUnion(callee.Type) != callee.Type {
+			callee = &schema.Expr{Kind: "non_null", Type: types.RemoveNullishUnion(callee.Type), Left: callee, Span: sp}
 		}
 		return c.lowerIndirectCall(callee, ce.Arguments, callOpt, scope, sp, node)
 	}
@@ -8664,7 +8459,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 	return c.lowerIndirectCall(callee, ce.Arguments, callOpt, scope, sp, node)
 }
 
-func (c *hirCompiler) lowerAmbientFuncCall(ce *ast.CallExpression, ambDecl *ast.Node, expectedType string, scope *hirScope, sp tsfgHirSpan) *tsfgHirExpr {
+func (c *hirCompiler) lowerAmbientFuncCall(ce *ast.CallExpression, ambDecl *ast.Node, expectedType string, scope *hirScope, sp schema.Span) *schema.Expr {
 	fb := scope.fn
 	fb.effects["host_call"] = true
 	fd := ambDecl.AsFunctionDeclaration()
@@ -8681,14 +8476,14 @@ func (c *hirCompiler) lowerAmbientFuncCall(ce *ast.CallExpression, ambDecl *ast.
 	var ambParamTypes []string
 	fixedParamCount := 0
 	sawRest := false
-	for _, p := range runtimeParamNodes(fd.Parameters) {
+	for _, p := range schema.RuntimeParamNodes(fd.Parameters) {
 		pd := p.AsParameterDeclaration()
 		pt := ""
 		if pd.Type != nil {
 			pt = c.resolveTypeNode(pd.Type, subst, 0)
 		}
 		if pd.QuestionToken != nil || pd.Initializer != nil {
-			pt = addUndefinedUnion(pt)
+			pt = types.AddUndefinedUnion(pt)
 		}
 		ambParamTypes = append(ambParamTypes, pt)
 		if pd.DotDotDotToken != nil {
@@ -8710,7 +8505,7 @@ func (c *hirCompiler) lowerAmbientFuncCall(ce *ast.CallExpression, ambDecl *ast.
 		}
 		if !hasSpread {
 			for len(args) < fixedParamCount {
-				args = append(args, &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp})
+				args = append(args, &schema.Expr{Kind: "undef", Type: "undefined", Span: sp})
 			}
 		}
 	}
@@ -8724,10 +8519,10 @@ func (c *hirCompiler) lowerAmbientFuncCall(ce *ast.CallExpression, ambDecl *ast.
 		name = ns + "." + name
 	}
 	ambID := fmt.Sprintf("extern:%s:%s", ambSF.FileName(), name)
-	return &tsfgHirExpr{Kind: "call", Type: retT, Name: name, Target: ambID, Args: args, Span: sp}
+	return &schema.Expr{Kind: "call", Type: retT, Name: name, Target: ambID, Args: args, Span: sp}
 }
 
-func (c *hirCompiler) tryLowerSetterIncDec(operand *ast.Node, op string, prefix bool, scope *hirScope, sp tsfgHirSpan) *tsfgHirExpr {
+func (c *hirCompiler) tryLowerSetterIncDec(operand *ast.Node, op string, prefix bool, scope *hirScope, sp schema.Span) *schema.Expr {
 	lhsNode := operand
 	for lhsNode != nil && lhsNode.Kind == ast.KindParenthesizedExpression {
 		lhsNode = lhsNode.AsParenthesizedExpression().Expression
@@ -8754,13 +8549,13 @@ func (c *hirCompiler) tryLowerSetterIncDec(operand *ast.Node, op string, prefix 
 						paramT, _ = c.resolveMemberField(baseTD.ID, prop)
 					}
 					c.checkBinaryScalarOperands(op[:1], paramT, paramT, sf, operand)
-					var recvExpr *tsfgHirExpr
+					var recvExpr *schema.Expr
 					if b, defScope := scope.lookup(nil, "this"); b != nil && defScope.fn != fb {
 						recvExpr = c.captureBinding(nil, b, defScope, fb, sp)
 					} else {
-						recvExpr = &tsfgHirExpr{Kind: "this", Type: fb.ownerClass, Span: sp}
+						recvExpr = &schema.Expr{Kind: "this", Type: fb.ownerClass, Span: sp}
 					}
-					var curRead *tsfgHirExpr
+					var curRead *schema.Expr
 					if getter := c.findMethod(baseTD, prop, "getter"); getter != nil {
 						if getter.FunctionID != "" {
 							fb.directCalls[getter.FunctionID] = true
@@ -8776,41 +8571,41 @@ func (c *hirCompiler) tryLowerSetterIncDec(operand *ast.Node, op string, prefix 
 						} else if getter.ReturnType != "" {
 							getRet = getter.ReturnType
 						}
-						curRead = &tsfgHirExpr{
+						curRead = &schema.Expr{
 							Kind: "super_method", Type: getRet, Name: prop, Target: getter.FunctionID,
-							OwnerType: baseTD.ID, Receiver: recvExpr, Span: nodeHirSpan(sf, operand),
+							OwnerType: baseTD.ID, Receiver: recvExpr, Span: schema.NodeSpan(sf, operand),
 						}
 					} else {
 						if c.checkWriteOnlySetterRead(baseTD.ID, prop, sf, operand) {
-							return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+							return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 						}
 						fType, fIdx := c.resolveMemberField(baseTD.ID, prop)
-						curRead = &tsfgHirExpr{
+						curRead = &schema.Expr{
 							Kind: "prop_get", Type: fType, Name: prop, OwnerType: baseTD.ID, FieldIndex: fIdx,
-							Receiver: recvExpr, Span: nodeHirSpan(sf, operand),
+							Receiver: recvExpr, Span: schema.NodeSpan(sf, operand),
 						}
 					}
 					c.checkScalarCompat(paramT, curRead.Type, sf, operand)
 					c.checkBinaryScalarOperands(op[:1], curRead.Type, paramT, sf, operand)
 					tmpOld := fb.allocTemp("old", paramT, sp)
-					oldLocal := &tsfgHirExpr{Kind: "local", Type: paramT, Name: tmpOld, Span: sp}
+					oldLocal := &schema.Expr{Kind: "local", Type: paramT, Name: tmpOld, Span: sp}
 					binOp := "+"
 					if op == "--" {
 						binOp = "-"
 					}
-					var oneExpr *tsfgHirExpr
+					var oneExpr *schema.Expr
 					if paramT == "f16" || paramT == "f32" || paramT == "f64" {
-						valStr, bitsHex, _ := parseFloatLiteralToTarget("1", false, paramT)
-						oneExpr = &tsfgHirExpr{Kind: "float_lit", Type: paramT, FloatVal: valStr, FloatBits: bitsHex, Span: sp}
+						valStr, bitsHex, _ := compat.ParseFloatLiteralToTarget("1", false, paramT)
+						oneExpr = &schema.Expr{Kind: "float_lit", Type: paramT, FloatVal: valStr, FloatBits: bitsHex, Span: sp}
 					} else {
 						t := paramT
 						if t == "" {
 							t = "i32"
 						}
-						oneExpr = &tsfgHirExpr{Kind: "int_lit", Type: t, IntVal: "1", Span: sp}
+						oneExpr = &schema.Expr{Kind: "int_lit", Type: t, IntVal: "1", Span: sp}
 					}
 					tmpNew := fb.allocTemp("new", paramT, sp)
-					newLocal := &tsfgHirExpr{Kind: "local", Type: paramT, Name: tmpNew, Span: sp}
+					newLocal := &schema.Expr{Kind: "local", Type: paramT, Name: tmpNew, Span: sp}
 					if setter.FunctionID != "" {
 						fb.directCalls[setter.FunctionID] = true
 						if strings.HasPrefix(setter.FunctionID, "extern:") {
@@ -8821,12 +8616,12 @@ func (c *hirCompiler) tryLowerSetterIncDec(operand *ast.Node, op string, prefix 
 					if prefix {
 						resultLocal = newLocal
 					}
-					return &tsfgHirExpr{
+					return &schema.Expr{
 						Kind: "seq", Type: paramT, Prefix: prefix,
-						Args: []*tsfgHirExpr{
+						Args: []*schema.Expr{
 							{Kind: "assign", Type: paramT, Op: "=", Left: oldLocal, Right: curRead, Span: sp},
-							{Kind: "assign", Type: paramT, Op: "=", Left: newLocal, Right: &tsfgHirExpr{Kind: "binary", Type: paramT, Op: binOp, Left: oldLocal, Right: oneExpr, Span: sp}, Span: sp},
-							{Kind: "super_method", Type: "void", Name: prop, Target: setter.FunctionID, OwnerType: baseTD.ID, Receiver: recvExpr, Args: []*tsfgHirExpr{newLocal}, Span: sp},
+							{Kind: "assign", Type: paramT, Op: "=", Left: newLocal, Right: &schema.Expr{Kind: "binary", Type: paramT, Op: binOp, Left: oldLocal, Right: oneExpr, Span: sp}, Span: sp},
+							{Kind: "super_method", Type: "void", Name: prop, Target: setter.FunctionID, OwnerType: baseTD.ID, Receiver: recvExpr, Args: []*schema.Expr{newLocal}, Span: sp},
 							resultLocal,
 						},
 						Span: sp,
@@ -8856,7 +8651,7 @@ func (c *hirCompiler) tryLowerSetterIncDec(operand *ast.Node, op string, prefix 
 			}
 		}
 		c.checkBinaryScalarOperands(op[:1], paramT, paramT, sf, operand)
-		var curRead *tsfgHirExpr
+		var curRead *schema.Expr
 		if sGetterFn != nil || sGetterSlot != nil {
 			getterID := ""
 			getRet := paramT
@@ -8877,35 +8672,35 @@ func (c *hirCompiler) tryLowerSetterIncDec(operand *ast.Node, op string, prefix 
 					fb.effects["host_call"] = true
 				}
 			}
-			curRead = &tsfgHirExpr{Kind: "call", Type: getRet, Name: prop, Target: getterID, Span: nodeHirSpan(sf, operand)}
+			curRead = &schema.Expr{Kind: "call", Type: getRet, Name: prop, Target: getterID, Span: schema.NodeSpan(sf, operand)}
 		} else {
 			c.addError("r01-d-scalar-type", "r01-conversions", "types",
 				fmt.Sprintf("cannot read write-only static setter property '%s'", prop), sf, operand)
-			return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+			return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 		}
 		if curRead.Type != "undefined" {
 			c.checkScalarCompat(paramT, curRead.Type, sf, operand)
 			c.checkBinaryScalarOperands(op[:1], curRead.Type, paramT, sf, operand)
 		}
 		tmpOld := fb.allocTemp("old", paramT, sp)
-		oldLocal := &tsfgHirExpr{Kind: "local", Type: paramT, Name: tmpOld, Span: sp}
+		oldLocal := &schema.Expr{Kind: "local", Type: paramT, Name: tmpOld, Span: sp}
 		binOp := "+"
 		if op == "--" {
 			binOp = "-"
 		}
-		var oneExpr *tsfgHirExpr
+		var oneExpr *schema.Expr
 		if paramT == "f16" || paramT == "f32" || paramT == "f64" {
-			valStr, bitsHex, _ := parseFloatLiteralToTarget("1", false, paramT)
-			oneExpr = &tsfgHirExpr{Kind: "float_lit", Type: paramT, FloatVal: valStr, FloatBits: bitsHex, Span: sp}
+			valStr, bitsHex, _ := compat.ParseFloatLiteralToTarget("1", false, paramT)
+			oneExpr = &schema.Expr{Kind: "float_lit", Type: paramT, FloatVal: valStr, FloatBits: bitsHex, Span: sp}
 		} else {
 			t := paramT
 			if t == "" {
 				t = "i32"
 			}
-			oneExpr = &tsfgHirExpr{Kind: "int_lit", Type: t, IntVal: "1", Span: sp}
+			oneExpr = &schema.Expr{Kind: "int_lit", Type: t, IntVal: "1", Span: sp}
 		}
 		tmpNew := fb.allocTemp("new", paramT, sp)
-		newLocal := &tsfgHirExpr{Kind: "local", Type: paramT, Name: tmpNew, Span: sp}
+		newLocal := &schema.Expr{Kind: "local", Type: paramT, Name: tmpNew, Span: sp}
 		if setterID != "" {
 			fb.directCalls[setterID] = true
 			if strings.HasPrefix(setterID, "extern:") {
@@ -8916,12 +8711,12 @@ func (c *hirCompiler) tryLowerSetterIncDec(operand *ast.Node, op string, prefix 
 		if prefix {
 			resultExpr = newLocal
 		}
-		return &tsfgHirExpr{
+		return &schema.Expr{
 			Kind: "seq", Type: paramT, Prefix: prefix,
-			Args: []*tsfgHirExpr{
+			Args: []*schema.Expr{
 				{Kind: "assign", Type: paramT, Op: "=", Left: oldLocal, Right: curRead, Span: sp},
-				{Kind: "assign", Type: paramT, Op: "=", Left: newLocal, Right: &tsfgHirExpr{Kind: "binary", Type: paramT, Op: binOp, Left: oldLocal, Right: oneExpr, Span: sp}, Span: sp},
-				{Kind: "call", Type: "void", Name: prop, Target: setterID, Args: []*tsfgHirExpr{newLocal}, Span: sp},
+				{Kind: "assign", Type: paramT, Op: "=", Left: newLocal, Right: &schema.Expr{Kind: "binary", Type: paramT, Op: binOp, Left: oldLocal, Right: oneExpr, Span: sp}, Span: sp},
+				{Kind: "call", Type: "void", Name: prop, Target: setterID, Args: []*schema.Expr{newLocal}, Span: sp},
 				resultExpr,
 			},
 			Span: sp,
@@ -8932,7 +8727,7 @@ func (c *hirCompiler) tryLowerSetterIncDec(operand *ast.Node, op string, prefix 
 	td := c.typeByID[recvT]
 	if td == nil {
 		// Support union receivers `(A | B).val++` / `++(A | B).val` when any arm has a getter or setter!
-		if unionParts := splitUnionTopLevel(removeNullishUnion(recvT)); len(unionParts) > 1 {
+		if unionParts := types.SplitUnionTopLevel(types.RemoveNullishUnion(recvT)); len(unionParts) > 1 {
 			anyAccessor := false
 			allSetters := true
 			allValid := true
@@ -8951,14 +8746,14 @@ func (c *hirCompiler) tryLowerSetterIncDec(operand *ast.Node, op string, prefix 
 				if !hasS {
 					allSetters = false
 				}
-				if !hasG && !hasS && findFieldIndex(armTD, prop) < 0 {
+				if !hasG && !hasS && schema.FindFieldIndex(armTD, prop) < 0 {
 					allValid = false
 					break
 				}
 			}
 			if allValid && anyAccessor {
 				if c.checkWriteOnlySetterRead(recvT, prop, sf, operand) {
-					return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+					return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 				}
 				recv := c.lowerExpr(pa.Expression, "", scope)
 				c.recordWriteEffect(recv, fb)
@@ -9010,43 +8805,43 @@ func (c *hirCompiler) tryLowerSetterIncDec(operand *ast.Node, op string, prefix 
 				}
 				c.checkBinaryScalarOperands(op[:1], propT, propT, sf, operand)
 				tmpRecv := fb.allocTemp("recv", recv.Type, sp)
-				recvLocal := &tsfgHirExpr{Kind: "local", Type: recv.Type, Name: tmpRecv, Span: sp}
-				recvAssign := &tsfgHirExpr{Kind: "assign", Type: recv.Type, Op: "=", Left: recvLocal, Right: recv, Span: sp}
-				curRead := &tsfgHirExpr{Kind: "method_call", Type: propT, Name: prop, OwnerType: recv.Type, Receiver: recvLocal, Span: nodeHirSpan(sf, operand)}
+				recvLocal := &schema.Expr{Kind: "local", Type: recv.Type, Name: tmpRecv, Span: sp}
+				recvAssign := &schema.Expr{Kind: "assign", Type: recv.Type, Op: "=", Left: recvLocal, Right: recv, Span: sp}
+				curRead := &schema.Expr{Kind: "method_call", Type: propT, Name: prop, OwnerType: recv.Type, Receiver: recvLocal, Span: schema.NodeSpan(sf, operand)}
 				tmpOld := fb.allocTemp("old", propT, sp)
-				oldLocal := &tsfgHirExpr{Kind: "local", Type: propT, Name: tmpOld, Span: sp}
-				oldAssign := &tsfgHirExpr{Kind: "assign", Type: propT, Op: "=", Left: oldLocal, Right: curRead, Span: sp}
+				oldLocal := &schema.Expr{Kind: "local", Type: propT, Name: tmpOld, Span: sp}
+				oldAssign := &schema.Expr{Kind: "assign", Type: propT, Op: "=", Left: oldLocal, Right: curRead, Span: sp}
 				binOp := "+"
 				if op == "--" {
 					binOp = "-"
 				}
-				var oneExpr *tsfgHirExpr
+				var oneExpr *schema.Expr
 				if propT == "f16" || propT == "f32" || propT == "f64" {
-					valStr, bitsHex, _ := parseFloatLiteralToTarget("1", false, propT)
-					oneExpr = &tsfgHirExpr{Kind: "float_lit", Type: propT, FloatVal: valStr, FloatBits: bitsHex, Span: sp}
+					valStr, bitsHex, _ := compat.ParseFloatLiteralToTarget("1", false, propT)
+					oneExpr = &schema.Expr{Kind: "float_lit", Type: propT, FloatVal: valStr, FloatBits: bitsHex, Span: sp}
 				} else {
 					t := propT
 					if t == "" {
 						t = "i32"
 					}
-					oneExpr = &tsfgHirExpr{Kind: "int_lit", Type: t, IntVal: "1", Span: sp}
+					oneExpr = &schema.Expr{Kind: "int_lit", Type: t, IntVal: "1", Span: sp}
 				}
 				tmpNew := fb.allocTemp("new", propT, sp)
-				newLocal := &tsfgHirExpr{Kind: "local", Type: propT, Name: tmpNew, Span: sp}
-				newAssign := &tsfgHirExpr{Kind: "assign", Type: propT, Op: "=", Left: newLocal, Right: &tsfgHirExpr{Kind: "binary", Type: propT, Op: binOp, Left: oldLocal, Right: oneExpr, Span: sp}, Span: sp}
-				var writeExpr *tsfgHirExpr
+				newLocal := &schema.Expr{Kind: "local", Type: propT, Name: tmpNew, Span: sp}
+				newAssign := &schema.Expr{Kind: "assign", Type: propT, Op: "=", Left: newLocal, Right: &schema.Expr{Kind: "binary", Type: propT, Op: binOp, Left: oldLocal, Right: oneExpr, Span: sp}, Span: sp}
+				var writeExpr *schema.Expr
 				if allSetters {
-					writeExpr = &tsfgHirExpr{Kind: "method_call", Type: "void", Name: prop, OwnerType: recv.Type, Receiver: recvLocal, Args: []*tsfgHirExpr{newLocal}, Span: sp}
+					writeExpr = &schema.Expr{Kind: "method_call", Type: "void", Name: prop, OwnerType: recv.Type, Receiver: recvLocal, Args: []*schema.Expr{newLocal}, Span: sp}
 				} else {
-					writeExpr = &tsfgHirExpr{Kind: "prop_set", Type: propT, Op: "=", Name: prop, OwnerType: recv.Type, FieldIndex: -1, Receiver: recvLocal, Right: newLocal, Span: sp}
+					writeExpr = &schema.Expr{Kind: "prop_set", Type: propT, Op: "=", Name: prop, OwnerType: recv.Type, FieldIndex: -1, Receiver: recvLocal, Right: newLocal, Span: sp}
 				}
 				resultExpr := oldLocal
 				if prefix {
 					resultExpr = newLocal
 				}
-				return &tsfgHirExpr{
+				return &schema.Expr{
 					Kind: "seq", Type: propT, Prefix: prefix,
-					Args: []*tsfgHirExpr{recvAssign, oldAssign, newAssign, writeExpr, resultExpr},
+					Args: []*schema.Expr{recvAssign, oldAssign, newAssign, writeExpr, resultExpr},
 					Span: sp,
 				}
 			}
@@ -9075,10 +8870,10 @@ func (c *hirCompiler) tryLowerSetterIncDec(operand *ast.Node, op string, prefix 
 	// Evaluate receiver ONCE into temp local, save old value, compute next value, invoke void setter,
 	// and yield `newVal` for prefix (`++h.val`) or `oldVal` for postfix (`h.val++`)!
 	tmpRecv := fb.allocTemp("recv", td.ID, sp)
-	recvLocal := &tsfgHirExpr{Kind: "local", Type: td.ID, Name: tmpRecv, Span: sp}
-	recvAssign := &tsfgHirExpr{Kind: "assign", Type: td.ID, Op: "=", Left: recvLocal, Right: recv, Span: sp}
+	recvLocal := &schema.Expr{Kind: "local", Type: td.ID, Name: tmpRecv, Span: sp}
+	recvAssign := &schema.Expr{Kind: "assign", Type: td.ID, Op: "=", Left: recvLocal, Right: recv, Span: sp}
 
-	var curRead *tsfgHirExpr
+	var curRead *schema.Expr
 	if getter := c.findMethod(td, prop, "getter"); getter != nil {
 		if getter.FunctionID != "" {
 			fb.directCalls[getter.FunctionID] = true
@@ -9096,45 +8891,45 @@ func (c *hirCompiler) tryLowerSetterIncDec(operand *ast.Node, op string, prefix 
 		if getRet == "" || getRet == "void" {
 			getRet = paramT
 		}
-		curRead = &tsfgHirExpr{
+		curRead = &schema.Expr{
 			Kind: "method_call", Type: getRet, Name: prop, Target: getter.FunctionID,
-			OwnerType: td.ID, VtableSlot: getter.VtableSlot, Receiver: recvLocal, Span: nodeHirSpan(sf, operand),
+			OwnerType: td.ID, VtableSlot: getter.VtableSlot, Receiver: recvLocal, Span: schema.NodeSpan(sf, operand),
 		}
 	} else {
 		if c.checkWriteOnlySetterRead(td.ID, prop, sf, operand) {
-			return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+			return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 		}
 		fType, fIdx := c.resolveMemberField(td.ID, prop)
-		curRead = &tsfgHirExpr{
+		curRead = &schema.Expr{
 			Kind: "prop_get", Type: fType, Name: prop, OwnerType: td.ID, FieldIndex: fIdx,
-			Receiver: recvLocal, Span: nodeHirSpan(sf, operand),
+			Receiver: recvLocal, Span: schema.NodeSpan(sf, operand),
 		}
 	}
 	c.checkScalarCompat(paramT, curRead.Type, sf, operand)
 	c.checkBinaryScalarOperands(op[:1], curRead.Type, paramT, sf, operand)
 	tmpOld := fb.allocTemp("old", paramT, sp)
-	oldLocal := &tsfgHirExpr{Kind: "local", Type: paramT, Name: tmpOld, Span: sp}
-	oldAssign := &tsfgHirExpr{Kind: "assign", Type: paramT, Op: "=", Left: oldLocal, Right: curRead, Span: sp}
+	oldLocal := &schema.Expr{Kind: "local", Type: paramT, Name: tmpOld, Span: sp}
+	oldAssign := &schema.Expr{Kind: "assign", Type: paramT, Op: "=", Left: oldLocal, Right: curRead, Span: sp}
 
 	binOp := "+"
 	if op == "--" {
 		binOp = "-"
 	}
-	var oneExpr *tsfgHirExpr
+	var oneExpr *schema.Expr
 	if paramT == "f16" || paramT == "f32" || paramT == "f64" {
-		valStr, bitsHex, _ := parseFloatLiteralToTarget("1", false, paramT)
-		oneExpr = &tsfgHirExpr{Kind: "float_lit", Type: paramT, FloatVal: valStr, FloatBits: bitsHex, Span: sp}
+		valStr, bitsHex, _ := compat.ParseFloatLiteralToTarget("1", false, paramT)
+		oneExpr = &schema.Expr{Kind: "float_lit", Type: paramT, FloatVal: valStr, FloatBits: bitsHex, Span: sp}
 	} else {
 		t := paramT
 		if t == "" {
 			t = "i32"
 		}
-		oneExpr = &tsfgHirExpr{Kind: "int_lit", Type: t, IntVal: "1", Span: sp}
+		oneExpr = &schema.Expr{Kind: "int_lit", Type: t, IntVal: "1", Span: sp}
 	}
 	tmpNew := fb.allocTemp("new", paramT, sp)
-	newLocal := &tsfgHirExpr{Kind: "local", Type: paramT, Name: tmpNew, Span: sp}
-	nextVal := &tsfgHirExpr{Kind: "binary", Type: paramT, Op: binOp, Left: oldLocal, Right: oneExpr, Span: sp}
-	newAssign := &tsfgHirExpr{Kind: "assign", Type: paramT, Op: "=", Left: newLocal, Right: nextVal, Span: sp}
+	newLocal := &schema.Expr{Kind: "local", Type: paramT, Name: tmpNew, Span: sp}
+	nextVal := &schema.Expr{Kind: "binary", Type: paramT, Op: binOp, Left: oldLocal, Right: oneExpr, Span: sp}
+	newAssign := &schema.Expr{Kind: "assign", Type: paramT, Op: "=", Left: newLocal, Right: nextVal, Span: sp}
 
 	if setter.FunctionID != "" {
 		fb.directCalls[setter.FunctionID] = true
@@ -9142,27 +8937,27 @@ func (c *hirCompiler) tryLowerSetterIncDec(operand *ast.Node, op string, prefix 
 			fb.effects["host_call"] = true
 		}
 	}
-	setterCall := &tsfgHirExpr{
+	setterCall := &schema.Expr{
 		Kind: "method_call", Type: "void", Name: prop, Target: setter.FunctionID,
 		OwnerType: td.ID, VtableSlot: setter.VtableSlot, Receiver: recvLocal,
-		Args: []*tsfgHirExpr{newLocal}, Span: sp,
+		Args: []*schema.Expr{newLocal}, Span: sp,
 	}
 	resultExpr := oldLocal
 	if prefix {
 		resultExpr = newLocal
 	}
-	return &tsfgHirExpr{
+	return &schema.Expr{
 		Kind: "seq", Type: paramT, Prefix: prefix,
-		Args: []*tsfgHirExpr{recvAssign, oldAssign, newAssign, setterCall, resultExpr},
+		Args: []*schema.Expr{recvAssign, oldAssign, newAssign, setterCall, resultExpr},
 		Span: sp,
 	}
 }
 
-func (c *hirCompiler) extractCallTypeArgs(ce *ast.CallExpression, decl *ast.Node, ownerTD *tsfgHirTypeDecl, scope *hirScope) ([]string, map[*checker.Type]*checker.Type) {
+func (c *hirCompiler) extractCallTypeArgs(ce *ast.CallExpression, decl *ast.Node, ownerTD *schema.TypeDecl, scope *hirScope) ([]string, map[*checker.Type]*checker.Type) {
 	return c.extractCallTypeArgsWithExpected(ce, decl, ownerTD, "", scope)
 }
 
-func (c *hirCompiler) extractCallTypeArgsWithExpected(ce *ast.CallExpression, decl *ast.Node, ownerTD *tsfgHirTypeDecl, expectedType string, scope *hirScope) ([]string, map[*checker.Type]*checker.Type) {
+func (c *hirCompiler) extractCallTypeArgsWithExpected(ce *ast.CallExpression, decl *ast.Node, ownerTD *schema.TypeDecl, expectedType string, scope *hirScope) ([]string, map[*checker.Type]*checker.Type) {
 	fb := scope.fn
 	chSubst := map[*checker.Type]*checker.Type{}
 	for k, v := range fb.checkerSubst {
@@ -9186,35 +8981,35 @@ func (c *hirCompiler) extractCallTypeArgsWithExpected(ce *ast.CallExpression, de
 		if fd.TypeParameters != nil {
 			tpNodes = fd.TypeParameters.Nodes
 		}
-		paramNodes = runtimeParamNodes(fd.Parameters)
+		paramNodes = schema.RuntimeParamNodes(fd.Parameters)
 		retTypeNode = fd.Type
 	case ast.KindMethodDeclaration:
 		md := decl.AsMethodDeclaration()
 		if md.TypeParameters != nil {
 			tpNodes = md.TypeParameters.Nodes
 		}
-		paramNodes = runtimeParamNodes(md.Parameters)
+		paramNodes = schema.RuntimeParamNodes(md.Parameters)
 		retTypeNode = md.Type
 	case ast.KindFunctionType:
 		ft := decl.AsFunctionTypeNode()
 		if ft.TypeParameters != nil {
 			tpNodes = ft.TypeParameters.Nodes
 		}
-		paramNodes = runtimeParamNodes(ft.Parameters)
+		paramNodes = schema.RuntimeParamNodes(ft.Parameters)
 		retTypeNode = ft.Type
 	case ast.KindCallSignature:
 		cs := decl.AsCallSignatureDeclaration()
 		if cs.TypeParameters != nil {
 			tpNodes = cs.TypeParameters.Nodes
 		}
-		paramNodes = runtimeParamNodes(cs.Parameters)
+		paramNodes = schema.RuntimeParamNodes(cs.Parameters)
 		retTypeNode = cs.Type
 	case ast.KindMethodSignature:
 		ms := decl.AsMethodSignatureDeclaration()
 		if ms.TypeParameters != nil {
 			tpNodes = ms.TypeParameters.Nodes
 		}
-		paramNodes = runtimeParamNodes(ms.Parameters)
+		paramNodes = schema.RuntimeParamNodes(ms.Parameters)
 		retTypeNode = ms.Type
 	}
 	// Build callee-scope substitution for resolving declared `DefaultType`s on method type parameters:
@@ -9294,7 +9089,7 @@ func (c *hirCompiler) extractCallTypeArgsWithExpected(ce *ast.CallExpression, de
 				}
 				if a.Kind == ast.KindSpreadElement {
 					spType := c.inferExprHirType(a.AsSpreadElement().Expression, scope)
-					if sTuple := parseTupleTypes(removeNullishUnion(spType)); len(sTuple) > 0 {
+					if sTuple := types.ParseTupleTypes(types.RemoveNullishUnion(spType)); len(sTuple) > 0 {
 						for _, se := range sTuple {
 							if pIdx >= len(paramNodes) {
 								break
@@ -9305,7 +9100,7 @@ func (c *hirCompiler) extractCallTypeArgsWithExpected(ce *ast.CallExpression, de
 							pIdx++
 						}
 					} else if sElems := spreadElemTypes(spType); len(sElems) > 0 {
-						seUnion := canonicalUnion(sElems)
+						seUnion := types.CanonicalUnion(sElems)
 						for j := pIdx; j < len(paramNodes); j++ {
 							if pd := paramNodes[j].AsParameterDeclaration(); pd.Type != nil {
 								c.unifyTypePattern(pd.Type, seUnion, tpIdx, inferred)
@@ -9336,7 +9131,7 @@ func (c *hirCompiler) extractCallTypeArgsWithExpected(ce *ast.CallExpression, de
 				}
 				if a.Kind == ast.KindSpreadElement {
 					spType := c.inferExprHirType(a.AsSpreadElement().Expression, scope)
-					if sTuple := parseTupleTypes(removeNullishUnion(spType)); len(sTuple) > 0 {
+					if sTuple := types.ParseTupleTypes(types.RemoveNullishUnion(spType)); len(sTuple) > 0 {
 						pIdx += len(sTuple)
 					} else {
 						pIdx = len(paramNodes)
@@ -9397,12 +9192,12 @@ func (c *hirCompiler) inferClosureArgSigWithContext(closureNode *ast.Node, param
 	var bodyNode *ast.Node
 	if closureNode.Kind == ast.KindArrowFunction {
 		af := closureNode.AsArrowFunction()
-		params = runtimeParamNodes(af.Parameters)
+		params = schema.RuntimeParamNodes(af.Parameters)
 		retNode = af.Type
 		bodyNode = af.Body
 	} else {
 		fe := closureNode.AsFunctionExpression()
-		params = runtimeParamNodes(fe.Parameters)
+		params = schema.RuntimeParamNodes(fe.Parameters)
 		retNode = fe.Type
 		bodyNode = fe.Body
 	}
@@ -9420,7 +9215,7 @@ func (c *hirCompiler) inferClosureArgSigWithContext(closureNode *ast.Node, param
 		pt = pt.AsParenthesizedTypeNode().Type
 	}
 	if pt != nil && pt.Kind == ast.KindFunctionType {
-		expectedFnParams = runtimeParamNodes(pt.AsFunctionTypeNode().Parameters)
+		expectedFnParams = schema.RuntimeParamNodes(pt.AsFunctionTypeNode().Parameters)
 	}
 	inferScope := newHirScope(scope, fb, false)
 	pStrs := make([]string, len(params))
@@ -9446,11 +9241,11 @@ func (c *hirCompiler) inferClosureArgSigWithContext(closureNode *ast.Node, param
 	} else if bodyNode != nil {
 		retT = c.inferBodyReturnHirType(bodyNode, inferScope)
 	}
-	return formatFnSigType(pStrs, retT)
+	return types.FormatFnSigType(pStrs, retT)
 }
 
 
-func (c *hirCompiler) lowerDirectFuncCall(ce *ast.CallExpression, sym *ast.Symbol, fnDecl *ast.Node, expectedType string, scope *hirScope, sp tsfgHirSpan) *tsfgHirExpr {
+func (c *hirCompiler) lowerDirectFuncCall(ce *ast.CallExpression, sym *ast.Symbol, fnDecl *ast.Node, expectedType string, scope *hirScope, sp schema.Span) *schema.Expr {
 	fb := scope.fn
 	fd := fnDecl.AsFunctionDeclaration()
 	var fnID string
@@ -9471,7 +9266,7 @@ func (c *hirCompiler) lowerDirectFuncCall(ce *ast.CallExpression, sym *ast.Symbo
 		retT = c.ensureFunctionReturnType(hf)
 		name = hf.Name
 	}
-	return &tsfgHirExpr{Kind: "call", Type: retT, Name: name, Target: fnID, Args: args, Span: sp}
+	return &schema.Expr{Kind: "call", Type: retT, Name: name, Target: fnID, Args: args, Span: sp}
 }
 
 
@@ -9491,11 +9286,11 @@ func (c *hirCompiler) isPreludeBuiltin(ident *ast.Node) bool {
 		return true
 	}
 	declFile := ast.GetSourceFileOfNode(decl)
-	return declFile != nil && isTsfgPreludePath(declFile.FileName())
+	return declFile != nil && prelude.IsPath(declFile.FileName())
 }
 
-func (c *hirCompiler) lowerAndCheckCallArgs(argList *ast.NodeList, paramTypes []string, scope *hirScope, sp tsfgHirSpan, padUndef bool) []*tsfgHirExpr {
-	var args []*tsfgHirExpr
+func (c *hirCompiler) lowerAndCheckCallArgs(argList *ast.NodeList, paramTypes []string, scope *hirScope, sp schema.Span, padUndef bool) []*schema.Expr {
+	var args []*schema.Expr
 	sf := scope.fn.file
 	paramIdx := 0
 	sawSpread := false
@@ -9504,7 +9299,7 @@ func (c *hirCompiler) lowerAndCheckCallArgs(argList *ast.NodeList, paramTypes []
 			if a.Kind == ast.KindSpreadElement {
 				sawSpread = true
 				argExpr := c.lowerExpr(a, "", scope)
-				if sTuple := parseTupleTypes(removeNullishUnion(argExpr.Type)); len(sTuple) > 0 {
+				if sTuple := types.ParseTupleTypes(types.RemoveNullishUnion(argExpr.Type)); len(sTuple) > 0 {
 					for _, se := range sTuple {
 						if paramIdx < len(paramTypes) && paramTypes[paramIdx] != "" {
 							c.checkScalarCompat(paramTypes[paramIdx], se, sf, a)
@@ -9538,13 +9333,13 @@ func (c *hirCompiler) lowerAndCheckCallArgs(argList *ast.NodeList, paramTypes []
 	}
 	if padUndef && !sawSpread {
 		for i := paramIdx; i < len(paramTypes); i++ {
-			args = append(args, &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp})
+			args = append(args, &schema.Expr{Kind: "undef", Type: "undefined", Span: sp})
 		}
 	}
 	return args
 }
 
-func (c *hirCompiler) lowerCallArgs(argList *ast.NodeList, hf *tsfgHirFunction, paramOffset int, scope *hirScope, sp tsfgHirSpan) []*tsfgHirExpr {
+func (c *hirCompiler) lowerCallArgs(argList *ast.NodeList, hf *schema.Function, paramOffset int, scope *hirScope, sp schema.Span) []*schema.Expr {
 	var paramTypes []string
 	if hf != nil && paramOffset < len(hf.Params) {
 		paramTypes = make([]string, len(hf.Params)-paramOffset)
@@ -9555,104 +9350,19 @@ func (c *hirCompiler) lowerCallArgs(argList *ast.NodeList, hf *tsfgHirFunction, 
 	return c.lowerAndCheckCallArgs(argList, paramTypes, scope, sp, hf != nil)
 }
 
-func parseFnSigType(sig string) ([]string, string, bool) {
-	if !strings.HasPrefix(sig, "fn(") {
-		return nil, "", false
-	}
-	// Find the matching ')' for the opening `fn(` while tracking `<`, `(`, `[` depth!
-	depth := 0
-	closeIdx := -1
-	for i := 2; i < len(sig); i++ {
-		switch sig[i] {
-		case '<', '(', '[':
-			depth++
-		case '>':
-			if i > 0 && sig[i-1] == '-' {
-				continue // skip `->` arrow in nested `fn(...)->R`
-			}
-			depth--
-			if depth < 0 {
-				return nil, "", false
-			}
-		case ')', ']':
-			depth--
-			if depth == 0 && sig[i] == ')' {
-				closeIdx = i
-				break
-			}
-			if depth < 0 {
-				return nil, "", false
-			}
-		}
-		if closeIdx >= 0 {
-			break
-		}
-	}
-	if closeIdx < 3 || closeIdx+3 > len(sig) || sig[closeIdx:closeIdx+3] != ")->" {
-		return nil, "", false
-	}
-	ret := sig[closeIdx+3:]
-	// Reject top-level unions like `fn()->i32|fn()->f32`
-	rDepth := 0
-	for i := 0; i < len(ret); i++ {
-		switch ret[i] {
-		case '<', '(', '[':
-			rDepth++
-		case '>':
-			if i > 0 && ret[i-1] == '-' {
-				continue
-			}
-			rDepth--
-		case ')', ']':
-			rDepth--
-		case '|':
-			if rDepth == 0 {
-				return nil, "", false
-			}
-		}
-	}
-	ret = unwrapOuterParens(ret)
-	inner := sig[3:closeIdx]
-	if inner == "" {
-		return nil, ret, true
-	}
-	var params []string
-	pDepth := 0
-	start := 0
-	for i := 0; i < len(inner); i++ {
-		switch inner[i] {
-		case '<', '(', '[':
-			pDepth++
-		case '>':
-			if i > 0 && inner[i-1] == '-' {
-				continue
-			}
-			pDepth--
-		case ')', ']':
-			pDepth--
-		case ',':
-			if pDepth == 0 {
-				params = append(params, strings.TrimSpace(inner[start:i]))
-				start = i + 1
-			}
-		}
-	}
-	params = append(params, strings.TrimSpace(inner[start:]))
-	return params, ret, true
-}
 
-func (c *hirCompiler) lowerIndirectCall(callee *tsfgHirExpr, argList *ast.NodeList, optional bool, scope *hirScope, sp tsfgHirSpan, callNode *ast.Node) *tsfgHirExpr {
+func (c *hirCompiler) lowerIndirectCall(callee *schema.Expr, argList *ast.NodeList, optional bool, scope *hirScope, sp schema.Span, callNode *ast.Node) *schema.Expr {
 	fb := scope.fn
-	baseCallee := removeNullishUnion(callee.Type)
+	baseCallee := types.RemoveNullishUnion(callee.Type)
 	if optional && (callee.Type == "null" || callee.Type == "undefined" || callee.Type == "null|undefined" || baseCallee == "never") {
-		return &tsfgHirExpr{
+		return &schema.Expr{
 			Kind: "seq",
 			Type: "undefined",
-			Args: []*tsfgHirExpr{callee, {Kind: "undef", Type: "undefined", Span: sp}},
+			Args: []*schema.Expr{callee, {Kind: "undef", Type: "undefined", Span: sp}},
 			Span: sp,
 		}
 	}
-	sigParams, sigRet, hasSig := parseFnSigType(baseCallee)
+	sigParams, sigRet, hasSig := types.ParseFnSigType(baseCallee)
 	if !hasSig {
 		if td := c.typeByID[baseCallee]; td != nil {
 			c.ensureTypePopulated(td)
@@ -9674,25 +9384,25 @@ func (c *hirCompiler) lowerIndirectCall(callee *tsfgHirExpr, argList *ast.NodeLi
 				if ft.TypeParameters != nil {
 					tpNodes = ft.TypeParameters.Nodes
 				}
-				paramNodes = runtimeParamNodes(ft.Parameters)
+				paramNodes = schema.RuntimeParamNodes(ft.Parameters)
 				retTypeNode = ft.Type
 			case ast.KindCallSignature:
 				cs := decl.AsCallSignatureDeclaration()
 				if cs.TypeParameters != nil {
 					tpNodes = cs.TypeParameters.Nodes
 				}
-				paramNodes = runtimeParamNodes(cs.Parameters)
+				paramNodes = schema.RuntimeParamNodes(cs.Parameters)
 				retTypeNode = cs.Type
 			case ast.KindMethodSignature:
 				ms := decl.AsMethodSignatureDeclaration()
 				if ms.TypeParameters != nil {
 					tpNodes = ms.TypeParameters.Nodes
 				}
-				paramNodes = runtimeParamNodes(ms.Parameters)
+				paramNodes = schema.RuntimeParamNodes(ms.Parameters)
 				retTypeNode = ms.Type
 			}
 			if len(tpNodes) > 0 {
-				var ownerTD *tsfgHirTypeDecl
+				var ownerTD *schema.TypeDecl
 				ownerID := callee.OwnerType
 				if ownerID == "" && callee.Kind == "non_null" && callee.Left != nil {
 					ownerID = callee.Left.OwnerType
@@ -9723,7 +9433,7 @@ func (c *hirCompiler) lowerIndirectCall(callee *tsfgHirExpr, argList *ast.NodeLi
 						pt = c.resolveTypeNode(pd.Type, callSubst, 0)
 					}
 					if pd.QuestionToken != nil || pd.Initializer != nil {
-						pt = addUndefinedUnion(pt)
+						pt = types.AddUndefinedUnion(pt)
 					}
 					instParams = append(instParams, pt)
 				}
@@ -9735,16 +9445,16 @@ func (c *hirCompiler) lowerIndirectCall(callee *tsfgHirExpr, argList *ast.NodeLi
 			}
 		}
 	}
-	var args []*tsfgHirExpr
+	var args []*schema.Expr
 	argsLowered := false
 	retT := c.resolveCheckerType(c.check.GetTypeAtLocation(callNode), fb.checkerSubst, 0)
 	if !hasSig {
-		if parts := splitUnionTopLevel(baseCallee); len(parts) > 1 {
+		if parts := types.SplitUnionTopLevel(baseCallee); len(parts) > 1 {
 			var armParams [][]string
 			var armRets []string
 			allCallable := true
 			for _, p := range parts {
-				if ps, rt, ok := parseFnSigType(p); ok {
+				if ps, rt, ok := types.ParseFnSigType(p); ok {
 					armParams = append(armParams, ps)
 					if rt != "" && rt != "unknown" {
 						armRets = append(armRets, rt)
@@ -9790,7 +9500,7 @@ func (c *hirCompiler) lowerIndirectCall(callee *tsfgHirExpr, argList *ast.NodeLi
 				}
 				argsLowered = true
 				if len(armRets) > 0 {
-					retT = canonicalUnion(armRets)
+					retT = types.CanonicalUnion(armRets)
 				}
 				hasSig = true
 				sigRet = retT
@@ -9816,19 +9526,19 @@ func (c *hirCompiler) lowerIndirectCall(callee *tsfgHirExpr, argList *ast.NodeLi
 	kind := "call_indirect"
 	if optional {
 		kind = "opt_call"
-		retT = addUndefinedUnion(retT)
+		retT = types.AddUndefinedUnion(retT)
 	}
 	// Track indirect calls for sound kernel effect analysis (unless callee is a direct fn_ref/closure whose effects are already in directCalls).
 	if callee.Kind != "fn_ref" && callee.Kind != "closure" {
 		fb.effects["indirect_call"] = true
 	}
-	return &tsfgHirExpr{Kind: kind, Type: retT, Receiver: callee, Args: args, Optional: optional, Span: sp}
+	return &schema.Expr{Kind: kind, Type: retT, Receiver: callee, Args: args, Optional: optional, Span: sp}
 }
 
-func (c *hirCompiler) lowerClosureExpr(node *ast.Node, localName string, expectedType string, scope *hirScope) *tsfgHirExpr {
+func (c *hirCompiler) lowerClosureExpr(node *ast.Node, localName string, expectedType string, scope *hirScope) *schema.Expr {
 	parentFb := scope.fn
 	sf := parentFb.file
-	sp := nodeHirSpan(sf, node)
+	sp := schema.NodeSpan(sf, node)
 	parentFb.effects["alloc"] = true
 	parentFb.closureSeq++
 
@@ -9846,7 +9556,7 @@ func (c *hirCompiler) lowerClosureExpr(node *ast.Node, localName string, expecte
 	if node.Kind == ast.KindArrowFunction {
 		clOwnerClass = parentFb.ownerClass
 	}
-	hf := &tsfgHirFunction{
+	hf := &schema.Function{
 		ID:         clID,
 		Name:       clName,
 		Kind:       "closure",
@@ -9866,7 +9576,7 @@ func (c *hirCompiler) lowerClosureExpr(node *ast.Node, localName string, expecte
 		if af.TypeParameters != nil {
 			typeParams = af.TypeParameters.Nodes
 		}
-		params = runtimeParamNodes(af.Parameters)
+		params = schema.RuntimeParamNodes(af.Parameters)
 		retNode = af.Type
 		bodyNode = af.Body
 	case ast.KindFunctionExpression:
@@ -9874,7 +9584,7 @@ func (c *hirCompiler) lowerClosureExpr(node *ast.Node, localName string, expecte
 		if fe.TypeParameters != nil {
 			typeParams = fe.TypeParameters.Nodes
 		}
-		params = runtimeParamNodes(fe.Parameters)
+		params = schema.RuntimeParamNodes(fe.Parameters)
 		retNode = fe.Type
 		bodyNode = fe.Body
 	case ast.KindFunctionDeclaration:
@@ -9882,17 +9592,17 @@ func (c *hirCompiler) lowerClosureExpr(node *ast.Node, localName string, expecte
 		if fd.TypeParameters != nil {
 			typeParams = fd.TypeParameters.Nodes
 		}
-		params = runtimeParamNodes(fd.Parameters)
+		params = schema.RuntimeParamNodes(fd.Parameters)
 		retNode = fd.Type
 		bodyNode = fd.Body
 	}
 	if len(typeParams) > 0 {
 		c.addError("r01-unsupported-generic-closure", "r01-generics", "lowering",
 			"generic closures and nested generic functions are unsupported in tsfg because closures require a single concrete monomorphic ABI; hoist to a top-level generic function or class method", sf, node)
-		return &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+		return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 	}
 
-	expParams, expRet, hasExpSig := parseFnSigType(removeNullishUnion(expectedType))
+	expParams, expRet, hasExpSig := types.ParseFnSigType(types.RemoveNullishUnion(expectedType))
 	sig := c.check.GetSignatureFromDeclaration(node)
 	for i, p := range params {
 		pd := p.AsParameterDeclaration()
@@ -9912,13 +9622,13 @@ func (c *hirCompiler) lowerClosureExpr(node *ast.Node, localName string, expecte
 			}
 		}
 		if pd.QuestionToken != nil || pd.Initializer != nil {
-			pt = addUndefinedUnion(pt)
+			pt = types.AddUndefinedUnion(pt)
 		}
-		hf.Params = append(hf.Params, tsfgHirParam{
+		hf.Params = append(hf.Params, schema.Param{
 			Name:     paramNameAt(pd, i),
 			Type:     pt,
 			Optional: pd.QuestionToken != nil || pd.Initializer != nil,
-			Span:     nodeHirSpan(sf, p),
+			Span:     schema.NodeSpan(sf, p),
 		})
 	}
 	explicitRet := false
@@ -9984,7 +9694,7 @@ func (c *hirCompiler) lowerClosureExpr(node *ast.Node, localName string, expecte
 				hf.ReturnType = ex.Type
 				c.backpatchAndValidateSelfCalls(hf.Body, hf.ID, "", hf.ReturnType, sf, node)
 			}
-			hf.Body = append(hf.Body, tsfgHirStmt{Kind: "return", Expr: ex, Span: ex.Span})
+			hf.Body = append(hf.Body, schema.Stmt{Kind: "return", Expr: ex, Span: ex.Span})
 		}
 	} else if hf.ReturnType == "" {
 		hf.ReturnType = "void"
@@ -9993,12 +9703,132 @@ func (c *hirCompiler) lowerClosureExpr(node *ast.Node, localName string, expecte
 	parentFb.directCalls[clID] = true
 
 	// Propagate closure effects into parent's transitive tracking if invoked, and link captured env!
-	return &tsfgHirExpr{
+	return &schema.Expr{
 		Kind:   "closure",
 		Type:   fnSignatureType(hf),
 		Name:   clName,
 		Target: clID,
 		Span:   sp,
 	}
+}
+
+
+func (c *hirCompiler) lowerTypeCastExpr(typeNode, exprNode *ast.Node, expectedType string, scope *hirScope, sp schema.Span, node *ast.Node) *schema.Expr {
+	fb := scope.fn
+	sf := fb.file
+	if ast.IsConstTypeReference(typeNode) {
+		constInner := exprNode
+		for constInner != nil && constInner.Kind == ast.KindParenthesizedExpression {
+			constInner = constInner.AsParenthesizedExpression().Expression
+		}
+		needsHeapArray := false
+		var expTupleElems []string
+		if expectedType != "" {
+			nn := types.RemoveNullishUnion(expectedType)
+			if nn != "" && nn != "unknown" && nn != "any" {
+				if te, _, isTup := types.ParseTupleOrEmpty(nn); isTup {
+					expTupleElems = te
+				} else if _, ok := types.ExtractIndexableElem(nn); ok {
+					needsHeapArray = true
+				} else if parts := types.SplitUnionTopLevel(nn); len(parts) > 1 {
+					hasTupOrTop := false
+					hasArr := false
+					for _, p := range parts {
+						if p == "unknown" || p == "any" {
+							hasTupOrTop = true
+						} else if _, _, isTup := types.ParseTupleOrEmpty(p); isTup {
+							hasTupOrTop = true
+						} else if _, ok := types.ExtractIndexableElem(p); ok {
+							hasArr = true
+						}
+					}
+					if hasArr && !hasTupOrTop {
+						needsHeapArray = true
+					}
+				}
+			}
+		}
+		if constInner != nil && constInner.Kind == ast.KindArrayLiteralExpression && !needsHeapArray {
+			al := constInner.AsArrayLiteralExpression()
+			args := make([]*schema.Expr, len(al.Elements.Nodes))
+			var elemTypes []string
+			var dynElemTypes []string
+			hasDynSpread := false
+			slotIdx := 0
+			for i, el := range al.Elements.Nodes {
+				elExp := ""
+				if el.Kind != ast.KindSpreadElement && !hasDynSpread && slotIdx < len(expTupleElems) {
+					elExp = expTupleElems[slotIdx]
+				}
+				le := c.lowerExpr(el, elExp, scope)
+				args[i] = le
+				if el.Kind == ast.KindSpreadElement {
+					if tupElems, _, isTup := types.ParseTupleOrEmpty(types.RemoveNullishUnion(le.Type)); isTup {
+						for _, te := range tupElems {
+							elemTypes = append(elemTypes, te)
+							dynElemTypes = append(dynElemTypes, te)
+							slotIdx++
+						}
+					} else {
+						hasDynSpread = true
+						for _, se := range spreadElemTypes(le.Type) {
+							dynElemTypes = append(dynElemTypes, se)
+						}
+					}
+				} else {
+					elemTypes = append(elemTypes, le.Type)
+					dynElemTypes = append(dynElemTypes, le.Type)
+					slotIdx++
+				}
+			}
+			var res *schema.Expr
+			if hasDynSpread {
+				elemT := "never"
+				if len(dynElemTypes) > 0 {
+					elemT = types.CanonicalUnion(dynElemTypes)
+				}
+				res = &schema.Expr{Kind: "array_lit", Type: "ReadonlyArray<" + elemT + ">", Args: args, Span: sp}
+			} else {
+				res = &schema.Expr{Kind: "tuple_lit", Type: "ro:[" + strings.Join(elemTypes, ",") + "]", Args: args, Span: sp}
+			}
+			c.makeExprDeepReadonly(res, 0)
+			return res
+		}
+		res := c.lowerExpr(exprNode, expectedType, scope)
+		c.makeExprDeepReadonly(res, 0)
+		return res
+	}
+	targetType := c.resolveTypeNode(typeNode, fb.typeSubst, 0)
+	targetScalars := types.ExtractScalarMembers(targetType)
+	innerExpr := exprNode
+	for innerExpr != nil && innerExpr.Kind == ast.KindParenthesizedExpression {
+		innerExpr = innerExpr.AsParenthesizedExpression().Expression
+	}
+	// Only contextualize bare numeric literals (`1 as i32`, `1 as (f32 | undefined)`) and empty arrays (`[] as T[]`).
+	// NEVER propagate `targetType` into compound expressions (`{ a: {} }`, `[{}]`, `() => {}`, `flag ? {} : {}`),
+	// which would silently rewrite empty object literals or void closures into the asserted target type!
+	hint := ""
+	if schema.IsNumericLiteralNode(exprNode) {
+		if len(targetScalars) == 1 {
+			hint = targetScalars[0]
+		} else {
+			hint = targetType
+		}
+	} else if len(targetScalars) == 0 && innerExpr != nil && innerExpr.Kind == ast.KindArrayLiteralExpression {
+		al := innerExpr.AsArrayLiteralExpression()
+		if len(al.Elements.Nodes) == 0 {
+			if _, isArr := types.ParseGenericArg(types.RemoveNullishUnion(targetType), "Array"); isArr {
+				hint = targetType
+			}
+		}
+	}
+	arg := c.lowerExpr(exprNode, hint, scope)
+	c.checkAsScalarCast(arg.Type, targetType, sf, node)
+	c.checkChainedAsScalarCast(arg, targetType, sf, node)
+	if !prelude.ScalarTypes[targetType] {
+		c.checkAsNonScalarCast(targetType, arg.Type, sf, node)
+		c.checkAsReadonlyStripping(c.check.GetTypeAtLocation(exprNode), c.check.GetTypeFromTypeNode(typeNode), sf, node, 0)
+	}
+	return &schema.Expr{Kind: "cast", Type: targetType, Left: arg, Span: sp}
 }
 

@@ -1,16 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Static ReadSpan<T> / Span<T> Non-Escape & Active-Borrow Stability Analyzer (R01 Section 5.4 / ADR-0020).
-// Enforces:
-//   1. Non-escape of ReadSpan<T>/Span<T> (no returning, throwing, widening to unknown/non-span,
-//      storing into globals/fields/elements/heap containers/tuples, or capturing inside escaping closures).
-//   2. Active-borrow structural stability up to each span's real last use point (forbids push/pop/shift/unshift/
-//      splice/length=/length++/-- and interprocedural/HOF/indirect/virtual/constructor structural mutations on
-//      the borrowed owner or potential alias while live, across try/catch/finally/switch/loop CFG edges,
-//      while permitting sequential non-overlapping borrows, disjoint fresh local containers, and serial element
-//      writes during ReadSpan per ADR-0020).
-//   3. Exclusive mutSpan borrows (forbids overlapping mutSpan with any live Span, ReadSpan, helper read/mut
-//      borrow, or direct underlying array element read/write on the same owner/alias).
-package main
+package borrow
 
 import (
 	"fmt"
@@ -19,14 +9,70 @@ import (
 	"strings"
 
 	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/tsfg/prelude"
+	"github.com/microsoft/typescript-go/internal/tsfg/schema"
+	"github.com/microsoft/typescript-go/internal/tsfg/types"
 )
+
+// Host provides the narrow compiler queries required by borrow analysis without importing internal/tsfg/hir.
+type Host interface {
+	Types() []*schema.TypeDecl
+	Functions() []*schema.Function
+	Globals() []*schema.Global
+	EnsureTypePopulated(td *schema.TypeDecl)
+	IsSubclassOf(sub, super *schema.TypeDecl) bool
+	TypeStructurallyHasShape(act, exp *schema.TypeDecl) bool
+	ExtractCallableArms(t string) (arms []schema.CallableArm, hasNonCallable, hasNullish, hasUnknown bool)
+	FindMethod(td *schema.TypeDecl, name, kind string) *schema.MethodSlot
+	ResolveMethodSlotSig(m schema.MethodSlot) ([]string, string)
+	AmbientFuncSignature(decl *ast.Node) (string, string, string)
+	AppendDiag(d schema.Diagnostic)
+	DiagCount() int
+}
+
+// Config binds shared read-only compiler index maps into a borrow Checker.
+type Config struct {
+	TypeByID         map[string]*schema.TypeDecl
+	FnByID           map[string]*schema.Function
+	GlobalByID       map[string]*schema.Global
+	AmbientFuncDecls map[*ast.Symbol]*ast.Node
+	ReadonlyViewBase map[string]string
+	StructLitOpenVal map[string]string
+}
+
+// Checker executes interprocedural Span/ReadSpan escape and active-borrow conflict checking.
+type Checker struct {
+	host                        Host
+	typeByID                    map[string]*schema.TypeDecl
+	fnByID                      map[string]*schema.Function
+	globalByID                  map[string]*schema.Global
+	ambientFuncDecls            map[*ast.Symbol]*ast.Node
+	readonlyViewBase            map[string]string
+	structLitOpenVal            map[string]string
+	borrowObjLitScanned         bool
+	borrowObjLitCallables       map[string][]string
+	borrowObjLitCallableUnknown map[string]bool
+}
+
+// NewChecker constructs a borrow Checker bound to host and shared index maps.
+func NewChecker(host Host, cfg Config) *Checker {
+	return &Checker{
+		host:             host,
+		typeByID:         cfg.TypeByID,
+		fnByID:           cfg.FnByID,
+		globalByID:       cfg.GlobalByID,
+		ambientFuncDecls: cfg.AmbientFuncDecls,
+		readonlyViewBase: cfg.ReadonlyViewBase,
+		structLitOpenVal: cfg.StructLitOpenVal,
+	}
+}
 
 type spanBorrowInfo struct {
 	owners   map[string]bool
 	isMut    bool
 	heapKeys []string
 	varKey   string
-	span     tsfgHirSpan
+	span     schema.Span
 }
 
 type fnBorrowSummary struct {
@@ -92,34 +138,8 @@ func cloneLivenessFlow(f livenessFlowCtx) livenessFlowCtx {
 	return out
 }
 
-func isDirectSpanType(t string) (elem string, isMut bool, ok bool) {
-	if el, okR := parseGenericTypeArg(t, "ReadSpan"); okR {
-		return el, false, true
-	}
-	if el, okM := parseGenericTypeArg(t, "Span"); okM {
-		return el, true, true
-	}
-	if t == "StringView" {
-		return "string", false, true
-	}
-	return "", false, false
-}
-
-func assignRHS(e *tsfgHirExpr) *tsfgHirExpr {
-	if e == nil {
-		return nil
-	}
-	if e.Right != nil {
-		return e.Right
-	}
-	if e.Kind == "elem_set" && len(e.Args) > 0 {
-		return e.Args[len(e.Args)-1]
-	}
-	return nil
-}
-
-func (c *hirCompiler) containsSpanType(ty string, active map[string]bool, memo map[string]bool) bool {
-	if ty == "" || ty == "unknown" || ty == "void" || ty == "never" || ty == "null" || ty == "undefined" || ty == "string" || tsfgScalarTypes[ty] {
+func (c *Checker) containsSpanType(ty string, active map[string]bool, memo map[string]bool) bool {
+	if ty == "" || ty == "unknown" || ty == "void" || ty == "never" || ty == "null" || ty == "undefined" || ty == "string" || prelude.ScalarTypes[ty] {
 		return false
 	}
 	if cached, ok := memo[ty]; ok {
@@ -130,15 +150,15 @@ func (c *hirCompiler) containsSpanType(ty string, active map[string]bool, memo m
 	}
 	active[ty] = true
 	res := false
-	for _, arm := range splitUnionTopLevel(ty) {
-		if arm == "" || arm == "null" || arm == "undefined" || arm == "never" || arm == "void" || arm == "unknown" || arm == "string" || tsfgScalarTypes[arm] {
+	for _, arm := range types.SplitUnionTopLevel(ty) {
+		if arm == "" || arm == "null" || arm == "undefined" || arm == "never" || arm == "void" || arm == "unknown" || arm == "string" || prelude.ScalarTypes[arm] {
 			continue
 		}
-		if _, _, ok := isDirectSpanType(arm); ok {
+		if _, _, ok := types.IsDirectSpanType(arm); ok {
 			res = true
 			break
 		}
-		if _, retT, isFn := parseFnSigType(arm); isFn {
+		if _, retT, isFn := types.ParseFnSigType(arm); isFn {
 			if c.containsSpanType(retT, active, memo) {
 				res = true
 				break
@@ -146,11 +166,11 @@ func (c *hirCompiler) containsSpanType(ty string, active map[string]bool, memo m
 			continue
 		}
 		matchedContainer := false
-		for _, wrap := range tsfgSingleArgContainers {
+		for _, wrap := range types.SingleArgContainers {
 			if wrap == "ReadSpan" || wrap == "Span" {
 				continue
 			}
-			if el, ok := parseGenericTypeArg(arm, wrap); ok {
+			if el, ok := types.ParseGenericArg(arm, wrap); ok {
 				matchedContainer = true
 				if c.containsSpanType(el, active, memo) {
 					res = true
@@ -164,8 +184,8 @@ func (c *hirCompiler) containsSpanType(ty string, active map[string]bool, memo m
 		if matchedContainer {
 			continue
 		}
-		for _, twoWrap := range tsfgTwoArgContainers {
-			if k, v, ok := parseTwoGenericTypeArgs(arm, twoWrap); ok {
+		for _, twoWrap := range types.TwoArgContainers {
+			if k, v, ok := types.ParseTwoGenericArgs(arm, twoWrap); ok {
 				matchedContainer = true
 				if c.containsSpanType(k, active, memo) || c.containsSpanType(v, active, memo) {
 					res = true
@@ -179,7 +199,7 @@ func (c *hirCompiler) containsSpanType(ty string, active map[string]bool, memo m
 		if matchedContainer {
 			continue
 		}
-		if elems := parseTupleTypes(arm); len(elems) > 0 {
+		if elems := types.ParseTupleTypes(arm); len(elems) > 0 {
 			for _, el := range elems {
 				if c.containsSpanType(el, active, memo) {
 					res = true
@@ -203,7 +223,7 @@ func (c *hirCompiler) containsSpanType(ty string, active map[string]bool, memo m
 				continue
 			}
 			active[arm] = true
-			c.ensureTypePopulated(td)
+			c.host.EnsureTypePopulated(td)
 			armRes := false
 			for _, f := range td.Fields {
 				if c.containsSpanType(f.Type, active, memo) {
@@ -231,18 +251,18 @@ func (c *hirCompiler) containsSpanType(ty string, active map[string]bool, memo m
 
 // isSpanInHeapContainer reports true when `ty` embeds a ReadSpan/Span inside any composite/heap container
 // (Array, ReadonlyArray, Tuple, Map, Set, Record, Handle, Promise, GPU buffer, or object/class field).
-func (c *hirCompiler) isSpanInHeapContainer(ty string, memo map[string]bool) bool {
+func (c *Checker) isSpanInHeapContainer(ty string, memo map[string]bool) bool {
 	if ty == "" {
 		return false
 	}
-	for _, arm := range splitUnionTopLevel(ty) {
-		if _, _, ok := isDirectSpanType(arm); ok {
+	for _, arm := range types.SplitUnionTopLevel(ty) {
+		if _, _, ok := types.IsDirectSpanType(arm); ok {
 			continue
 		}
-		if _, _, isFn := parseFnSigType(arm); isFn {
+		if _, _, isFn := types.ParseFnSigType(arm); isFn {
 			continue
 		}
-		if elems := parseTupleTypes(arm); len(elems) > 0 {
+		if elems := types.ParseTupleTypes(arm); len(elems) > 0 {
 			for _, el := range elems {
 				if c.containsSpanType(el, map[string]bool{}, memo) {
 					return true
@@ -250,18 +270,18 @@ func (c *hirCompiler) isSpanInHeapContainer(ty string, memo map[string]bool) boo
 			}
 			continue
 		}
-		for _, wrap := range tsfgSingleArgContainers {
+		for _, wrap := range types.SingleArgContainers {
 			if wrap == "ReadSpan" || wrap == "Span" {
 				continue
 			}
-			if el, ok := parseGenericTypeArg(arm, wrap); ok {
+			if el, ok := types.ParseGenericArg(arm, wrap); ok {
 				if c.containsSpanType(el, map[string]bool{}, memo) {
 					return true
 				}
 			}
 		}
-		for _, twoWrap := range tsfgTwoArgContainers {
-			if k, v, ok := parseTwoGenericTypeArgs(arm, twoWrap); ok {
+		for _, twoWrap := range types.TwoArgContainers {
+			if k, v, ok := types.ParseTwoGenericArgs(arm, twoWrap); ok {
 				if c.containsSpanType(k, map[string]bool{}, memo) || c.containsSpanType(v, map[string]bool{}, memo) {
 					return true
 				}
@@ -320,26 +340,26 @@ func syncHofCallbackShape(kind, op string) (elemParams []int, selfParam int) {
 
 func syncHofElemTypesForParam(kind, op, recvType string, pIdx int) []string {
 	var out []string
-	for _, arm := range splitUnionTopLevel(recvType) {
+	for _, arm := range types.SplitUnionTopLevel(recvType) {
 		arm = strings.TrimSpace(arm)
 		if arm == "" || arm == "null" || arm == "undefined" {
 			continue
 		}
 		switch kind {
 		case "arr_op":
-			if el, _, ok := parseArrayLikeElem(arm); ok {
+			if el, _, ok := types.ParseArrayLikeElem(arm); ok {
 				out = append(out, el)
-			} else if elems := parseTupleTypes(arm); len(elems) > 0 {
+			} else if elems := types.ParseTupleTypes(arm); len(elems) > 0 {
 				out = append(out, elems...)
 			}
 		case "map_op":
-			if kT, vT, ok := parseTwoGenericTypeArgs(arm, "Map"); ok {
+			if kT, vT, ok := types.ParseTwoGenericArgs(arm, "Map"); ok {
 				if pIdx == 0 {
 					out = append(out, vT)
 				} else if pIdx == 1 {
 					out = append(out, kT)
 				}
-			} else if kT, vT, ok := parseTwoGenericTypeArgs(arm, "ReadonlyMap"); ok {
+			} else if kT, vT, ok := types.ParseTwoGenericArgs(arm, "ReadonlyMap"); ok {
 				if pIdx == 0 {
 					out = append(out, vT)
 				} else if pIdx == 1 {
@@ -347,9 +367,9 @@ func syncHofElemTypesForParam(kind, op, recvType string, pIdx int) []string {
 				}
 			}
 		case "set_op":
-			if el, ok := parseGenericTypeArg(arm, "Set"); ok {
+			if el, ok := types.ParseGenericArg(arm, "Set"); ok {
 				out = append(out, el)
-			} else if el, ok := parseGenericTypeArg(arm, "ReadonlySet"); ok {
+			} else if el, ok := types.ParseGenericArg(arm, "ReadonlySet"); ok {
 				out = append(out, el)
 			}
 		}
@@ -357,7 +377,7 @@ func syncHofElemTypesForParam(kind, op, recvType string, pIdx int) []string {
 	return out
 }
 
-func unwrapBorrowRecv(recv *tsfgHirExpr) *tsfgHirExpr {
+func unwrapBorrowRecv(recv *schema.Expr) *schema.Expr {
 	for recv != nil {
 		if recv.Kind == "cast" || recv.Kind == "non_null" {
 			recv = recv.Left
@@ -372,30 +392,12 @@ func unwrapBorrowRecv(recv *tsfgHirExpr) *tsfgHirExpr {
 	return recv
 }
 
-func spanTypeIsMut(ty string) bool {
-	for _, arm := range splitUnionTopLevel(ty) {
-		if _, isMut, ok := isDirectSpanType(arm); ok && isMut {
-			return true
-		}
-	}
-	return false
-}
-
-func spanTypeHasAny(ty string) bool {
-	for _, arm := range splitUnionTopLevel(ty) {
-		if _, _, ok := isDirectSpanType(arm); ok {
-			return true
-		}
-	}
-	return false
-}
-
-func (c *hirCompiler) isEmptyTopObjType(t string) bool {
+func (c *Checker) isEmptyTopObjType(t string) bool {
 	if t == "" || t == "any" || t == "unknown" || t == "{}" {
 		return true
 	}
 	if td := c.typeByID[t]; td != nil && !isConcreteClassLikeType(td) {
-		c.ensureTypePopulated(td)
+		c.host.EnsureTypePopulated(td)
 		if len(td.Fields) == 0 && len(td.Methods) == 0 && c.structLitOpenVal[td.ID] == "" {
 			return true
 		}
@@ -403,11 +405,11 @@ func (c *hirCompiler) isEmptyTopObjType(t string) bool {
 	return false
 }
 
-func (c *hirCompiler) heapElemTypesMayAlias(a, b string, depth int) bool {
+func (c *Checker) heapElemTypesMayAlias(a, b string, depth int) bool {
 	if depth > 6 {
 		return true
 	}
-	if armsA := splitUnionTopLevel(a); len(armsA) > 1 {
+	if armsA := types.SplitUnionTopLevel(a); len(armsA) > 1 {
 		for _, armA := range armsA {
 			if c.heapElemTypesMayAlias(armA, b, depth+1) {
 				return true
@@ -415,7 +417,7 @@ func (c *hirCompiler) heapElemTypesMayAlias(a, b string, depth int) bool {
 		}
 		return false
 	}
-	if armsB := splitUnionTopLevel(b); len(armsB) > 1 {
+	if armsB := types.SplitUnionTopLevel(b); len(armsB) > 1 {
 		for _, armB := range armsB {
 			if c.heapElemTypesMayAlias(a, armB, depth+1) {
 				return true
@@ -437,16 +439,16 @@ func (c *hirCompiler) heapElemTypesMayAlias(a, b string, depth int) bool {
 		return true
 	}
 	isPrim := func(t string) bool {
-		return tsfgScalarTypes[t] || t == "bool" || t == "string" || t == "void" || t == "null" || t == "undefined" || t == "never" || t == "bigint" || t == "StringView"
+		return prelude.ScalarTypes[t] || t == "bool" || t == "string" || t == "void" || t == "null" || t == "undefined" || t == "never" || t == "bigint" || t == "StringView"
 	}
 	if isPrim(a) || isPrim(b) {
 		return a == b
 	}
-	if elA, _, okA := parseArrayLikeElem(a); okA {
-		if elB, _, okB := parseArrayLikeElem(b); okB {
+	if elA, _, okA := types.ParseArrayLikeElem(a); okA {
+		if elB, _, okB := types.ParseArrayLikeElem(b); okB {
 			return c.heapElemTypesMayAlias(elA, elB, depth+1)
 		}
-		if elemsB := parseTupleTypes(b); len(elemsB) > 0 {
+		if elemsB := types.ParseTupleTypes(b); len(elemsB) > 0 {
 			for _, eb := range elemsB {
 				if !c.heapElemTypesMayAlias(elA, eb, depth+1) {
 					return false
@@ -456,8 +458,8 @@ func (c *hirCompiler) heapElemTypesMayAlias(a, b string, depth int) bool {
 		}
 		return false
 	}
-	if elB, _, okB := parseArrayLikeElem(b); okB {
-		if elemsA := parseTupleTypes(a); len(elemsA) > 0 {
+	if elB, _, okB := types.ParseArrayLikeElem(b); okB {
+		if elemsA := types.ParseTupleTypes(a); len(elemsA) > 0 {
 			for _, ea := range elemsA {
 				if !c.heapElemTypesMayAlias(ea, elB, depth+1) {
 					return false
@@ -467,8 +469,8 @@ func (c *hirCompiler) heapElemTypesMayAlias(a, b string, depth int) bool {
 		}
 		return false
 	}
-	if elemsA := parseTupleTypes(a); len(elemsA) > 0 {
-		elemsB := parseTupleTypes(b)
+	if elemsA := types.ParseTupleTypes(a); len(elemsA) > 0 {
+		elemsB := types.ParseTupleTypes(b)
 		if len(elemsA) != len(elemsB) {
 			return false
 		}
@@ -480,52 +482,52 @@ func (c *hirCompiler) heapElemTypesMayAlias(a, b string, depth int) bool {
 		return true
 	}
 	isCallableType := func(t string) bool {
-		if _, _, ok := parseFnSigType(t); ok {
+		if _, _, ok := types.ParseFnSigType(t); ok {
 			return true
 		}
 		if td := c.typeByID[t]; td != nil && !isConcreteClassLikeType(td) {
-			c.ensureTypePopulated(td)
-			if c.findMethod(td, "__call__", "call_sig") != nil {
+			c.host.EnsureTypePopulated(td)
+			if c.host.FindMethod(td, "__call__", "call_sig") != nil {
 				return true
 			}
 		}
 		return false
 	}
-	if _, _, isFnA := parseFnSigType(a); isFnA {
+	if _, _, isFnA := types.ParseFnSigType(a); isFnA {
 		return isCallableType(b)
 	}
-	if _, _, isFnB := parseFnSigType(b); isFnB {
+	if _, _, isFnB := types.ParseFnSigType(b); isFnB {
 		return isCallableType(a)
 	}
 	parseSingleWrapperFamily := func(t string) (string, string, bool) {
-		if el, ok := parseGenericTypeArg(t, "Handle"); ok {
+		if el, ok := types.ParseGenericArg(t, "Handle"); ok {
 			return "Handle", el, true
 		}
-		if el, ok := parseGenericTypeArg(t, "Promise"); ok {
+		if el, ok := types.ParseGenericArg(t, "Promise"); ok {
 			return "Promise", el, true
 		}
-		if el, ok := parseGenericTypeArg(t, "PromiseLike"); ok {
+		if el, ok := types.ParseGenericArg(t, "PromiseLike"); ok {
 			return "Promise", el, true
 		}
-		if el, ok := parseGenericTypeArg(t, "StorageReadBuffer"); ok {
+		if el, ok := types.ParseGenericArg(t, "StorageReadBuffer"); ok {
 			return "StorageBuffer", el, true
 		}
-		if el, ok := parseGenericTypeArg(t, "StorageBuffer"); ok {
+		if el, ok := types.ParseGenericArg(t, "StorageBuffer"); ok {
 			return "StorageBuffer", el, true
 		}
-		if el, ok := parseGenericTypeArg(t, "UniformBuffer"); ok {
+		if el, ok := types.ParseGenericArg(t, "UniformBuffer"); ok {
 			return "UniformBuffer", el, true
 		}
-		if el, ok := parseGenericTypeArg(t, "Set"); ok {
+		if el, ok := types.ParseGenericArg(t, "Set"); ok {
 			return "Set", el, true
 		}
-		if el, ok := parseGenericTypeArg(t, "ReadonlySet"); ok {
+		if el, ok := types.ParseGenericArg(t, "ReadonlySet"); ok {
 			return "Set", el, true
 		}
-		if el, ok := parseGenericTypeArg(t, "Span"); ok {
+		if el, ok := types.ParseGenericArg(t, "Span"); ok {
 			return "Span", el, true
 		}
-		if el, ok := parseGenericTypeArg(t, "ReadSpan"); ok {
+		if el, ok := types.ParseGenericArg(t, "ReadSpan"); ok {
 			return "Span", el, true
 		}
 		return "", "", false
@@ -540,13 +542,13 @@ func (c *hirCompiler) heapElemTypesMayAlias(a, b string, depth int) bool {
 		return false
 	}
 	parsePairWrapperFamily := func(t string) (string, string, string, bool) {
-		if k, v, ok := parseTwoGenericTypeArgs(t, "Map"); ok {
+		if k, v, ok := types.ParseTwoGenericArgs(t, "Map"); ok {
 			return "Map", k, v, true
 		}
-		if k, v, ok := parseTwoGenericTypeArgs(t, "ReadonlyMap"); ok {
+		if k, v, ok := types.ParseTwoGenericArgs(t, "ReadonlyMap"); ok {
 			return "Map", k, v, true
 		}
-		if k, v, ok := parseTwoGenericTypeArgs(t, "Record"); ok {
+		if k, v, ok := types.ParseTwoGenericArgs(t, "Record"); ok {
 			return "Record", k, v, true
 		}
 		return "", "", "", false
@@ -565,41 +567,41 @@ func (c *hirCompiler) heapElemTypesMayAlias(a, b string, depth int) bool {
 	if tdA == nil || tdB == nil {
 		return false
 	}
-	c.ensureTypePopulated(tdA)
-	c.ensureTypePopulated(tdB)
+	c.host.EnsureTypePopulated(tdA)
+	c.host.EnsureTypePopulated(tdB)
 	aCls := isConcreteClassLikeType(tdA)
 	bCls := isConcreteClassLikeType(tdB)
 	if aCls && bCls {
-		if c.isSubclassOf(tdA, tdB) || c.isSubclassOf(tdB, tdA) {
+		if c.host.IsSubclassOf(tdA, tdB) || c.host.IsSubclassOf(tdB, tdA) {
 			return true
 		}
 		if tdA.Kind == "class" && tdB.Kind == "class" {
-			return c.typeStructurallyHasShape(tdA, tdB) || c.typeStructurallyHasShape(tdB, tdA)
+			return c.host.TypeStructurallyHasShape(tdA, tdB) || c.host.TypeStructurallyHasShape(tdB, tdA)
 		}
 		return false
 	}
 	if aCls && !bCls {
-		return slices.Contains(tdA.Implements, tdB.ID) || c.typeStructurallyHasShape(tdA, tdB)
+		return slices.Contains(tdA.Implements, tdB.ID) || c.host.TypeStructurallyHasShape(tdA, tdB)
 	}
 	if !aCls && bCls {
-		return slices.Contains(tdB.Implements, tdA.ID) || c.typeStructurallyHasShape(tdB, tdA)
+		return slices.Contains(tdB.Implements, tdA.ID) || c.host.TypeStructurallyHasShape(tdB, tdA)
 	}
-	if c.typeStructurallyHasShape(tdA, tdB) || c.typeStructurallyHasShape(tdB, tdA) {
+	if c.host.TypeStructurallyHasShape(tdA, tdB) || c.host.TypeStructurallyHasShape(tdB, tdA) {
 		return true
 	}
-	for _, clsTD := range c.types {
+	for _, clsTD := range c.host.Types() {
 		if !isConcreteClassLikeType(clsTD) || strings.HasPrefix(clsTD.ID, "ro:") {
 			continue
 		}
-		if (slices.Contains(clsTD.Implements, tdA.ID) || c.typeStructurallyHasShape(clsTD, tdA)) &&
-			(slices.Contains(clsTD.Implements, tdB.ID) || c.typeStructurallyHasShape(clsTD, tdB)) {
+		if (slices.Contains(clsTD.Implements, tdA.ID) || c.host.TypeStructurallyHasShape(clsTD, tdA)) &&
+			(slices.Contains(clsTD.Implements, tdB.ID) || c.host.TypeStructurallyHasShape(clsTD, tdB)) {
 			return true
 		}
 	}
 	return false
 }
 
-func (c *hirCompiler) ownersOverlap(a, b map[string]bool) bool {
+func (c *Checker) ownersOverlap(a, b map[string]bool) bool {
 	if len(a) == 0 || len(b) == 0 {
 		return false
 	}
@@ -654,15 +656,15 @@ func mergeOwnerSets(dst, src map[string]bool) bool {
 }
 
 func hasAnyArrayLikeArm(ty string) bool {
-	for _, arm := range splitUnionTopLevel(removeNullishUnion(ty)) {
-		if _, _, ok := parseArrayLikeElem(arm); ok {
+	for _, arm := range types.SplitUnionTopLevel(types.RemoveNullishUnion(ty)) {
+		if _, _, ok := types.ParseArrayLikeElem(arm); ok {
 			return true
 		}
 	}
 	return false
 }
 
-func (c *hirCompiler) arrayElemHeapKeys(ty string) []string {
+func (c *Checker) arrayElemHeapKeys(ty string) []string {
 	var out []string
 	seen := map[string]bool{}
 	add := func(k string) {
@@ -672,7 +674,7 @@ func (c *hirCompiler) arrayElemHeapKeys(ty string) []string {
 		}
 	}
 	addElemType := func(el string) {
-		for _, rawArm := range splitUnionTopLevel(el) {
+		for _, rawArm := range types.SplitUnionTopLevel(el) {
 			eArm := rawArm
 			if base := c.readonlyViewBase[eArm]; base != "" {
 				eArm = base
@@ -686,7 +688,7 @@ func (c *hirCompiler) arrayElemHeapKeys(ty string) []string {
 			add("heap:" + eArm)
 		}
 	}
-	for _, arm := range splitUnionTopLevel(removeNullishUnion(ty)) {
+	for _, arm := range types.SplitUnionTopLevel(types.RemoveNullishUnion(ty)) {
 		if arm == "unknown" {
 			add("heap:any")
 			continue
@@ -695,11 +697,11 @@ func (c *hirCompiler) arrayElemHeapKeys(ty string) []string {
 			add("heap:string")
 			continue
 		}
-		if el, _, ok := parseArrayLikeElem(arm); ok && el != "" {
+		if el, _, ok := types.ParseArrayLikeElem(arm); ok && el != "" {
 			addElemType(el)
 			continue
 		}
-		if el, _, ok := isDirectSpanType(arm); ok && el != "" {
+		if el, _, ok := types.IsDirectSpanType(arm); ok && el != "" {
 			addElemType(el)
 			continue
 		}
@@ -721,7 +723,7 @@ func addHeapKeys(dst map[string]bool, keys []string) bool {
 	return changed
 }
 
-func isConcreteClassLikeType(td *tsfgHirTypeDecl) bool {
+func isConcreteClassLikeType(td *schema.TypeDecl) bool {
 	return td != nil && (td.Kind == "class" || td.Kind == "value" || td.Kind == "component")
 }
 
@@ -734,11 +736,11 @@ func ownerSetTouchesHeap(owners map[string]bool) bool {
 	return false
 }
 
-func blockMustTerminate(stmts []tsfgHirStmt) bool {
+func blockMustTerminate(stmts []schema.Stmt) bool {
 	return blockMustTerminateWithLabels(stmts, nil)
 }
 
-func blockMustTerminateWithLabels(stmts []tsfgHirStmt, innerLabels map[string]bool) bool {
+func blockMustTerminateWithLabels(stmts []schema.Stmt, innerLabels map[string]bool) bool {
 	for i := range stmts {
 		st := &stmts[i]
 		switch st.Kind {
@@ -751,7 +753,7 @@ func blockMustTerminateWithLabels(stmts []tsfgHirStmt, innerLabels map[string]bo
 		case "block", "labeled":
 			nextLabels := innerLabels
 			if st.Label != "" {
-				if stmtsContainsMatchingBreak(st.Body, st.Label, false) {
+				if schema.StmtsContainsMatchingBreak(st.Body, st.Label, false) {
 					continue
 				}
 				nextLabels = copyStringBoolMap(innerLabels)
@@ -785,7 +787,7 @@ type escapingExitsInfo struct {
 	continueLabels map[string]bool
 }
 
-func collectEscapingExits(stmts []tsfgHirStmt, inLoop, inSwitch bool, innerLabels map[string]bool, out *escapingExitsInfo) {
+func collectEscapingExits(stmts []schema.Stmt, inLoop, inSwitch bool, innerLabels map[string]bool, out *escapingExitsInfo) {
 	for i := range stmts {
 		st := &stmts[i]
 		switch st.Kind {
@@ -832,7 +834,7 @@ func collectEscapingExits(stmts []tsfgHirStmt, inLoop, inSwitch bool, innerLabel
 				nextLabels[st.Label] = true
 			}
 			if st.Init != nil {
-				collectEscapingExits([]tsfgHirStmt{*st.Init}, inLoop, inSwitch, innerLabels, out)
+				collectEscapingExits([]schema.Stmt{*st.Init}, inLoop, inSwitch, innerLabels, out)
 			}
 			collectEscapingExits(st.Body, true, inSwitch, nextLabels, out)
 		case "switch":
@@ -856,7 +858,7 @@ func collectEscapingExits(stmts []tsfgHirStmt, inLoop, inSwitch bool, innerLabel
 	}
 }
 
-func (c *hirCompiler) resolveCtorTarget(e *tsfgHirExpr) string {
+func (c *Checker) resolveCtorTarget(e *schema.Expr) string {
 	if e == nil {
 		return ""
 	}
@@ -871,7 +873,7 @@ func (c *hirCompiler) resolveCtorTarget(e *tsfgHirExpr) string {
 		if cur.ConstructorID != "" && c.fnByID[cur.ConstructorID] != nil {
 			return cur.ConstructorID
 		}
-		if m := c.findMethod(cur, "constructor", "constructor"); m != nil && c.fnByID[m.FunctionID] != nil {
+		if m := c.host.FindMethod(cur, "constructor", "constructor"); m != nil && c.fnByID[m.FunctionID] != nil {
 			return m.FunctionID
 		}
 		if cur.BaseClass == "" {
@@ -882,14 +884,14 @@ func (c *hirCompiler) resolveCtorTarget(e *tsfgHirExpr) string {
 }
 
 // resolveCallTargets returns all concrete HIR function IDs reachable from a direct, super, or virtual/interface call.
-func (c *hirCompiler) findCallMethodsOnType(td *tsfgHirTypeDecl, methodName string, targetID string, argCount int) ([]string, bool) {
+func (c *Checker) findCallMethodsOnType(td *schema.TypeDecl, methodName string, targetID string, argCount int) ([]string, bool) {
 	if td == nil {
 		return nil, false
 	}
 	seen := map[string]bool{}
 	var out []string
 	hasUnk := false
-	addSlot := func(m *tsfgHirMethodSlot) {
+	addSlot := func(m *schema.MethodSlot) {
 		if m == nil {
 			return
 		}
@@ -913,12 +915,12 @@ func (c *hirCompiler) findCallMethodsOnType(td *tsfgHirTypeDecl, methodName stri
 			methodKind = "setter"
 		}
 	}
-	addSlot(c.findMethod(td, methodName, methodKind))
+	addSlot(c.host.FindMethod(td, methodName, methodKind))
 	if targetID == "" {
 		if argCount == 0 {
-			addSlot(c.findMethod(td, methodName, "getter"))
+			addSlot(c.host.FindMethod(td, methodName, "getter"))
 		} else if argCount == 1 {
-			addSlot(c.findMethod(td, methodName, "setter"))
+			addSlot(c.host.FindMethod(td, methodName, "setter"))
 		}
 	}
 	if methodKind == "method" {
@@ -927,7 +929,7 @@ func (c *hirCompiler) findCallMethodsOnType(td *tsfgHirTypeDecl, methodName stri
 			specName = targetID[idx+1:]
 		}
 		if specName != "" && specName != methodName {
-			addSlot(c.findMethod(td, specName, "generic_method_spec"))
+			addSlot(c.host.FindMethod(td, specName, "generic_method_spec"))
 		} else if methodName != "" {
 			for i := range td.Methods {
 				m := &td.Methods[i]
@@ -940,17 +942,17 @@ func (c *hirCompiler) findCallMethodsOnType(td *tsfgHirTypeDecl, methodName stri
 	return out, hasUnk
 }
 
-func (c *hirCompiler) resolveAccessorTargets(e *tsfgHirExpr, kind string) ([]string, bool) {
+func (c *Checker) resolveAccessorTargets(e *schema.Expr, kind string) ([]string, bool) {
 	if e == nil || e.Receiver == nil || e.Name == "" {
 		return nil, false
 	}
-	recvT := removeNullishUnion(e.Receiver.Type)
+	recvT := types.RemoveNullishUnion(e.Receiver.Type)
 	if recvT == "" || recvT == "unknown" {
 		return nil, true
 	}
 	targetSet := map[string]bool{}
 	hasUnknown := false
-	addMethod := func(m *tsfgHirMethodSlot) {
+	addMethod := func(m *schema.MethodSlot) {
 		if m == nil {
 			return
 		}
@@ -960,7 +962,7 @@ func (c *hirCompiler) resolveAccessorTargets(e *tsfgHirExpr, kind string) ([]str
 			hasUnknown = true
 		}
 	}
-	for _, rawArm := range splitUnionTopLevel(recvT) {
+	for _, rawArm := range types.SplitUnionTopLevel(recvT) {
 		arm := rawArm
 		if base := c.readonlyViewBase[arm]; base != "" {
 			arm = base
@@ -976,25 +978,25 @@ func (c *hirCompiler) resolveAccessorTargets(e *tsfgHirExpr, kind string) ([]str
 			}
 			continue
 		}
-		c.ensureTypePopulated(td)
+		c.host.EnsureTypePopulated(td)
 		if isConcreteClassLikeType(td) {
-			addMethod(c.findMethod(td, e.Name, kind))
-			for _, subTD := range c.types {
+			addMethod(c.host.FindMethod(td, e.Name, kind))
+			for _, subTD := range c.host.Types() {
 				if !isConcreteClassLikeType(subTD) || subTD.ID == td.ID || strings.HasPrefix(subTD.ID, "ro:") {
 					continue
 				}
-				if c.isSubclassOf(subTD, td) {
-					addMethod(c.findMethod(subTD, e.Name, kind))
+				if c.host.IsSubclassOf(subTD, td) {
+					addMethod(c.host.FindMethod(subTD, e.Name, kind))
 				}
 			}
 		} else {
-			addMethod(c.findMethod(td, e.Name, kind))
-			for _, implTD := range c.types {
+			addMethod(c.host.FindMethod(td, e.Name, kind))
+			for _, implTD := range c.host.Types() {
 				if (!isConcreteClassLikeType(implTD) && implTD.Kind != "struct_lit") || implTD.ID == td.ID || strings.HasPrefix(implTD.ID, "ro:") {
 					continue
 				}
-				if slices.Contains(implTD.Implements, td.ID) || slices.Contains(td.ImplementingID, implTD.ID) || c.typeStructurallyHasShape(implTD, td) {
-					addMethod(c.findMethod(implTD, e.Name, kind))
+				if slices.Contains(implTD.Implements, td.ID) || slices.Contains(td.ImplementingID, implTD.ID) || c.host.TypeStructurallyHasShape(implTD, td) {
+					addMethod(c.host.FindMethod(implTD, e.Name, kind))
 				}
 			}
 		}
@@ -1007,7 +1009,7 @@ func (c *hirCompiler) resolveAccessorTargets(e *tsfgHirExpr, kind string) ([]str
 	return out, hasUnknown
 }
 
-func (c *hirCompiler) ensureBorrowObjLitCallables() {
+func (c *Checker) ensureBorrowObjLitCallables() {
 	if c == nil || c.borrowObjLitScanned {
 		return
 	}
@@ -1015,12 +1017,12 @@ func (c *hirCompiler) ensureBorrowObjLitCallables() {
 	c.borrowObjLitCallables = map[string][]string{}
 	c.borrowObjLitCallableUnknown = map[string]bool{}
 
-	recordCallable := func(typeIDs []string, propName string, val *tsfgHirExpr) {
+	recordCallable := func(typeIDs []string, propName string, val *schema.Expr) {
 		if propName == "" || val == nil {
 			return
 		}
-		var walkVal func(ex *tsfgHirExpr, depth int)
-		walkVal = func(ex *tsfgHirExpr, depth int) {
+		var walkVal func(ex *schema.Expr, depth int)
+		walkVal = func(ex *schema.Expr, depth int) {
 			if ex == nil || depth > 12 {
 				return
 			}
@@ -1061,8 +1063,8 @@ func (c *hirCompiler) ensureBorrowObjLitCallables() {
 					walkVal(ex.Args[len(ex.Args)-1], depth+1)
 				}
 			default:
-				ft := removeNullishUnion(ex.Type)
-				arms, _, _, hasUnk := c.extractCallableArms(ft)
+				ft := types.RemoveNullishUnion(ex.Type)
+				arms, _, _, hasUnk := c.host.ExtractCallableArms(ft)
 				if len(arms) > 0 || hasUnk || ft == "unknown" {
 					for _, tid := range typeIDs {
 						if tid != "" {
@@ -1075,8 +1077,8 @@ func (c *hirCompiler) ensureBorrowObjLitCallables() {
 		walkVal(val, 0)
 	}
 
-	var scanObjLit func(targetType string, rhs *tsfgHirExpr, depth int)
-	scanObjLit = func(targetType string, rhs *tsfgHirExpr, depth int) {
+	var scanObjLit func(targetType string, rhs *schema.Expr, depth int)
+	scanObjLit = func(targetType string, rhs *schema.Expr, depth int) {
 		if rhs == nil || depth > 16 {
 			return
 		}
@@ -1111,7 +1113,7 @@ func (c *hirCompiler) ensureBorrowObjLitCallables() {
 			if tupT == "" {
 				tupT = rhs.Type
 			}
-			elems := parseTupleTypes(tupT)
+			elems := types.ParseTupleTypes(tupT)
 			for i, a := range rhs.Args {
 				elT := ""
 				if i < len(elems) {
@@ -1125,7 +1127,7 @@ func (c *hirCompiler) ensureBorrowObjLitCallables() {
 			if arrT == "" {
 				arrT = rhs.Type
 			}
-			elT, _, _ := parseArrayLikeElem(arrT)
+			elT, _, _ := types.ParseArrayLikeElem(arrT)
 			for _, a := range rhs.Args {
 				scanObjLit(elT, a, depth+1)
 			}
@@ -1136,7 +1138,7 @@ func (c *hirCompiler) ensureBorrowObjLitCallables() {
 		}
 		var typeIDs []string
 		addTypeIDs := func(t string) {
-			for _, arm := range splitUnionTopLevel(removeNullishUnion(t)) {
+			for _, arm := range types.SplitUnionTopLevel(types.RemoveNullishUnion(t)) {
 				if base := c.readonlyViewBase[arm]; base != "" {
 					arm = base
 				}
@@ -1155,7 +1157,7 @@ func (c *hirCompiler) ensureBorrowObjLitCallables() {
 			propTarget := ""
 			for _, tid := range typeIDs {
 				if td := c.typeByID[tid]; td != nil {
-					if fi := findFieldIndex(td, p.Key); fi >= 0 {
+					if fi := schema.FindFieldIndex(td, p.Key); fi >= 0 {
 						propTarget = td.Fields[fi].Type
 						break
 					}
@@ -1165,13 +1167,13 @@ func (c *hirCompiler) ensureBorrowObjLitCallables() {
 		}
 	}
 
-	for _, g := range c.globals {
+	for _, g := range c.host.Globals() {
 		if g != nil && g.InitExpr != nil {
 			scanObjLit(g.Type, g.InitExpr, 0)
 		}
 	}
-	for _, hf := range c.functions {
-		walkHirStmts(hf.Body, func(st *tsfgHirStmt) {
+	for _, hf := range c.host.Functions() {
+		schema.WalkStmts(hf.Body, func(st *schema.Stmt) {
 			switch st.Kind {
 			case "var":
 				if st.Expr != nil {
@@ -1182,7 +1184,7 @@ func (c *hirCompiler) ensureBorrowObjLitCallables() {
 					scanObjLit(hf.ReturnType, st.Expr, 0)
 				}
 			}
-		}, func(e *tsfgHirExpr) {
+		}, func(e *schema.Expr) {
 			switch e.Kind {
 			case "object_lit":
 				scanObjLit(e.Type, e, 0)
@@ -1195,7 +1197,7 @@ func (c *hirCompiler) ensureBorrowObjLitCallables() {
 					scanObjLit(e.Type, e.Right, 0)
 					var recvIDs []string
 					addIDs := func(t string) {
-						for _, arm := range splitUnionTopLevel(removeNullishUnion(t)) {
+						for _, arm := range types.SplitUnionTopLevel(types.RemoveNullishUnion(t)) {
 							if base := c.readonlyViewBase[arm]; base != "" {
 								arm = base
 							}
@@ -1211,10 +1213,10 @@ func (c *hirCompiler) ensureBorrowObjLitCallables() {
 					recordCallable(recvIDs, e.Name, e.Right)
 				}
 			case "elem_set":
-				if rhs := assignRHS(e); rhs != nil {
+				if rhs := schema.AssignRHS(e); rhs != nil {
 					elT := e.Type
 					if e.Receiver != nil {
-						if ae, _, ok := parseArrayLikeElem(e.Receiver.Type); ok && ae != "" {
+						if ae, _, ok := types.ParseArrayLikeElem(e.Receiver.Type); ok && ae != "" {
 							elT = ae
 						}
 					}
@@ -1241,7 +1243,7 @@ func (c *hirCompiler) ensureBorrowObjLitCallables() {
 	}
 }
 
-func (c *hirCompiler) calleeParamOffset(fnID string, defaultOff int) int {
+func (c *Checker) calleeParamOffset(fnID string, defaultOff int) int {
 	if defaultOff == 0 {
 		return 0
 	}
@@ -1254,7 +1256,7 @@ func (c *hirCompiler) calleeParamOffset(fnID string, defaultOff int) int {
 	return defaultOff
 }
 
-func (c *hirCompiler) resolveCallTargets(e *tsfgHirExpr) ([]string, bool) {
+func (c *Checker) resolveCallTargets(e *schema.Expr) ([]string, bool) {
 	if e == nil {
 		return nil, true
 	}
@@ -1300,7 +1302,7 @@ func (c *hirCompiler) resolveCallTargets(e *tsfgHirExpr) ([]string, bool) {
 		if ownerType == "" || ownerType == "unknown" {
 			hasUnknown = true
 		} else {
-			for _, rawArm := range splitUnionTopLevel(removeNullishUnion(ownerType)) {
+			for _, rawArm := range types.SplitUnionTopLevel(types.RemoveNullishUnion(ownerType)) {
 				arm := rawArm
 				if base := c.readonlyViewBase[arm]; base != "" {
 					arm = base
@@ -1310,7 +1312,7 @@ func (c *hirCompiler) resolveCallTargets(e *tsfgHirExpr) ([]string, bool) {
 					hasUnknown = true
 					continue
 				}
-				c.ensureTypePopulated(td)
+				c.host.EnsureTypePopulated(td)
 				if isConcreteClassLikeType(td) {
 					foundClassImpl := false
 					fids, armUnk := c.findCallMethodsOnType(td, e.Name, e.Target, len(e.Args))
@@ -1324,11 +1326,11 @@ func (c *hirCompiler) resolveCallTargets(e *tsfgHirExpr) ([]string, bool) {
 					if addObjLitTargetsFor(td.ID) {
 						foundClassImpl = true
 					}
-					for _, subTD := range c.types {
+					for _, subTD := range c.host.Types() {
 						if !isConcreteClassLikeType(subTD) || subTD.ID == td.ID || strings.HasPrefix(subTD.ID, "ro:") {
 							continue
 						}
-						if c.isSubclassOf(subTD, td) {
+						if c.host.IsSubclassOf(subTD, td) {
 							subFids, subUnk := c.findCallMethodsOnType(subTD, e.Name, e.Target, len(e.Args))
 							if subUnk {
 								hasUnknown = true
@@ -1343,9 +1345,9 @@ func (c *hirCompiler) resolveCallTargets(e *tsfgHirExpr) ([]string, bool) {
 						}
 					}
 					if !foundClassImpl {
-						if fi := findFieldIndex(td, e.Name); fi >= 0 {
-							ft := removeNullishUnion(td.Fields[fi].Type)
-							arms, _, _, hasUnk := c.extractCallableArms(ft)
+						if fi := schema.FindFieldIndex(td, e.Name); fi >= 0 {
+							ft := types.RemoveNullishUnion(td.Fields[fi].Type)
+							arms, _, _, hasUnk := c.host.ExtractCallableArms(ft)
 							if len(arms) > 0 || hasUnk || ft == "unknown" {
 								hasUnknown = true
 							}
@@ -1372,11 +1374,11 @@ func (c *hirCompiler) resolveCallTargets(e *tsfgHirExpr) ([]string, bool) {
 							foundImpl = true
 						}
 					}
-					for _, implTD := range c.types {
+					for _, implTD := range c.host.Types() {
 						if (!isConcreteClassLikeType(implTD) && implTD.Kind != "struct_lit") || implTD.ID == td.ID || strings.HasPrefix(implTD.ID, "ro:") {
 							continue
 						}
-						if slices.Contains(implTD.Implements, td.ID) || slices.Contains(td.ImplementingID, implTD.ID) || c.typeStructurallyHasShape(implTD, td) {
+						if slices.Contains(implTD.Implements, td.ID) || slices.Contains(td.ImplementingID, implTD.ID) || c.host.TypeStructurallyHasShape(implTD, td) {
 							fids, implUnk := c.findCallMethodsOnType(implTD, e.Name, e.Target, len(e.Args))
 							if implUnk {
 								hasUnknown = true
@@ -1390,9 +1392,9 @@ func (c *hirCompiler) resolveCallTargets(e *tsfgHirExpr) ([]string, bool) {
 									targetSet[fid] = true
 								}
 								foundImpl = true
-							} else if fi := findFieldIndex(implTD, e.Name); fi >= 0 {
-								ft := removeNullishUnion(implTD.Fields[fi].Type)
-								arms, _, _, hasUnk := c.extractCallableArms(ft)
+							} else if fi := schema.FindFieldIndex(implTD, e.Name); fi >= 0 {
+								ft := types.RemoveNullishUnion(implTD.Fields[fi].Type)
+								arms, _, _, hasUnk := c.host.ExtractCallableArms(ft)
 								if len(arms) > 0 || hasUnk || ft == "unknown" {
 									hasUnknown = true
 								} else {
@@ -1417,23 +1419,23 @@ func (c *hirCompiler) resolveCallTargets(e *tsfgHirExpr) ([]string, bool) {
 	return nil, true
 }
 
-func (c *hirCompiler) collectFnValueTargets(hf *tsfgHirFunction, lex *hirLexicalMap) (map[string]*fnTargetSet, func(e *tsfgHirExpr) ([]string, bool), func(e *tsfgHirExpr) bool) {
+func (c *Checker) collectFnValueTargets(hf *schema.Function, lex *hirLexicalMap) (map[string]*fnTargetSet, func(e *schema.Expr) ([]string, bool), func(e *schema.Expr) bool) {
 	fnVars := map[string]*fnTargetSet{}
 	for _, p := range hf.Params {
-		arms, _, _, hasUnk := c.extractCallableArms(p.Type)
+		arms, _, _, hasUnk := c.host.ExtractCallableArms(p.Type)
 		if len(arms) > 0 || hasUnk || p.Type == "unknown" {
 			fnVars[p.Name] = &fnTargetSet{fns: map[string]bool{}, hasUnknown: true, nonParamUnknown: false}
 		}
 	}
 	for _, capVar := range hf.Captures {
-		arms, _, _, hasUnk := c.extractCallableArms(capVar.Type)
+		arms, _, _, hasUnk := c.host.ExtractCallableArms(capVar.Type)
 		if len(arms) > 0 || hasUnk || capVar.Type == "unknown" {
 			fnVars[capVar.Name] = &fnTargetSet{fns: map[string]bool{}, hasUnknown: true, nonParamUnknown: true}
 		}
 	}
 
-	var exprTargetsFull func(e *tsfgHirExpr) ([]string, bool, bool)
-	exprTargetsFull = func(e *tsfgHirExpr) ([]string, bool, bool) {
+	var exprTargetsFull func(e *schema.Expr) ([]string, bool, bool)
+	exprTargetsFull = func(e *schema.Expr) ([]string, bool, bool) {
 		if e == nil {
 			return nil, true, true
 		}
@@ -1550,18 +1552,18 @@ func (c *hirCompiler) collectFnValueTargets(hf *tsfgHirFunction, lex *hirLexical
 
 	for {
 		changed := false
-		walkHirStmts(hf.Body, func(st *tsfgHirStmt) {
+		schema.WalkStmts(hf.Body, func(st *schema.Stmt) {
 			if st.Kind == "var" && st.Expr != nil {
-				if _, _, isFn := parseFnSigType(removeNullishUnion(st.Type)); isFn || exprIsFnValue(st.Expr) {
+				if _, _, isFn := types.ParseFnSigType(types.RemoveNullishUnion(st.Type)); isFn || exprIsFnValue(st.Expr) {
 					fns, unk, npu := exprTargetsFull(st.Expr)
 					if mergeInto(lex.varKeyOfStmt(st), fns, unk, npu) {
 						changed = true
 					}
 				}
 			}
-		}, func(e *tsfgHirExpr) {
+		}, func(e *schema.Expr) {
 			if e.Kind == "assign" && e.Left != nil && (e.Left.Kind == "local" || (e.Left.Kind == "env_var" && e.Left.EnvDepth == 0)) && e.Right != nil {
-				if _, _, isFn := parseFnSigType(removeNullishUnion(e.Left.Type)); isFn || exprIsFnValue(e.Right) {
+				if _, _, isFn := types.ParseFnSigType(types.RemoveNullishUnion(e.Left.Type)); isFn || exprIsFnValue(e.Right) {
 					fns, unk, npu := exprTargetsFull(e.Right)
 					if mergeInto(lex.varKeyOfExpr(e.Left), fns, unk, npu) {
 						changed = true
@@ -1573,11 +1575,11 @@ func (c *hirCompiler) collectFnValueTargets(hf *tsfgHirFunction, lex *hirLexical
 			break
 		}
 	}
-	exprTargets := func(e *tsfgHirExpr) ([]string, bool) {
+	exprTargets := func(e *schema.Expr) ([]string, bool) {
 		t, u, _ := exprTargetsFull(e)
 		return t, u
 	}
-	hasNonParamUnknown := func(e *tsfgHirExpr) bool {
+	hasNonParamUnknown := func(e *schema.Expr) bool {
 		_, _, npu := exprTargetsFull(e)
 		return npu
 	}
@@ -1587,7 +1589,7 @@ func (c *hirCompiler) collectFnValueTargets(hf *tsfgHirFunction, lex *hirLexical
 // resolveEnvVarOwnerFrame resolves the owning function ID of an outer `env_var` (with EnvDepth > 0)
 // by walking enclosing closures while skipping empty-env intermediate frames (matching `captureBinding`),
 // and returns all strictly-inner frame IDs whose lifetimes are shorter than the owning frame.
-func (c *hirCompiler) resolveEnvVarOwnerFrame(fnID string, envDepth int, closureParent map[string]string) (ownerID string, innerFnIDs []string) {
+func (c *Checker) ResolveEnvVarOwnerFrame(fnID string, envDepth int, closureParent map[string]string) (ownerID string, innerFnIDs []string) {
 	if envDepth <= 0 {
 		return fnID, nil
 	}
@@ -1620,9 +1622,9 @@ func (c *hirCompiler) resolveEnvVarOwnerFrame(fnID string, envDepth int, closure
 	return fnID, innerFnIDs
 }
 
-func (c *hirCompiler) checkSpanBorrowSafety() {
-	emitEscape := func(msg string, sp tsfgHirSpan) {
-		c.appendDiag(tsfgHirDiagnostic{
+func (c *Checker) CheckSpanBorrowSafety() {
+	emitEscape := func(msg string, sp schema.Span) {
+		c.host.AppendDiag(schema.Diagnostic{
 			Code:     "r01-span-escape",
 			RuleID:   "r01-spans",
 			Phase:    "semantic",
@@ -1631,8 +1633,8 @@ func (c *hirCompiler) checkSpanBorrowSafety() {
 			Span:     sp,
 		})
 	}
-	emitConflict := func(msg string, sp tsfgHirSpan) {
-		c.appendDiag(tsfgHirDiagnostic{
+	emitConflict := func(msg string, sp schema.Span) {
+		c.host.AppendDiag(schema.Diagnostic{
 			Code:     "r01-span-borrow-conflict",
 			RuleID:   "r01-spans",
 			Phase:    "semantic",
@@ -1647,8 +1649,8 @@ func (c *hirCompiler) checkSpanBorrowSafety() {
 		return c.containsSpanType(ty, map[string]bool{}, spanTypeMemo)
 	}
 	cleanFnSigMemo := map[string]bool{}
-	var checkTypeForEscapingFnSig func(ty, ctxDesc string, sp tsfgHirSpan, visiting map[string]bool)
-	checkTypeForEscapingFnSig = func(ty, ctxDesc string, sp tsfgHirSpan, visiting map[string]bool) {
+	var checkTypeForEscapingFnSig func(ty, ctxDesc string, sp schema.Span, visiting map[string]bool)
+	checkTypeForEscapingFnSig = func(ty, ctxDesc string, sp schema.Span, visiting map[string]bool) {
 		if ty == "" || ty == "unknown" || ty == "void" || ty == "never" || ty == "null" || ty == "undefined" {
 			return
 		}
@@ -1656,13 +1658,13 @@ func (c *hirCompiler) checkSpanBorrowSafety() {
 			return
 		}
 		visiting[ty] = true
-		beforeDiags := c.diagCount()
+		beforeDiags := c.host.DiagCount()
 		defer func() {
-			if c.diagCount() == beforeDiags {
+			if c.host.DiagCount() == beforeDiags {
 				cleanFnSigMemo[ty] = true
 			}
 		}()
-		if parts := splitUnionTopLevel(ty); len(parts) > 1 {
+		if parts := types.SplitUnionTopLevel(ty); len(parts) > 1 {
 			for _, p := range parts {
 				checkTypeForEscapingFnSig(p, ctxDesc, sp, visiting)
 			}
@@ -1676,13 +1678,13 @@ func (c *hirCompiler) checkSpanBorrowSafety() {
 			checkTypeForEscapingFnSig(strings.TrimPrefix(strings.TrimPrefix(ty, "ro:deep:"), "ro:"), ctxDesc, sp, visiting)
 			return
 		}
-		if elems := parseTupleTypes(ty); len(elems) > 0 {
+		if elems := types.ParseTupleTypes(ty); len(elems) > 0 {
 			for _, el := range elems {
 				checkTypeForEscapingFnSig(el, ctxDesc, sp, visiting)
 			}
 			return
 		}
-		if pTypes, rType, ok := parseFnSigType(ty); ok {
+		if pTypes, rType, ok := types.ParseFnSigType(ty); ok {
 			if hasSpanType(rType) {
 				emitEscape(fmt.Sprintf("callable type '%s' in %s cannot return non-escaping borrow type '%s'", ty, ctxDesc, rType), sp)
 			}
@@ -1695,25 +1697,25 @@ func (c *hirCompiler) checkSpanBorrowSafety() {
 			checkTypeForEscapingFnSig(rType, ctxDesc, sp, visiting)
 			return
 		}
-		for _, w := range tsfgSingleArgContainers {
-			if el, ok := parseGenericTypeArg(ty, w); ok {
+		for _, w := range types.SingleArgContainers {
+			if el, ok := types.ParseGenericArg(ty, w); ok {
 				checkTypeForEscapingFnSig(el, ctxDesc, sp, visiting)
 				return
 			}
 		}
-		for _, w := range tsfgTwoArgContainers {
-			if k, v, ok := parseTwoGenericTypeArgs(ty, w); ok {
+		for _, w := range types.TwoArgContainers {
+			if k, v, ok := types.ParseTwoGenericArgs(ty, w); ok {
 				checkTypeForEscapingFnSig(k, ctxDesc, sp, visiting)
 				checkTypeForEscapingFnSig(v, ctxDesc, sp, visiting)
 				return
 			}
 		}
-		if td := c.typeByID[ty]; td != nil && !isTsfgPreludePath(td.ModulePath) {
+		if td := c.typeByID[ty]; td != nil && !prelude.IsPath(td.ModulePath) {
 			for _, f := range td.Fields {
 				checkTypeForEscapingFnSig(f.Type, ctxDesc, sp, visiting)
 			}
 			for _, m := range td.Methods {
-				mp, mr := c.resolveMethodSlotSig(m)
+				mp, mr := c.host.ResolveMethodSlotSig(m)
 				if hasSpanType(mr) {
 					emitEscape(fmt.Sprintf("method '%s.%s' in %s cannot return non-escaping borrow type '%s'", td.Name, m.Name, ctxDesc, mr), sp)
 				}
@@ -1726,8 +1728,8 @@ func (c *hirCompiler) checkSpanBorrowSafety() {
 	}
 
 	// 1. Static type-level non-escape checks: persistent object/class/value/component/struct fields, methods, globals & externs.
-	for _, td := range c.types {
-		if td == nil || strings.HasPrefix(td.ID, "ro:") || isTsfgPreludePath(td.ModulePath) {
+	for _, td := range c.host.Types() {
+		if td == nil || strings.HasPrefix(td.ID, "ro:") || prelude.IsPath(td.ModulePath) {
 			continue
 		}
 		if td.Kind == "struct_lit" && td.Span.File == "" {
@@ -1745,11 +1747,11 @@ func (c *hirCompiler) checkSpanBorrowSafety() {
 		}
 		for _, m := range td.Methods {
 			if m.FunctionID != "" {
-				if mfn := c.fnByID[m.FunctionID]; mfn != nil && (isTsfgPreludePath(mfn.Span.File) || isTsfgPreludePath(mfn.ModulePath)) {
+				if mfn := c.fnByID[m.FunctionID]; mfn != nil && (prelude.IsPath(mfn.Span.File) || prelude.IsPath(mfn.ModulePath)) {
 					continue
 				}
 			}
-			mp, mr := c.resolveMethodSlotSig(m)
+			mp, mr := c.host.ResolveMethodSlotSig(m)
 			if hasSpanType(mr) {
 				emitEscape(fmt.Sprintf("method '%s.%s' cannot return non-escaping borrow type '%s'", td.Name, m.Name, mr), td.Span)
 			}
@@ -1762,8 +1764,8 @@ func (c *hirCompiler) checkSpanBorrowSafety() {
 			}
 		}
 	}
-	for _, g := range c.globals {
-		if g == nil || isTsfgPreludePath(g.Span.File) {
+	for _, g := range c.host.Globals() {
+		if g == nil || prelude.IsPath(g.Span.File) {
 			continue
 		}
 		if hasSpanType(g.Type) {
@@ -1771,16 +1773,16 @@ func (c *hirCompiler) checkSpanBorrowSafety() {
 		}
 		checkTypeForEscapingFnSig(g.Type, fmt.Sprintf("global '%s'", g.Name), g.Span, map[string]bool{})
 	}
-	// Check ambient/extern functions registered in fnByID (not only lowered c.functions).
-	inLoweredFns := make(map[string]bool, len(c.functions))
-	for _, hf := range c.functions {
+	// Check ambient/extern functions registered in fnByID (not only lowered c.host.Functions()).
+	inLoweredFns := make(map[string]bool, len(c.host.Functions()))
+	for _, hf := range c.host.Functions() {
 		if hf != nil {
 			inLoweredFns[hf.ID] = true
 		}
 	}
 	var extraFnIDs []string
 	for id, hf := range c.fnByID {
-		if hf == nil || inLoweredFns[id] || isTsfgPreludePath(hf.Span.File) || isTsfgPreludePath(hf.ModulePath) {
+		if hf == nil || inLoweredFns[id] || prelude.IsPath(hf.Span.File) || prelude.IsPath(hf.ModulePath) {
 			continue
 		}
 		extraFnIDs = append(extraFnIDs, id)
@@ -1810,7 +1812,7 @@ func (c *hirCompiler) checkSpanBorrowSafety() {
 			continue
 		}
 		asf := ast.GetSourceFileOfNode(ambDecl)
-		if asf == nil || isTsfgPreludePath(asf.FileName()) {
+		if asf == nil || prelude.IsPath(asf.FileName()) {
 			continue
 		}
 		ambEntries = append(ambEntries, ambBorrowEntry{
@@ -1820,17 +1822,17 @@ func (c *hirCompiler) checkSpanBorrowSafety() {
 	}
 	sort.Slice(ambEntries, func(i, j int) bool { return ambEntries[i].key < ambEntries[j].key })
 	for _, ent := range ambEntries {
-		sigT, ambName, _ := c.ambientFuncSignature(ent.decl)
+		sigT, ambName, _ := c.host.AmbientFuncSignature(ent.decl)
 		asf := ast.GetSourceFileOfNode(ent.decl)
-		checkTypeForEscapingFnSig(sigT, fmt.Sprintf("ambient function '%s'", ambName), nodeHirSpan(asf, ent.decl), map[string]bool{})
+		checkTypeForEscapingFnSig(sigT, fmt.Sprintf("ambient function '%s'", ambName), schema.NodeSpan(asf, ent.decl), map[string]bool{})
 	}
 
 	// Compute transitive closure captures across nested closure literals (handling multi-hop capture skipping).
 	transitiveCaptures := c.computeTransitiveClosureCaptures()
 
 	// 2. Compute interprocedural borrow & escape summaries across all HIR functions (monotone fixed point).
-	summaries := make(map[string]*fnBorrowSummary, len(c.functions))
-	for _, hf := range c.functions {
+	summaries := make(map[string]*fnBorrowSummary, len(c.host.Functions()))
+	for _, hf := range c.host.Functions() {
 		summaries[hf.ID] = &fnBorrowSummary{
 			structMutatesParam:       map[int]bool{},
 			mutBorrowsParam:          map[int]bool{},
@@ -1864,7 +1866,7 @@ func (c *hirCompiler) checkSpanBorrowSafety() {
 	// Process functions in topological parent-before-child order so multi-level inline sync-HOF closures
 	// inherit exact ancestor capture owners (ADR-0020 precision).
 	syncParentCtx := map[string]*syncClosureParentCtx{}
-	fnDepth := func(hf *tsfgHirFunction) int {
+	fnDepth := func(hf *schema.Function) int {
 		d := 0
 		cur := hf
 		seen := map[string]bool{}
@@ -1878,8 +1880,8 @@ func (c *hirCompiler) checkSpanBorrowSafety() {
 		}
 		return d
 	}
-	orderedFns := make([]*tsfgHirFunction, 0, len(c.functions))
-	for _, hf := range c.functions {
+	orderedFns := make([]*schema.Function, 0, len(c.host.Functions()))
+	for _, hf := range c.host.Functions() {
 		if hf != nil {
 			orderedFns = append(orderedFns, hf)
 		}
@@ -1889,7 +1891,7 @@ func (c *hirCompiler) checkSpanBorrowSafety() {
 	})
 
 	for _, hf := range orderedFns {
-		if hf == nil || isTsfgPreludePath(hf.Span.File) || isTsfgPreludePath(hf.ModulePath) {
+		if hf == nil || prelude.IsPath(hf.Span.File) || prelude.IsPath(hf.ModulePath) {
 			continue
 		}
 		retEscapes := hasSpanType(hf.ReturnType)
@@ -1903,14 +1905,14 @@ func (c *hirCompiler) checkSpanBorrowSafety() {
 			}
 			checkTypeForEscapingFnSig(p.Type, fmt.Sprintf("parameter '%s' of '%s'", p.Name, hf.Name), hf.Span, map[string]bool{})
 		}
-		var checkBodyFnSigTypes func(stmts []tsfgHirStmt)
-		checkBodyFnSigTypes = func(stmts []tsfgHirStmt) {
+		var checkBodyFnSigTypes func(stmts []schema.Stmt)
+		checkBodyFnSigTypes = func(stmts []schema.Stmt) {
 			for _, st := range stmts {
 				if st.Kind == "var" && st.Type != "" {
 					checkTypeForEscapingFnSig(st.Type, fmt.Sprintf("local '%s' in '%s'", st.Name, hf.Name), st.Span, map[string]bool{})
 				}
 				if st.Init != nil {
-					checkBodyFnSigTypes([]tsfgHirStmt{*st.Init})
+					checkBodyFnSigTypes([]schema.Stmt{*st.Init})
 				}
 				checkBodyFnSigTypes(st.Then)
 				checkBodyFnSigTypes(st.Else)
@@ -1939,12 +1941,12 @@ func (c *hirCompiler) checkSpanBorrowSafety() {
 				spanTaintedLocals[capVar.Name] = true
 			}
 		}
-		var exprCarriesSpan func(e *tsfgHirExpr) bool
-		exprCarriesSpan = func(e *tsfgHirExpr) bool {
+		var exprCarriesSpan func(e *schema.Expr) bool
+		exprCarriesSpan = func(e *schema.Expr) bool {
 			if e == nil {
 				return false
 			}
-			if e.Kind == "read_span" || e.Kind == "mut_span" || (e.Kind == "string_view" && spanTypeHasAny(e.Type)) || hasSpanType(e.Type) {
+			if e.Kind == "read_span" || e.Kind == "mut_span" || (e.Kind == "string_view" && types.SpanTypeHasAny(e.Type)) || hasSpanType(e.Type) {
 				return true
 			}
 			switch e.Kind {
@@ -1983,7 +1985,7 @@ func (c *hirCompiler) checkSpanBorrowSafety() {
 		}
 		for {
 			changed := false
-			walkHirStmts(hf.Body, func(st *tsfgHirStmt) {
+			schema.WalkStmts(hf.Body, func(st *schema.Stmt) {
 				if st.Kind == "var" && (hasSpanType(st.Type) || exprCarriesSpan(st.Expr)) {
 					k := lex.varKeyOfStmt(st)
 					if !spanTaintedLocals[k] {
@@ -1991,7 +1993,7 @@ func (c *hirCompiler) checkSpanBorrowSafety() {
 						changed = true
 					}
 				}
-			}, func(e *tsfgHirExpr) {
+			}, func(e *schema.Expr) {
 				if e.Kind == "assign" && e.Left != nil && (e.Left.Kind == "local" || (e.Left.Kind == "env_var" && e.Left.EnvDepth == 0)) && exprCarriesSpan(e.Right) {
 					k := lex.varKeyOfExpr(e.Left)
 					if !spanTaintedLocals[k] {
@@ -2006,13 +2008,13 @@ func (c *hirCompiler) checkSpanBorrowSafety() {
 		}
 
 		// Collect closures proven to be synchronously invoked (non-escaping).
-		syncClosures := map[*tsfgHirExpr]bool{}
+		syncClosures := map[*schema.Expr]bool{}
 		syncClosureIDs := map[string]bool{}
-		walkHirStmts(hf.Body, nil, func(e *tsfgHirExpr) {
+		schema.WalkStmts(hf.Body, nil, func(e *schema.Expr) {
 			if e == nil {
 				return
 			}
-			markSync := func(cl *tsfgHirExpr) {
+			markSync := func(cl *schema.Expr) {
 				if cl != nil && cl.Kind == "closure" {
 					syncClosures[cl] = true
 					syncClosureIDs[cl.Target] = true
@@ -2061,7 +2063,7 @@ func (c *hirCompiler) checkSpanBorrowSafety() {
 		})
 
 		// Check statement/expression-level span escapes inside `hf`.
-		walkHirStmts(hf.Body, func(st *tsfgHirStmt) {
+		schema.WalkStmts(hf.Body, func(st *schema.Stmt) {
 			switch st.Kind {
 			case "return":
 				if !retEscapes && exprCarriesSpan(st.Expr) {
@@ -2076,7 +2078,7 @@ func (c *hirCompiler) checkSpanBorrowSafety() {
 					emitEscape(fmt.Sprintf("local '%s' cannot store non-escaping borrow inside composite/container type '%s'", st.Name, st.Type), st.Span)
 				}
 			}
-		}, func(e *tsfgHirExpr) {
+		}, func(e *schema.Expr) {
 			switch e.Kind {
 			case "assign":
 				if e.Left != nil && e.Left.Kind == "global" && exprCarriesSpan(e.Right) {
@@ -2087,7 +2089,7 @@ func (c *hirCompiler) checkSpanBorrowSafety() {
 					emitEscape(fmt.Sprintf("cannot cast non-escaping borrow to non-span type '%s'", e.Type), e.Span)
 				}
 			case "prop_set", "elem_set":
-				if rhs := assignRHS(e); exprCarriesSpan(rhs) {
+				if rhs := schema.AssignRHS(e); exprCarriesSpan(rhs) {
 					emitEscape("cannot store non-escaping borrow into heap object or container", e.Span)
 				}
 			case "arr_op":
@@ -2168,14 +2170,14 @@ func (s *hirLexicalScope) lookup(name string) string {
 }
 
 type hirLexicalMap struct {
-	stmtKey          map[*tsfgHirStmt]string
-	iterKeys         map[*tsfgHirStmt][]string
-	exprKey          map[*tsfgHirExpr]string
+	stmtKey          map[*schema.Stmt]string
+	iterKeys         map[*schema.Stmt][]string
+	exprKey          map[*schema.Expr]string
 	closureScopeKeys map[string]map[string]string
 	ownKeys          map[string]bool
 }
 
-func (m *hirLexicalMap) varKeyOfStmt(st *tsfgHirStmt) string {
+func (m *hirLexicalMap) varKeyOfStmt(st *schema.Stmt) string {
 	if m != nil && st != nil {
 		if k, ok := m.stmtKey[st]; ok && k != "" {
 			return k
@@ -2187,7 +2189,7 @@ func (m *hirLexicalMap) varKeyOfStmt(st *tsfgHirStmt) string {
 	return ""
 }
 
-func (m *hirLexicalMap) varKeyOfExpr(e *tsfgHirExpr) string {
+func (m *hirLexicalMap) varKeyOfExpr(e *schema.Expr) string {
 	if m != nil && e != nil {
 		if k, ok := m.exprKey[e]; ok && k != "" {
 			return k
@@ -2199,11 +2201,11 @@ func (m *hirLexicalMap) varKeyOfExpr(e *tsfgHirExpr) string {
 	return ""
 }
 
-func resolveHirLexicalKeys(hf *tsfgHirFunction, transitiveCaptures map[string][]tsfgHirCapture) *hirLexicalMap {
+func resolveHirLexicalKeys(hf *schema.Function, transitiveCaptures map[string][]schema.Capture) *hirLexicalMap {
 	out := &hirLexicalMap{
-		stmtKey:          map[*tsfgHirStmt]string{},
-		iterKeys:         map[*tsfgHirStmt][]string{},
-		exprKey:          map[*tsfgHirExpr]string{},
+		stmtKey:          map[*schema.Stmt]string{},
+		iterKeys:         map[*schema.Stmt][]string{},
+		exprKey:          map[*schema.Expr]string{},
 		closureScopeKeys: map[string]map[string]string{},
 		ownKeys:          map[string]bool{},
 	}
@@ -2246,7 +2248,7 @@ func resolveHirLexicalKeys(hf *tsfgHirFunction, transitiveCaptures map[string][]
 			declare(fnScope, p.Name)
 		}
 	}
-	predeclareBlock := func(stmts []tsfgHirStmt, sc *hirLexicalScope) {
+	predeclareBlock := func(stmts []schema.Stmt, sc *hirLexicalScope) {
 		for i := range stmts {
 			st := &stmts[i]
 			if st.Kind == "var" && st.Name != "" {
@@ -2254,8 +2256,8 @@ func resolveHirLexicalKeys(hf *tsfgHirFunction, transitiveCaptures map[string][]
 			}
 		}
 	}
-	resolveExpr := func(e *tsfgHirExpr, sc *hirLexicalScope) {
-		walkHirExpr(e, func(sub *tsfgHirExpr) {
+	resolveExpr := func(e *schema.Expr, sc *hirLexicalScope) {
+		schema.WalkExpr(e, func(sub *schema.Expr) {
 			switch sub.Kind {
 			case "local":
 				out.exprKey[sub] = sc.lookup(sub.Name)
@@ -2274,15 +2276,15 @@ func resolveHirLexicalKeys(hf *tsfgHirFunction, transitiveCaptures map[string][]
 			}
 		})
 	}
-	var resolveStmts func(stmts []tsfgHirStmt, sc *hirLexicalScope)
-	var resolveStmt func(st *tsfgHirStmt, sc *hirLexicalScope)
-	resolveStmts = func(stmts []tsfgHirStmt, sc *hirLexicalScope) {
+	var resolveStmts func(stmts []schema.Stmt, sc *hirLexicalScope)
+	var resolveStmt func(st *schema.Stmt, sc *hirLexicalScope)
+	resolveStmts = func(stmts []schema.Stmt, sc *hirLexicalScope) {
 		predeclareBlock(stmts, sc)
 		for i := range stmts {
 			resolveStmt(&stmts[i], sc)
 		}
 	}
-	resolveStmt = func(st *tsfgHirStmt, sc *hirLexicalScope) {
+	resolveStmt = func(st *schema.Stmt, sc *hirLexicalScope) {
 		if st == nil {
 			return
 		}
@@ -2361,7 +2363,7 @@ func resolveHirLexicalKeys(hf *tsfgHirFunction, transitiveCaptures map[string][]
 	return out
 }
 
-func (c *hirCompiler) computeTransitiveClosureCaptures() map[string][]tsfgHirCapture {
+func (c *Checker) computeTransitiveClosureCaptures() map[string][]schema.Capture {
 	// Record exact lexically in-scope local declarations at each closure expression site
 	// (pre-registering all block-scoped bindings per lexical block so hoisted functions and
 	// forward closures match JS/TS block scoping while sibling blocks never suppress outer captures).
@@ -2369,13 +2371,13 @@ func (c *hirCompiler) computeTransitiveClosureCaptures() map[string][]tsfgHirCap
 		target  string
 		inScope map[string]bool
 	}
-	closureSites := make(map[string][]closureSite, len(c.functions))
-	capMap := make(map[string]map[string]tsfgHirCapture, len(c.functions))
-	for _, hf := range c.functions {
+	closureSites := make(map[string][]closureSite, len(c.host.Functions()))
+	capMap := make(map[string]map[string]schema.Capture, len(c.host.Functions()))
+	for _, hf := range c.host.Functions() {
 		if hf == nil {
 			continue
 		}
-		cm := map[string]tsfgHirCapture{}
+		cm := map[string]schema.Capture{}
 		for _, cv := range hf.Captures {
 			cm[cv.Name] = cv
 		}
@@ -2394,7 +2396,7 @@ func (c *hirCompiler) computeTransitiveClosureCaptures() map[string][]tsfgHirCap
 			}
 			return cp
 		}
-		predeclareScope := func(stmts []tsfgHirStmt, sc map[string]bool) {
+		predeclareScope := func(stmts []schema.Stmt, sc map[string]bool) {
 			for i := range stmts {
 				if stmts[i].Kind == "var" && stmts[i].Name != "" {
 					sc[stmts[i].Name] = true
@@ -2402,22 +2404,22 @@ func (c *hirCompiler) computeTransitiveClosureCaptures() map[string][]tsfgHirCap
 			}
 		}
 		var sites []closureSite
-		scanExpr := func(e *tsfgHirExpr, sc map[string]bool) {
-			walkHirExpr(e, func(sub *tsfgHirExpr) {
+		scanExpr := func(e *schema.Expr, sc map[string]bool) {
+			schema.WalkExpr(e, func(sub *schema.Expr) {
 				if sub.Kind == "closure" && sub.Target != "" {
 					sites = append(sites, closureSite{target: sub.Target, inScope: cloneScope(sc)})
 				}
 			})
 		}
-		var scanStmts func(stmts []tsfgHirStmt, sc map[string]bool)
-		var scanStmt func(st *tsfgHirStmt, sc map[string]bool)
-		scanStmts = func(stmts []tsfgHirStmt, sc map[string]bool) {
+		var scanStmts func(stmts []schema.Stmt, sc map[string]bool)
+		var scanStmt func(st *schema.Stmt, sc map[string]bool)
+		scanStmts = func(stmts []schema.Stmt, sc map[string]bool) {
 			predeclareScope(stmts, sc)
 			for i := range stmts {
 				scanStmt(&stmts[i], sc)
 			}
 		}
-		scanStmt = func(st *tsfgHirStmt, sc map[string]bool) {
+		scanStmt = func(st *schema.Stmt, sc map[string]bool) {
 			if st == nil {
 				return
 			}
@@ -2497,7 +2499,7 @@ func (c *hirCompiler) computeTransitiveClosureCaptures() map[string][]tsfgHirCap
 	}
 	for {
 		changed := false
-		for _, hf := range c.functions {
+		for _, hf := range c.host.Functions() {
 			if hf == nil {
 				continue
 			}
@@ -2517,14 +2519,14 @@ func (c *hirCompiler) computeTransitiveClosureCaptures() map[string][]tsfgHirCap
 			break
 		}
 	}
-	out := make(map[string][]tsfgHirCapture, len(c.functions))
+	out := make(map[string][]schema.Capture, len(c.host.Functions()))
 	for id, cm := range capMap {
 		names := make([]string, 0, len(cm))
 		for n := range cm {
 			names = append(names, n)
 		}
 		sort.Strings(names)
-		list := make([]tsfgHirCapture, 0, len(names))
+		list := make([]schema.Capture, 0, len(names))
 		for _, n := range names {
 			list = append(list, cm[n])
 		}
@@ -2533,7 +2535,7 @@ func (c *hirCompiler) computeTransitiveClosureCaptures() map[string][]tsfgHirCap
 	return out
 }
 
-func extractExprParams(e *tsfgHirExpr, pa map[string]map[int]bool, lex *hirLexicalMap) map[int]bool {
+func extractExprParams(e *schema.Expr, pa map[string]map[int]bool, lex *hirLexicalMap) map[int]bool {
 	for e != nil && (e.Kind == "cast" || e.Kind == "non_null" || e.Kind == "spread") {
 		e = e.Left
 	}
@@ -2608,7 +2610,7 @@ func extractExprParams(e *tsfgHirExpr, pa map[string]map[int]bool, lex *hirLexic
 	return nil
 }
 
-func extractExprGlobals(e *tsfgHirExpr, ga map[string]map[string]bool, lex *hirLexicalMap) map[string]bool {
+func extractExprGlobals(e *schema.Expr, ga map[string]map[string]bool, lex *hirLexicalMap) map[string]bool {
 	for e != nil && (e.Kind == "cast" || e.Kind == "non_null" || e.Kind == "spread") {
 		e = e.Left
 	}
@@ -2667,7 +2669,7 @@ func extractExprGlobals(e *tsfgHirExpr, ga map[string]map[string]bool, lex *hirL
 	return nil
 }
 
-func extractExprCaps(e *tsfgHirExpr, ca map[string]map[string]bool, lex *hirLexicalMap) map[string]bool {
+func extractExprCaps(e *schema.Expr, ca map[string]map[string]bool, lex *hirLexicalMap) map[string]bool {
 	for e != nil && (e.Kind == "cast" || e.Kind == "non_null" || e.Kind == "spread") {
 		e = e.Left
 	}
@@ -2724,7 +2726,7 @@ func extractExprCaps(e *tsfgHirExpr, ca map[string]map[string]bool, lex *hirLexi
 	return nil
 }
 
-func extractExprEscapedCaps(e *tsfgHirExpr, ca map[string]map[string]bool, eca map[string]map[string]bool, transitiveCaptures map[string][]tsfgHirCapture, lex *hirLexicalMap) map[string]bool {
+func extractExprEscapedCaps(e *schema.Expr, ca map[string]map[string]bool, eca map[string]map[string]bool, transitiveCaptures map[string][]schema.Capture, lex *hirLexicalMap) map[string]bool {
 	for e != nil && (e.Kind == "cast" || e.Kind == "non_null" || e.Kind == "spread") {
 		e = e.Left
 	}
@@ -2781,8 +2783,8 @@ func extractExprEscapedCaps(e *tsfgHirExpr, ca map[string]map[string]bool, eca m
 		}
 		return nil
 	case "elem_get", "opt_elem", "prop_get", "opt_prop":
-		et := removeNullishUnion(e.Type)
-		if tsfgScalarTypes[et] || et == "bool" || et == "string" || et == "void" || et == "null" || et == "undefined" || et == "never" || et == "bigint" {
+		et := types.RemoveNullishUnion(e.Type)
+		if prelude.ScalarTypes[et] || et == "bool" || et == "string" || et == "void" || et == "null" || et == "undefined" || et == "never" || et == "bigint" {
 			return nil
 		}
 		return extractExprEscapedCaps(e.Receiver, ca, eca, transitiveCaptures, lex)
@@ -2819,7 +2821,7 @@ func extractExprEscapedCaps(e *tsfgHirExpr, ca map[string]map[string]bool, eca m
 	return nil
 }
 
-func exprIsFnValue(e *tsfgHirExpr) bool {
+func exprIsFnValue(e *schema.Expr) bool {
 	for e != nil && (e.Kind == "cast" || e.Kind == "non_null") {
 		e = e.Left
 	}
@@ -2841,13 +2843,13 @@ func exprIsFnValue(e *tsfgHirExpr) bool {
 	if e.Kind == "nullish" || (e.Kind == "binary" && (e.Op == "||" || e.Op == "&&")) {
 		return exprIsFnValue(e.Left) || exprIsFnValue(e.Right)
 	}
-	if _, _, isFn := parseFnSigType(removeNullishUnion(e.Type)); isFn {
+	if _, _, isFn := types.ParseFnSigType(types.RemoveNullishUnion(e.Type)); isFn {
 		return true
 	}
 	return false
 }
 
-func exprMayPointToHeap(e *tsfgHirExpr, ha map[string]bool, lex *hirLexicalMap) bool {
+func exprMayPointToHeap(e *schema.Expr, ha map[string]bool, lex *hirLexicalMap) bool {
 	for e != nil {
 		if e.Kind == "cast" || e.Kind == "non_null" || e.Kind == "spread" {
 			e = e.Left
@@ -2885,18 +2887,18 @@ func exprMayPointToHeap(e *tsfgHirExpr, ha map[string]bool, lex *hirLexicalMap) 
 	return false
 }
 
-func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string]*fnBorrowSummary, transitiveCaptures map[string][]tsfgHirCapture) {
-	fnLex := make(map[string]*hirLexicalMap, len(c.functions))
-	fnParamAliases := make(map[string]map[string]map[int]bool, len(c.functions))
-	fnGlobalAliases := make(map[string]map[string]map[string]bool, len(c.functions))
-	fnCaptureAliases := make(map[string]map[string]map[string]bool, len(c.functions))
-	fnEscapedCapAliases := make(map[string]map[string]map[string]bool, len(c.functions))
-	fnHeapAliases := make(map[string]map[string]bool, len(c.functions))
-	fnLocalTypes := make(map[string]map[string]string, len(c.functions))
-	fnTargetResolvers := make(map[string]func(e *tsfgHirExpr) ([]string, bool), len(c.functions))
-	fnNonParamUnkChecks := make(map[string]func(e *tsfgHirExpr) bool, len(c.functions))
+func (c *Checker) computeInterproceduralBorrowSummaries(summaries map[string]*fnBorrowSummary, transitiveCaptures map[string][]schema.Capture) {
+	fnLex := make(map[string]*hirLexicalMap, len(c.host.Functions()))
+	fnParamAliases := make(map[string]map[string]map[int]bool, len(c.host.Functions()))
+	fnGlobalAliases := make(map[string]map[string]map[string]bool, len(c.host.Functions()))
+	fnCaptureAliases := make(map[string]map[string]map[string]bool, len(c.host.Functions()))
+	fnEscapedCapAliases := make(map[string]map[string]map[string]bool, len(c.host.Functions()))
+	fnHeapAliases := make(map[string]map[string]bool, len(c.host.Functions()))
+	fnLocalTypes := make(map[string]map[string]string, len(c.host.Functions()))
+	fnTargetResolvers := make(map[string]func(e *schema.Expr) ([]string, bool), len(c.host.Functions()))
+	fnNonParamUnkChecks := make(map[string]func(e *schema.Expr) bool, len(c.host.Functions()))
 
-	for _, hf := range c.functions {
+	for _, hf := range c.host.Functions() {
 		lex := resolveHirLexicalKeys(hf, transitiveCaptures)
 		fnLex[hf.ID] = lex
 
@@ -2923,7 +2925,7 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 		}
 		for {
 			changed := false
-			bindAlias := func(key string, rhs *tsfgHirExpr) {
+			bindAlias := func(key string, rhs *schema.Expr) {
 				if ps := extractExprParams(rhs, pa, lex); len(ps) > 0 {
 					if pa[key] == nil {
 						pa[key] = map[int]bool{}
@@ -2964,7 +2966,7 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 					changed = true
 				}
 			}
-			walkHirStmts(hf.Body, func(st *tsfgHirStmt) {
+			schema.WalkStmts(hf.Body, func(st *schema.Stmt) {
 				if st.Kind == "var" {
 					k := lex.varKeyOfStmt(st)
 					if st.Type != "" {
@@ -2982,7 +2984,7 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 							lt[k] = st.Type
 						} else if st.Expr != nil && lt[k] == "" {
 							if elts := syncHofElemTypesForParam("arr_op", "forEach", st.Expr.Type, 0); len(elts) > 0 {
-								lt[k] = canonicalUnion(elts)
+								lt[k] = types.CanonicalUnion(elts)
 							}
 						}
 						if !ha[k] {
@@ -3003,7 +3005,7 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 						}
 					}
 				}
-			}, func(e *tsfgHirExpr) {
+			}, func(e *schema.Expr) {
 				if e.Kind == "assign" && e.Left != nil && (e.Left.Kind == "local" || (e.Left.Kind == "env_var" && e.Left.EnvDepth == 0)) && e.Right != nil {
 					k := lex.varKeyOfExpr(e.Left)
 					if lt[k] == "" {
@@ -3030,7 +3032,7 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 
 	for {
 		changed := false
-		for _, hf := range c.functions {
+		for _, hf := range c.host.Functions() {
 			sum := summaries[hf.ID]
 			lex := fnLex[hf.ID]
 			ownKeys := lex.ownKeys
@@ -3047,15 +3049,15 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 				paramIndexByName[p.Name] = i
 			}
 			for _, capVar := range transitiveCaptures[hf.ID] {
-				if spanTypeHasAny(capVar.Type) && !sum.usesSpanCapture[capVar.Name] {
+				if types.SpanTypeHasAny(capVar.Type) && !sum.usesSpanCapture[capVar.Name] {
 					sum.usesSpanCapture[capVar.Name] = true
 					changed = true
 				}
 			}
-			exprParams := func(e *tsfgHirExpr) map[int]bool { return extractExprParams(e, pa, lex) }
-			exprGlobals := func(e *tsfgHirExpr) map[string]bool { return extractExprGlobals(e, ga, lex) }
-			exprCaps := func(e *tsfgHirExpr) map[string]bool { return extractExprCaps(e, ca, lex) }
-			markCapEscape := func(e *tsfgHirExpr) {
+			exprParams := func(e *schema.Expr) map[int]bool { return extractExprParams(e, pa, lex) }
+			exprGlobals := func(e *schema.Expr) map[string]bool { return extractExprGlobals(e, ga, lex) }
+			exprCaps := func(e *schema.Expr) map[string]bool { return extractExprCaps(e, ca, lex) }
+			markCapEscape := func(e *schema.Expr) {
 				for cn := range extractExprEscapedCaps(e, ca, eca, transitiveCaptures, lex) {
 					if !sum.escapesCapture[cn] {
 						sum.escapesCapture[cn] = true
@@ -3064,7 +3066,7 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 				}
 			}
 
-			unwrapRecv := func(recv *tsfgHirExpr) *tsfgHirExpr {
+			unwrapRecv := func(recv *schema.Expr) *schema.Expr {
 				for recv != nil {
 					if recv.Kind == "cast" || recv.Kind == "non_null" {
 						recv = recv.Left
@@ -3079,11 +3081,11 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 				return recv
 			}
 
-			exprHasHeapRoot := func(e *tsfgHirExpr) bool {
+			exprHasHeapRoot := func(e *schema.Expr) bool {
 				return exprMayPointToHeap(e, ha, lex)
 			}
 
-			markElemAccess := func(recv *tsfgHirExpr) {
+			markElemAccess := func(recv *schema.Expr) {
 				recv = unwrapRecv(recv)
 				if recv == nil {
 					return
@@ -3118,7 +3120,7 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 				}
 			}
 
-			markStructMut := func(recv *tsfgHirExpr) {
+			markStructMut := func(recv *schema.Expr) {
 				recv = unwrapRecv(recv)
 				if recv == nil {
 					return
@@ -3154,7 +3156,7 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 				}
 			}
 
-			markBorrowOp := func(recv *tsfgHirExpr, isMut bool) {
+			markBorrowOp := func(recv *schema.Expr, isMut bool) {
 				recv = unwrapRecv(recv)
 				if recv == nil {
 					return
@@ -3215,7 +3217,7 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 				}
 			}
 
-			recordCallsParamArg := func(fnParamIdx int, cbArgIdx int, argExpr *tsfgHirExpr) {
+			recordCallsParamArg := func(fnParamIdx int, cbArgIdx int, argExpr *schema.Expr) {
 				if argExpr == nil {
 					return
 				}
@@ -3326,12 +3328,12 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 				}
 			}
 
-			var propagateCalleeSummary func(calleeID string, calleeSum *fnBorrowSummary, recv *tsfgHirExpr, args []*tsfgHirExpr, argOffset int, depth int)
-			propagateCalleeSummary = func(calleeID string, calleeSum *fnBorrowSummary, recv *tsfgHirExpr, args []*tsfgHirExpr, argOffset int, depth int) {
+			var propagateCalleeSummary func(calleeID string, calleeSum *fnBorrowSummary, recv *schema.Expr, args []*schema.Expr, argOffset int, depth int)
+			propagateCalleeSummary = func(calleeID string, calleeSum *fnBorrowSummary, recv *schema.Expr, args []*schema.Expr, argOffset int, depth int) {
 				if calleeSum == nil || depth > 8 {
 					return
 				}
-				argForParam := func(pIdx int) *tsfgHirExpr {
+				argForParam := func(pIdx int) *schema.Expr {
 					if argOffset == 1 && pIdx == 0 {
 						return recv
 					}
@@ -3584,7 +3586,7 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 							for _, callerParamSet := range cbArgParams {
 								for outerPIdx := range callerParamSet {
 									if actualArg := argForParam(outerPIdx); actualArg != nil {
-										if hasAnyArrayLikeArm(actualArg.Type) || removeNullishUnion(actualArg.Type) == "unknown" {
+										if hasAnyArrayLikeArm(actualArg.Type) || types.RemoveNullishUnion(actualArg.Type) == "unknown" {
 											markStructMut(actualArg)
 										}
 									}
@@ -3595,7 +3597,7 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 				}
 			}
 
-			propagateSyncHof := func(e *tsfgHirExpr) {
+			propagateSyncHof := func(e *schema.Expr) {
 				if e == nil || len(e.Args) == 0 || e.Args[0] == nil {
 					return
 				}
@@ -3610,7 +3612,7 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 				if e.Receiver != nil {
 					recvType = e.Receiver.Type
 				}
-				applyCbParamToExpr := func(cbSum *fnBorrowSummary, pIdx int, actual *tsfgHirExpr) {
+				applyCbParamToExpr := func(cbSum *fnBorrowSummary, pIdx int, actual *schema.Expr) {
 					if cbSum == nil || actual == nil {
 						return
 					}
@@ -3740,7 +3742,7 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 						}
 						if isLitArr {
 							for _, elArg := range recv.Args {
-								if elArg != nil && (hasAnyArrayLikeArm(elArg.Type) || removeNullishUnion(elArg.Type) == "unknown") {
+								if elArg != nil && (hasAnyArrayLikeArm(elArg.Type) || types.RemoveNullishUnion(elArg.Type) == "unknown") {
 									markStructMut(elArg)
 								}
 							}
@@ -3752,7 +3754,7 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 				}
 			}
 
-			walkHirStmts(hf.Body, func(st *tsfgHirStmt) {
+			schema.WalkStmts(hf.Body, func(st *schema.Stmt) {
 				if st.Kind == "return" || st.Kind == "throw" {
 					markCapEscape(st.Expr)
 					for idx := range exprParams(st.Expr) {
@@ -3766,7 +3768,7 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 						markElemAccess(st.Expr)
 					}
 				}
-			}, func(e *tsfgHirExpr) {
+			}, func(e *schema.Expr) {
 				switch e.Kind {
 				case "arr_op":
 					if isStructuralArrayMutOp(e.Op) {
@@ -3776,7 +3778,7 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 					}
 					if e.Op == "concat" {
 						for _, a := range e.Args {
-							if a != nil && (hasAnyArrayLikeArm(a.Type) || removeNullishUnion(a.Type) == "unknown") {
+							if a != nil && (hasAnyArrayLikeArm(a.Type) || types.RemoveNullishUnion(a.Type) == "unknown") {
 								markElemAccess(a)
 							}
 						}
@@ -3841,9 +3843,9 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 						}
 					}
 					accTargets, accUnk := c.resolveAccessorTargets(e, "setter")
-					var setArgs []*tsfgHirExpr
+					var setArgs []*schema.Expr
 					if e.Right != nil {
-						setArgs = []*tsfgHirExpr{e.Right}
+						setArgs = []*schema.Expr{e.Right}
 					}
 					for _, tid := range accTargets {
 						if summaries[tid] == nil || strings.HasPrefix(tid, "extern:") {
@@ -3861,7 +3863,7 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 							sum.elemAccessHeap = true
 							changed = true
 						}
-						if e.Right != nil && (hasAnyArrayLikeArm(e.Right.Type) || removeNullishUnion(e.Right.Type) == "unknown") {
+						if e.Right != nil && (hasAnyArrayLikeArm(e.Right.Type) || types.RemoveNullishUnion(e.Right.Type) == "unknown") {
 							markStructMut(e.Right)
 						}
 					}
@@ -3904,7 +3906,7 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 					if e.Receiver != nil {
 						if hasAnyArrayLikeArm(e.Receiver.Type) {
 							markElemAccess(e.Receiver)
-						} else if spanTypeHasAny(e.Receiver.Type) {
+						} else if types.SpanTypeHasAny(e.Receiver.Type) {
 							for cn := range exprCaps(e.Receiver) {
 								if !sum.usesSpanCapture[cn] {
 									sum.usesSpanCapture[cn] = true
@@ -3917,7 +3919,7 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 							}
 						}
 					}
-					rhs := assignRHS(e)
+					rhs := schema.AssignRHS(e)
 					markCapEscape(rhs)
 					for idx := range exprParams(rhs) {
 						if !sum.storesParam[idx] {
@@ -3929,7 +3931,7 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 					if e.Receiver != nil {
 						if hasAnyArrayLikeArm(e.Receiver.Type) {
 							markElemAccess(e.Receiver)
-						} else if spanTypeHasAny(e.Receiver.Type) {
+						} else if types.SpanTypeHasAny(e.Receiver.Type) {
 							for cn := range exprCaps(e.Receiver) {
 								if !sum.usesSpanCapture[cn] {
 									sum.usesSpanCapture[cn] = true
@@ -3947,9 +3949,9 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 						markCapEscape(e.Right)
 						if e.Left.Kind == "env_var" {
 							markCapEscape(e.Left)
-							if e.Right != nil && (spanTypeHasAny(e.Left.Type) || spanTypeHasAny(e.Right.Type)) {
-								var collectSpanSrcs func(ex *tsfgHirExpr)
-								collectSpanSrcs = func(ex *tsfgHirExpr) {
+							if e.Right != nil && (types.SpanTypeHasAny(e.Left.Type) || types.SpanTypeHasAny(e.Right.Type)) {
+								var collectSpanSrcs func(ex *schema.Expr)
+								collectSpanSrcs = func(ex *schema.Expr) {
 									for ex != nil && (ex.Kind == "cast" || ex.Kind == "non_null") {
 										ex = ex.Left
 									}
@@ -3961,7 +3963,7 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 										collectSpanSrcs(ex.Receiver)
 										return
 									case "string_view":
-										if spanTypeHasAny(ex.Type) {
+										if types.SpanTypeHasAny(ex.Type) {
 											collectSpanSrcs(ex.Left)
 										}
 										return
@@ -3998,7 +4000,7 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 									}
 								}
 								collectSpanSrcs(e.Right)
-								if spanTypeIsMut(e.Left.Type) || spanTypeIsMut(e.Right.Type) {
+								if types.SpanTypeIsMut(e.Left.Type) || types.SpanTypeIsMut(e.Right.Type) {
 									if !sum.assignsSpanCaptureMut[e.Left.Name] {
 										sum.assignsSpanCaptureMut[e.Left.Name] = true
 										changed = true
@@ -4014,7 +4016,7 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 						}
 					}
 				case "string_view":
-					if spanTypeHasAny(e.Type) {
+					if types.SpanTypeHasAny(e.Type) {
 						markBorrowOp(e.Left, false)
 					}
 				case "mut_span":
@@ -4105,15 +4107,15 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 							for ai, a := range e.Args {
 								if ai+pOff < len(calleeFn.Params) {
 									pt := calleeFn.Params[ai+pOff].Type
-									if spanTypeHasAny(pt) {
-										markBorrowOp(a, spanTypeIsMut(pt))
-										if a != nil && spanTypeHasAny(a.Type) {
+									if types.SpanTypeHasAny(pt) {
+										markBorrowOp(a, types.SpanTypeIsMut(pt))
+										if a != nil && types.SpanTypeHasAny(a.Type) {
 											for cn := range exprCaps(a) {
 												if !sum.usesSpanCapture[cn] {
 													sum.usesSpanCapture[cn] = true
 													changed = true
 												}
-												if spanTypeIsMut(pt) && !sum.writesSpanCapture[cn] {
+												if types.SpanTypeIsMut(pt) && !sum.writesSpanCapture[cn] {
 													sum.writesSpanCapture[cn] = true
 													changed = true
 												}
@@ -4134,14 +4136,14 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 							changed = true
 						}
 						if e.Receiver != nil {
-							if hasAnyArrayLikeArm(e.Receiver.Type) || removeNullishUnion(e.Receiver.Type) == "unknown" {
+							if hasAnyArrayLikeArm(e.Receiver.Type) || types.RemoveNullishUnion(e.Receiver.Type) == "unknown" {
 								markStructMut(e.Receiver)
 							}
 						}
 						for _, a := range e.Args {
 							if a != nil {
 								markCapEscape(a)
-								if hasAnyArrayLikeArm(a.Type) || removeNullishUnion(a.Type) == "unknown" {
+								if hasAnyArrayLikeArm(a.Type) || types.RemoveNullishUnion(a.Type) == "unknown" {
 									markStructMut(a)
 								}
 								if exprIsFnValue(a) {
@@ -4205,7 +4207,7 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 								if hasNonParamUnk(e.Receiver) {
 									markCapEscape(a)
 								}
-								if (hasAnyArrayLikeArm(a.Type) || removeNullishUnion(a.Type) == "unknown") && hasNonParamUnk(e.Receiver) {
+								if (hasAnyArrayLikeArm(a.Type) || types.RemoveNullishUnion(a.Type) == "unknown") && hasNonParamUnk(e.Receiver) {
 									markStructMut(a)
 								}
 								if exprIsFnValue(a) {
@@ -4232,42 +4234,42 @@ func (c *hirCompiler) computeInterproceduralBorrowSummaries(summaries map[string
 	}
 }
 
-func (c *hirCompiler) checkFunctionActiveBorrows(
-	hf *tsfgHirFunction,
+func (c *Checker) checkFunctionActiveBorrows(
+	hf *schema.Function,
 	summaries map[string]*fnBorrowSummary,
-	transitiveCaptures map[string][]tsfgHirCapture,
+	transitiveCaptures map[string][]schema.Capture,
 	lex *hirLexicalMap,
 	syncClosureIDs map[string]bool,
 	syncParentCtx map[string]*syncClosureParentCtx,
-	emitConflict func(msg string, sp tsfgHirSpan),
-	emitEscape func(msg string, sp tsfgHirSpan),
+	emitConflict func(msg string, sp schema.Span),
+	emitEscape func(msg string, sp schema.Span),
 ) {
 	pCtx := syncParentCtx[hf.ID]
 	hasAnySpan := false
 	for _, p := range hf.Params {
-		if spanTypeHasAny(p.Type) {
+		if types.SpanTypeHasAny(p.Type) {
 			hasAnySpan = true
 			break
 		}
 	}
 	if !hasAnySpan {
 		for _, capVar := range transitiveCaptures[hf.ID] {
-			if spanTypeHasAny(capVar.Type) {
+			if types.SpanTypeHasAny(capVar.Type) {
 				hasAnySpan = true
 				break
 			}
 		}
 	}
 	if !hasAnySpan {
-		walkHirStmts(hf.Body, func(st *tsfgHirStmt) {
-			if st.Kind == "var" && spanTypeHasAny(st.Type) {
+		schema.WalkStmts(hf.Body, func(st *schema.Stmt) {
+			if st.Kind == "var" && types.SpanTypeHasAny(st.Type) {
 				hasAnySpan = true
 			}
-		}, func(e *tsfgHirExpr) {
+		}, func(e *schema.Expr) {
 			if hasAnySpan {
 				return
 			}
-			if e.Kind == "read_span" || e.Kind == "mut_span" || (e.Kind == "string_view" && spanTypeHasAny(e.Type)) || spanTypeHasAny(e.Type) {
+			if e.Kind == "read_span" || e.Kind == "mut_span" || (e.Kind == "string_view" && types.SpanTypeHasAny(e.Type)) || types.SpanTypeHasAny(e.Type) {
 				hasAnySpan = true
 				return
 			}
@@ -4277,7 +4279,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 				for _, tid := range targets {
 					if calleeFn := c.fnByID[tid]; calleeFn != nil {
 						for _, p := range calleeFn.Params {
-							if spanTypeHasAny(p.Type) {
+							if types.SpanTypeHasAny(p.Type) {
 								hasAnySpan = true
 								return
 							}
@@ -4286,9 +4288,9 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 				}
 			case "call_indirect", "opt_call":
 				if e.Receiver != nil {
-					if ps, _, ok := parseFnSigType(removeNullishUnion(e.Receiver.Type)); ok {
+					if ps, _, ok := types.ParseFnSigType(types.RemoveNullishUnion(e.Receiver.Type)); ok {
 						for _, pt := range ps {
-							if spanTypeHasAny(pt) {
+							if types.SpanTypeHasAny(pt) {
 								hasAnySpan = true
 								return
 							}
@@ -4304,7 +4306,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 
 	// 1. Points-to / owner-root analysis for arrays, spans, and function values inside `hf`.
 	_, resolveFnVal, _ := c.collectFnValueTargets(hf, lex)
-	allocIDs := map[*tsfgHirExpr]string{}
+	allocIDs := map[*schema.Expr]string{}
 	allocHeapKeys := map[string][]string{}
 	heapEscapedAllocs := map[string]bool{}
 	allocSeq := 0
@@ -4316,13 +4318,13 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 			o := map[string]bool{"var:" + p.Name: true}
 			addHeapKeys(o, c.arrayElemHeapKeys(p.Type))
 			varOwners[p.Name] = o
-		} else if spanTypeHasAny(p.Type) {
+		} else if types.SpanTypeHasAny(p.Type) {
 			hks := c.arrayElemHeapKeys(p.Type)
 			o := map[string]bool{"span_param:" + hf.ID + ":" + p.Name: true}
 			addHeapKeys(o, hks)
 			spanVars[p.Name] = &spanBorrowInfo{
 				owners:   o,
-				isMut:    spanTypeIsMut(p.Type),
+				isMut:    types.SpanTypeIsMut(p.Type),
 				heapKeys: hks,
 				span:     hf.Span,
 			}
@@ -4337,7 +4339,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 				addHeapKeys(o, c.arrayElemHeapKeys(capVar.Type))
 				varOwners[capVar.Name] = o
 			}
-		} else if spanTypeHasAny(capVar.Type) {
+		} else if types.SpanTypeHasAny(capVar.Type) {
 			hks := c.arrayElemHeapKeys(capVar.Type)
 			if pCtx != nil && pCtx.parentSpanVars[capVar.Name] != nil {
 				ps := pCtx.parentSpanVars[capVar.Name]
@@ -4346,7 +4348,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 				}
 				spanVars[capVar.Name] = &spanBorrowInfo{
 					owners:   copyStringBoolMap(ps.owners),
-					isMut:    ps.isMut || spanTypeIsMut(capVar.Type),
+					isMut:    ps.isMut || types.SpanTypeIsMut(capVar.Type),
 					heapKeys: hks,
 					span:     hf.Span,
 				}
@@ -4355,7 +4357,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 				addHeapKeys(o, hks)
 				spanVars[capVar.Name] = &spanBorrowInfo{
 					owners:   o,
-					isMut:    spanTypeIsMut(capVar.Type),
+					isMut:    types.SpanTypeIsMut(capVar.Type),
 					heapKeys: hks,
 					span:     hf.Span,
 				}
@@ -4363,12 +4365,12 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 		}
 	}
 
-	var exprMayHoldArray func(e *tsfgHirExpr) bool
-	exprMayHoldArray = func(e *tsfgHirExpr) bool {
+	var exprMayHoldArray func(e *schema.Expr) bool
+	exprMayHoldArray = func(e *schema.Expr) bool {
 		if e == nil {
 			return false
 		}
-		if hasAnyArrayLikeArm(e.Type) || removeNullishUnion(e.Type) == "unknown" || removeNullishUnion(e.Type) == "any" {
+		if hasAnyArrayLikeArm(e.Type) || types.RemoveNullishUnion(e.Type) == "unknown" || types.RemoveNullishUnion(e.Type) == "any" {
 			return true
 		}
 		switch e.Kind {
@@ -4394,7 +4396,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 		case "assign":
 			return exprMayHoldArray(e.Right)
 		case "prop_get", "opt_prop", "elem_get", "opt_elem", "global":
-			return removeNullishUnion(e.Type) == "unknown"
+			return types.RemoveNullishUnion(e.Type) == "unknown"
 		}
 		return false
 	}
@@ -4407,8 +4409,8 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 		return hks
 	}
 
-	var exprOwners func(e *tsfgHirExpr) map[string]bool
-	exprOwners = func(e *tsfgHirExpr) map[string]bool {
+	var exprOwners func(e *schema.Expr) map[string]bool
+	exprOwners = func(e *schema.Expr) map[string]bool {
 		if e == nil {
 			return nil
 		}
@@ -4497,7 +4499,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 		case "read_span", "mut_span":
 			return exprOwners(e.Receiver)
 		case "string_view":
-			if spanTypeHasAny(e.Type) {
+			if types.SpanTypeHasAny(e.Type) {
 				return exprOwners(e.Left)
 			}
 			if e.Type == "string" {
@@ -4524,8 +4526,8 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 		}
 	}
 
-	var exprSpanInfo func(e *tsfgHirExpr, targetType string) (*spanBorrowInfo, bool)
-	exprSpanInfo = func(e *tsfgHirExpr, targetType string) (*spanBorrowInfo, bool) {
+	var exprSpanInfo func(e *schema.Expr, targetType string) (*spanBorrowInfo, bool)
+	exprSpanInfo = func(e *schema.Expr, targetType string) (*spanBorrowInfo, bool) {
 		if e == nil {
 			return nil, false
 		}
@@ -4535,7 +4537,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 		case "mut_span":
 			return &spanBorrowInfo{owners: exprOwners(e.Receiver), isMut: true, span: e.Span}, true
 		case "string_view":
-			if spanTypeHasAny(e.Type) {
+			if types.SpanTypeHasAny(e.Type) {
 				return &spanBorrowInfo{owners: exprOwners(e.Left), isMut: false, span: e.Span}, true
 			}
 		case "cast", "non_null":
@@ -4550,7 +4552,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 			}
 		case "local", "env_var":
 			if sv := spanVars[lex.varKeyOfExpr(e)]; sv != nil {
-				return &spanBorrowInfo{owners: copyStringBoolMap(sv.owners), isMut: sv.isMut || spanTypeIsMut(targetType), span: e.Span}, true
+				return &spanBorrowInfo{owners: copyStringBoolMap(sv.owners), isMut: sv.isMut || types.SpanTypeIsMut(targetType), span: e.Span}, true
 			}
 		case "ternary":
 			i1, ok1 := exprSpanInfo(e.Then, targetType)
@@ -4600,16 +4602,16 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 				}
 			}
 		}
-		if spanTypeHasAny(targetType) || spanTypeHasAny(e.Type) {
+		if types.SpanTypeHasAny(targetType) || types.SpanTypeHasAny(e.Type) {
 			if hasAnyArrayLikeArm(e.Type) {
-				return &spanBorrowInfo{owners: exprOwners(e), isMut: spanTypeIsMut(targetType), span: e.Span}, true
+				return &spanBorrowInfo{owners: exprOwners(e), isMut: types.SpanTypeIsMut(targetType), span: e.Span}, true
 			}
 		}
 		return nil, false
 	}
 
 	escapingCapturedVars := map[string]bool{}
-	walkHirStmts(hf.Body, nil, func(e *tsfgHirExpr) {
+	schema.WalkStmts(hf.Body, nil, func(e *schema.Expr) {
 		if e != nil && e.Kind == "closure" {
 			clScope := lex.closureScopeKeys[e.Target]
 			mapKey := func(name string) string {
@@ -4641,10 +4643,10 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 
 	for {
 		changed := false
-		walkHirStmts(hf.Body, func(st *tsfgHirStmt) {
+		schema.WalkStmts(hf.Body, func(st *schema.Stmt) {
 			if st.Kind == "var" && st.Expr != nil {
 				stKey := lex.varKeyOfStmt(st)
-				if spanTypeHasAny(st.Type) || spanTypeHasAny(st.Expr.Type) {
+				if types.SpanTypeHasAny(st.Type) || types.SpanTypeHasAny(st.Expr.Type) {
 					if info, ok := exprSpanInfo(st.Expr, st.Type); ok {
 						hks := c.arrayElemHeapKeys(st.Type)
 						if len(hks) == 0 {
@@ -4666,11 +4668,11 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 								cur.heapKeys = hks
 							}
 						}
-					} else if spanTypeHasAny(st.Type) && spanVars[stKey] == nil {
-						spanVars[stKey] = &spanBorrowInfo{owners: map[string]bool{}, isMut: spanTypeIsMut(st.Type), heapKeys: c.arrayElemHeapKeys(st.Type), span: st.Span}
+					} else if types.SpanTypeHasAny(st.Type) && spanVars[stKey] == nil {
+						spanVars[stKey] = &spanBorrowInfo{owners: map[string]bool{}, isMut: types.SpanTypeIsMut(st.Type), heapKeys: c.arrayElemHeapKeys(st.Type), span: st.Span}
 						changed = true
 					}
-				} else if hasAnyArrayLikeArm(st.Type) || exprMayHoldArray(st.Expr) || slices.Contains(splitUnionTopLevel(removeNullishUnion(st.Type)), "string") {
+				} else if hasAnyArrayLikeArm(st.Type) || exprMayHoldArray(st.Expr) || slices.Contains(types.SplitUnionTopLevel(types.RemoveNullishUnion(st.Type)), "string") {
 					o := exprOwners(st.Expr)
 					if escapingCapturedVars[stKey] {
 						if o == nil {
@@ -4687,12 +4689,12 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 					}
 				}
 			}
-		}, func(e *tsfgHirExpr) {
+		}, func(e *schema.Expr) {
 			switch e.Kind {
 			case "assign":
 				if e.Left != nil && (e.Left.Kind == "local" || e.Left.Kind == "env_var") && e.Right != nil {
 					lKey := lex.varKeyOfExpr(e.Left)
-					if spanTypeHasAny(e.Left.Type) || spanTypeHasAny(e.Right.Type) {
+					if types.SpanTypeHasAny(e.Left.Type) || types.SpanTypeHasAny(e.Right.Type) {
 						if info, ok := exprSpanInfo(e.Right, e.Left.Type); ok {
 							hks := c.arrayElemHeapKeys(e.Left.Type)
 							if len(hks) == 0 {
@@ -4715,7 +4717,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 								}
 							}
 						}
-					} else if hasAnyArrayLikeArm(e.Left.Type) || exprMayHoldArray(e.Right) || slices.Contains(splitUnionTopLevel(removeNullishUnion(e.Left.Type)), "string") {
+					} else if hasAnyArrayLikeArm(e.Left.Type) || exprMayHoldArray(e.Right) || slices.Contains(types.SplitUnionTopLevel(types.RemoveNullishUnion(e.Left.Type)), "string") {
 						o := exprOwners(e.Right)
 						if escapingCapturedVars[lKey] || (e.Left.Kind == "env_var" && e.Left.EnvDepth > 0) {
 							if o == nil {
@@ -4781,7 +4783,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 					}
 				}
 			case "prop_set", "elem_set":
-				if rhs := assignRHS(e); rhs != nil && exprMayHoldArray(rhs) {
+				if rhs := schema.AssignRHS(e); rhs != nil && exprMayHoldArray(rhs) {
 					markOwnersEscapedToHeap(exprOwners(rhs), &changed)
 				}
 			case "array_lit", "tuple_lit":
@@ -4891,9 +4893,9 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 	}
 
 	// 2. Exact backward liveness analysis on structured HIR statements (`liveAfterStmt[st]` & `liveAfterCond[st]`).
-	exprSpanUses := func(e *tsfgHirExpr) map[string]bool {
+	exprSpanUses := func(e *schema.Expr) map[string]bool {
 		uses := map[string]bool{}
-		walkHirExpr(e, func(sub *tsfgHirExpr) {
+		schema.WalkExpr(e, func(sub *schema.Expr) {
 			if sub.Kind == "local" || sub.Kind == "env_var" {
 				k := lex.varKeyOfExpr(sub)
 				if spanVars[k] != nil {
@@ -4935,8 +4937,8 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 		return true
 	}
 
-	var exprMayThrow func(e *tsfgHirExpr) bool
-	exprMayThrow = func(e *tsfgHirExpr) bool {
+	var exprMayThrow func(e *schema.Expr) bool
+	exprMayThrow = func(e *schema.Expr) bool {
 		if e == nil {
 			return false
 		}
@@ -4975,13 +4977,13 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 		return false
 	}
 
-	liveAfterStmt := map[*tsfgHirStmt]map[string]bool{}
-	liveAfterCond := map[*tsfgHirStmt]map[string]bool{}
-	throwLiveStmt := map[*tsfgHirStmt]map[string]bool{}
-	var computeBlockLiveness func(stmts []tsfgHirStmt, liveOut map[string]bool, flow livenessFlowCtx) map[string]bool
-	var computeStmtLiveness func(st *tsfgHirStmt, liveOut map[string]bool, flow livenessFlowCtx) map[string]bool
+	liveAfterStmt := map[*schema.Stmt]map[string]bool{}
+	liveAfterCond := map[*schema.Stmt]map[string]bool{}
+	throwLiveStmt := map[*schema.Stmt]map[string]bool{}
+	var computeBlockLiveness func(stmts []schema.Stmt, liveOut map[string]bool, flow livenessFlowCtx) map[string]bool
+	var computeStmtLiveness func(st *schema.Stmt, liveOut map[string]bool, flow livenessFlowCtx) map[string]bool
 
-	computeBlockLiveness = func(stmts []tsfgHirStmt, liveOut map[string]bool, flow livenessFlowCtx) map[string]bool {
+	computeBlockLiveness = func(stmts []schema.Stmt, liveOut map[string]bool, flow livenessFlowCtx) map[string]bool {
 		live := copyStringBoolMap(liveOut)
 		for i := len(stmts) - 1; i >= 0; i-- {
 			live = computeStmtLiveness(&stmts[i], live, flow)
@@ -4989,11 +4991,11 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 		return live
 	}
 
-	computeStmtLiveness = func(st *tsfgHirStmt, liveOut map[string]bool, flow livenessFlowCtx) map[string]bool {
+	computeStmtLiveness = func(st *schema.Stmt, liveOut map[string]bool, flow livenessFlowCtx) map[string]bool {
 		if st == nil {
 			return liveOut
 		}
-		withThrow := func(base map[string]bool, e *tsfgHirExpr) map[string]bool {
+		withThrow := func(base map[string]bool, e *schema.Expr) map[string]bool {
 			if len(flow.throwOut) > 0 && exprMayThrow(e) {
 				return unionSets(base, flow.throwOut)
 			}
@@ -5248,7 +5250,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 	}
 	if hf.Kind == "closure" && pCtx == nil {
 		// Conservative exit liveness when a closure assigns to a captured outer span outside a known syncParentCtx.
-		walkHirStmts(hf.Body, nil, func(e *tsfgHirExpr) {
+		schema.WalkStmts(hf.Body, nil, func(e *schema.Expr) {
 			if e != nil && e.Kind == "assign" && e.Left != nil && e.Left.Kind == "env_var" && e.Left.EnvDepth > 0 {
 				k := lex.varKeyOfExpr(e.Left)
 				if spanVars[k] != nil {
@@ -5284,8 +5286,8 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 			delete(baseVO, k)
 		}
 		clLiveAtExit := map[string]map[string]bool{}
-		recordSyncClLive := func(e *tsfgHirExpr, liveAfter map[string]bool) {
-			walkHirExpr(e, func(sub *tsfgHirExpr) {
+		recordSyncClLive := func(e *schema.Expr, liveAfter map[string]bool) {
+			schema.WalkExpr(e, func(sub *schema.Expr) {
 				if sub.Kind == "closure" && syncClosureIDs[sub.Target] {
 					if clLiveAtExit[sub.Target] == nil {
 						clLiveAtExit[sub.Target] = map[string]bool{}
@@ -5301,7 +5303,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 				}
 			})
 		}
-		walkHirStmts(hf.Body, func(st *tsfgHirStmt) {
+		schema.WalkStmts(hf.Body, func(st *schema.Stmt) {
 			la := liveAfterStmt[st]
 			lac := liveAfterCond[st]
 			if lac == nil {
@@ -5347,7 +5349,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 
 	// 3. Forward conflict checker using exact real-last-use-point liveness.
 	reported := map[string]bool{}
-	reportOnce := func(msg string, sp tsfgHirSpan) {
+	reportOnce := func(msg string, sp schema.Span) {
 		key := fmt.Sprintf("%s:%d:%d:%s", sp.File, sp.StartLine, sp.StartCol, msg)
 		if reported[key] {
 			return
@@ -5363,7 +5365,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 		initialized map[string]bool,
 		tempBorrows []*spanBorrowInfo,
 		excludeVar string,
-		sp tsfgHirSpan,
+		sp schema.Span,
 	) {
 		checkOne := func(b *spanBorrowInfo, label string) {
 			if b == nil || !c.ownersOverlap(b.owners, targetOwners) {
@@ -5400,7 +5402,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 		}
 	}
 
-	checkHeapConflict := func(callLabel string, liveVars map[string]bool, initialized map[string]bool, tempBorrows []*spanBorrowInfo, sp tsfgHirSpan) {
+	checkHeapConflict := func(callLabel string, liveVars map[string]bool, initialized map[string]bool, tempBorrows []*spanBorrowInfo, sp schema.Span) {
 		for vName := range liveVars {
 			if !initialized[vName] {
 				continue
@@ -5416,7 +5418,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 		}
 	}
 
-	checkHeapElemAccessConflict := func(callLabel string, liveVars map[string]bool, initialized map[string]bool, tempBorrows []*spanBorrowInfo, sp tsfgHirSpan) {
+	checkHeapElemAccessConflict := func(callLabel string, liveVars map[string]bool, initialized map[string]bool, tempBorrows []*spanBorrowInfo, sp schema.Span) {
 		for vName := range liveVars {
 			if !initialized[vName] {
 				continue
@@ -5436,26 +5438,26 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 		targets []string,
 		hasUnknown bool,
 		callLabel string,
-		recv *tsfgHirExpr,
-		args []*tsfgHirExpr,
+		recv *schema.Expr,
+		args []*schema.Expr,
 		argOffset int,
 		liveVars map[string]bool,
 		initialized map[string]bool,
 		tempBorrows []*spanBorrowInfo,
-		sp tsfgHirSpan,
+		sp schema.Span,
 		depth int,
 	)
 	checkTargetsAgainstBorrows = func(
 		targets []string,
 		hasUnknown bool,
 		callLabel string,
-		recv *tsfgHirExpr,
-		args []*tsfgHirExpr,
+		recv *schema.Expr,
+		args []*schema.Expr,
 		argOffset int,
 		liveVars map[string]bool,
 		initialized map[string]bool,
 		tempBorrows []*spanBorrowInfo,
-		sp tsfgHirSpan,
+		sp schema.Span,
 		depth int,
 	) {
 		if depth > 8 {
@@ -5480,7 +5482,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 				continue
 			}
 			tOff := c.calleeParamOffset(tid, argOffset)
-			argForParam := func(pIdx int) *tsfgHirExpr {
+			argForParam := func(pIdx int) *schema.Expr {
 				if tOff == 1 && pIdx == 0 {
 					return recv
 				}
@@ -5536,7 +5538,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 				if gl := c.globalByID[g]; gl != nil {
 					if hks := c.arrayElemHeapKeys(gl.Type); len(hks) > 0 {
 						addHeapKeys(out, hks)
-					} else if hasAnyArrayLikeArm(gl.Type) || removeNullishUnion(gl.Type) == "unknown" {
+					} else if hasAnyArrayLikeArm(gl.Type) || types.RemoveNullishUnion(gl.Type) == "unknown" {
 						out["heap:any"] = true
 					}
 				} else {
@@ -5666,7 +5668,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 		}
 	}
 
-	checkSyncHofCallback := func(e *tsfgHirExpr, liveAfter map[string]bool, initialized map[string]bool, tempBorrows []*spanBorrowInfo) {
+	checkSyncHofCallback := func(e *schema.Expr, liveAfter map[string]bool, initialized map[string]bool, tempBorrows []*spanBorrowInfo) {
 		if e == nil || len(e.Args) == 0 || e.Args[0] == nil {
 			return
 		}
@@ -5754,11 +5756,11 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 	}
 
 	var curThrowLive map[string]bool
-	var checkExprReborrow func(e *tsfgHirExpr, liveAfter map[string]bool, initialized map[string]bool, tempBorrows []*spanBorrowInfo, expectedType string, allowSelfReborrow bool)
-	checkExpr := func(e *tsfgHirExpr, liveAfter map[string]bool, initialized map[string]bool, tempBorrows []*spanBorrowInfo, expectedType string) {
+	var checkExprReborrow func(e *schema.Expr, liveAfter map[string]bool, initialized map[string]bool, tempBorrows []*spanBorrowInfo, expectedType string, allowSelfReborrow bool)
+	checkExpr := func(e *schema.Expr, liveAfter map[string]bool, initialized map[string]bool, tempBorrows []*spanBorrowInfo, expectedType string) {
 		checkExprReborrow(e, liveAfter, initialized, tempBorrows, expectedType, false)
 	}
-	checkExprReborrow = func(e *tsfgHirExpr, liveAfter map[string]bool, initialized map[string]bool, tempBorrows []*spanBorrowInfo, expectedType string, allowSelfReborrow bool) {
+	checkExprReborrow = func(e *schema.Expr, liveAfter map[string]bool, initialized map[string]bool, tempBorrows []*spanBorrowInfo, expectedType string, allowSelfReborrow bool) {
 		if e == nil {
 			return
 		}
@@ -5799,7 +5801,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 			}
 		case "cast", "non_null":
 			nextExp := expectedType
-			if nextExp == "" && e.Kind == "cast" && spanTypeHasAny(e.Type) && (e.Left == nil || !spanTypeHasAny(e.Left.Type)) {
+			if nextExp == "" && e.Kind == "cast" && types.SpanTypeHasAny(e.Type) && (e.Left == nil || !types.SpanTypeHasAny(e.Left.Type)) {
 				nextExp = e.Type
 			}
 			checkExprReborrow(e.Left, liveAfter, initialized, tempBorrows, nextExp, allowSelfReborrow)
@@ -5833,7 +5835,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 				tgt = e.Left.Type
 				lKey = lex.varKeyOfExpr(e.Left)
 				if e.Op == "=" && (isLocalOrOwnEnv || isOuterEnv) && spanVars[lKey] != nil {
-					isDirectSafeRebind := func(rhs *tsfgHirExpr) bool {
+					isDirectSafeRebind := func(rhs *schema.Expr) bool {
 						if rhs == nil || (rhs.Kind != "read_span" && rhs.Kind != "mut_span" && rhs.Kind != "string_view") {
 							return false
 						}
@@ -5854,9 +5856,9 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 				}
 			}
 			checkExpr(e.Right, rhsLive, initialized, tempBorrows, tgt)
-			if isOuterEnv && e.Right != nil && (spanTypeHasAny(e.Left.Type) || spanTypeHasAny(e.Right.Type)) {
+			if isOuterEnv && e.Right != nil && (types.SpanTypeHasAny(e.Left.Type) || types.SpanTypeHasAny(e.Right.Type)) {
 				if info, ok := exprSpanInfo(e.Right, e.Left.Type); ok {
-					_, innerFnIDs := c.resolveEnvVarOwnerFrame(hf.ID, e.Left.EnvDepth, nil)
+					_, innerFnIDs := c.ResolveEnvVarOwnerFrame(hf.ID, e.Left.EnvDepth, nil)
 					escaped := false
 					for ow := range info.owners {
 						for _, innerID := range innerFnIDs {
@@ -5890,7 +5892,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 			}
 			checkActiveConflict("read_borrow", exprOwners(e.Receiver), liveAfter, initialized, tempBorrows, "", e.Span)
 		case "string_view":
-			if spanTypeHasAny(e.Type) {
+			if types.SpanTypeHasAny(e.Type) {
 				checkExpr(e.Left, liveAfter, initialized, tempBorrows, "")
 				checkActiveConflict("read_borrow", exprOwners(e.Left), liveAfter, initialized, tempBorrows, "", e.Span)
 			} else {
@@ -5955,7 +5957,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 			}
 			if e.Op == "concat" {
 				for _, a := range e.Args {
-					if a != nil && (hasAnyArrayLikeArm(a.Type) || removeNullishUnion(a.Type) == "unknown") {
+					if a != nil && (hasAnyArrayLikeArm(a.Type) || types.RemoveNullishUnion(a.Type) == "unknown") {
 						checkActiveConflict("arr_access", exprOwners(a), liveAfter, initialized, tempBorrows, "", e.Span)
 					}
 				}
@@ -5994,14 +5996,14 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 				}
 			}
 			if accTargets, accUnk := c.resolveAccessorTargets(e, "setter"); len(accTargets) > 0 || accUnk {
-				var setArgs []*tsfgHirExpr
+				var setArgs []*schema.Expr
 				if e.Right != nil {
-					setArgs = []*tsfgHirExpr{e.Right}
+					setArgs = []*schema.Expr{e.Right}
 				}
 				checkTargetsAgainstBorrows(accTargets, accUnk, "set "+e.Name, e.Receiver, setArgs, 1, liveAfter, initialized, tempBorrows, e.Span, 0)
 			}
 		case "elem_set":
-			rhs := assignRHS(e)
+			rhs := schema.AssignRHS(e)
 			liveForRecv := unionSets(liveAfter, exprSpanUses(rhs))
 			for _, a := range e.Args {
 				liveForRecv = unionSets(liveForRecv, exprSpanUses(a))
@@ -6009,7 +6011,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 			checkExpr(e.Receiver, liveForRecv, initialized, tempBorrows, "")
 			recvSpanUses := exprSpanUses(e.Receiver)
 			subTempBorrows := tempBorrows
-			if e.Receiver != nil && spanTypeHasAny(e.Receiver.Type) {
+			if e.Receiver != nil && types.SpanTypeHasAny(e.Receiver.Type) {
 				directRecvKey := ""
 				curRecv := e.Receiver
 				for curRecv != nil && (curRecv.Kind == "non_null" || curRecv.Kind == "cast") {
@@ -6059,7 +6061,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 			checkExpr(e.Receiver, liveForRecv, initialized, tempBorrows, "")
 			recvSpanUses := exprSpanUses(e.Receiver)
 			subTempBorrows := tempBorrows
-			if e.Receiver != nil && spanTypeHasAny(e.Receiver.Type) {
+			if e.Receiver != nil && types.SpanTypeHasAny(e.Receiver.Type) {
 				directRecvKey := ""
 				curRecv := e.Receiver
 				for curRecv != nil && (curRecv.Kind == "non_null" || curRecv.Kind == "cast") {
@@ -6160,13 +6162,13 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 					hasUnk = false
 				}
 			}
-			var singleCallee *tsfgHirFunction
+			var singleCallee *schema.Function
 			if len(targets) == 1 && !hasUnk {
 				singleCallee = c.fnByID[targets[0]]
 			}
 			var indirectParamTypes []string
 			if (e.Kind == "call_indirect" || e.Kind == "opt_call") && e.Receiver != nil {
-				if ps, _, ok := parseFnSigType(removeNullishUnion(e.Receiver.Type)); ok {
+				if ps, _, ok := types.ParseFnSigType(types.RemoveNullishUnion(e.Receiver.Type)); ok {
 					indirectParamTypes = ps
 				}
 			}
@@ -6181,7 +6183,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 			var callArrArgs []map[string]bool
 			type callFnSpanCap struct {
 				caps map[string]bool
-				span tsfgHirSpan
+				span schema.Span
 			}
 			var callFnArgs []callFnSpanCap
 			collectSpanCapsFromTargets := func(tids []string) map[string]bool {
@@ -6211,7 +6213,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 				}
 				return out
 			}
-			unwrapDirectSpanVar := func(ex *tsfgHirExpr) (string, bool) {
+			unwrapDirectSpanVar := func(ex *schema.Expr) (string, bool) {
 				cur := ex
 				for cur != nil && (cur.Kind == "non_null" || cur.Kind == "cast") {
 					cur = cur.Left
@@ -6229,7 +6231,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 					callArrArgs = append(callArrArgs, exprOwners(e.Receiver))
 				}
 			}
-			checkMutSpanAgainstArrArgs := func(owners map[string]bool, sp tsfgHirSpan) {
+			checkMutSpanAgainstArrArgs := func(owners map[string]bool, sp schema.Span) {
 				for _, arrOwners := range callArrArgs {
 					if c.ownersOverlap(owners, arrOwners) {
 						reportOnce("cannot pass exclusive mutable Span alongside an alias to its underlying array", sp)
@@ -6257,8 +6259,8 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 						pOff := c.calleeParamOffset(tid, argOffset)
 						if cf := c.fnByID[tid]; cf != nil && i+pOff < len(cf.Params) {
 							pt := cf.Params[i+pOff].Type
-							if spanTypeHasAny(pt) {
-								if paramT == "" || spanTypeIsMut(pt) {
+							if types.SpanTypeHasAny(pt) {
+								if paramT == "" || types.SpanTypeIsMut(pt) {
 									paramT = pt
 								}
 							}
@@ -6278,8 +6280,8 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 					checkExpr(a, rem, initialized, callTemps, "")
 					if info, ok := exprSpanInfo(a, paramT); ok {
 						argIsMut := info.isMut
-						if spanTypeHasAny(paramT) {
-							argIsMut = spanTypeIsMut(paramT)
+						if types.SpanTypeHasAny(paramT) {
+							argIsMut = types.SpanTypeIsMut(paramT)
 						}
 						argInfo := &spanBorrowInfo{owners: info.owners, isMut: argIsMut, span: a.Span}
 						if argIsMut {
@@ -6307,8 +6309,8 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 					checkExprReborrow(a, rem, initialized, callTemps, paramT, true)
 					if info, ok := exprSpanInfo(a, paramT); ok {
 						argIsMut := info.isMut
-						if spanTypeHasAny(paramT) {
-							argIsMut = spanTypeIsMut(paramT)
+						if types.SpanTypeHasAny(paramT) {
+							argIsMut = types.SpanTypeIsMut(paramT)
 						}
 						argInfo := &spanBorrowInfo{owners: info.owners, isMut: argIsMut, span: a.Span}
 						if argIsMut {
@@ -6360,7 +6362,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 		}
 
 		isShortCircuit := e.Kind == "binary" && (e.Op == "||" || e.Op == "&&")
-		if spanTypeHasAny(expectedType) && e.Kind != "read_span" && e.Kind != "mut_span" && e.Kind != "string_view" && e.Kind != "ternary" && e.Kind != "nullish" && !isShortCircuit && e.Kind != "seq" && e.Kind != "cast" && e.Kind != "non_null" {
+		if types.SpanTypeHasAny(expectedType) && e.Kind != "read_span" && e.Kind != "mut_span" && e.Kind != "string_view" && e.Kind != "ternary" && e.Kind != "nullish" && !isShortCircuit && e.Kind != "seq" && e.Kind != "cast" && e.Kind != "non_null" {
 			isArr := hasAnyArrayLikeArm(e.Type)
 			_, isSpanExpr := exprSpanInfo(e, expectedType)
 			if isArr || isSpanExpr {
@@ -6370,7 +6372,7 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 						selfKey = k
 					}
 				}
-				if spanTypeIsMut(expectedType) {
+				if types.SpanTypeIsMut(expectedType) {
 					checkActiveConflict("mut_borrow", exprOwners(e), liveAfter, initialized, tempBorrows, selfKey, e.Span)
 				} else {
 					checkActiveConflict("read_borrow", exprOwners(e), liveAfter, initialized, tempBorrows, selfKey, e.Span)
@@ -6379,14 +6381,14 @@ func (c *hirCompiler) checkFunctionActiveBorrows(
 		}
 	}
 
-	var checkStmt func(st *tsfgHirStmt, initialized map[string]bool)
-	var checkStmts func(stmts []tsfgHirStmt, initialized map[string]bool)
-	checkStmts = func(stmts []tsfgHirStmt, initialized map[string]bool) {
+	var checkStmt func(st *schema.Stmt, initialized map[string]bool)
+	var checkStmts func(stmts []schema.Stmt, initialized map[string]bool)
+	checkStmts = func(stmts []schema.Stmt, initialized map[string]bool) {
 		for i := range stmts {
 			checkStmt(&stmts[i], initialized)
 		}
 	}
-	checkStmt = func(st *tsfgHirStmt, initialized map[string]bool) {
+	checkStmt = func(st *schema.Stmt, initialized map[string]bool) {
 		if st == nil {
 			return
 		}

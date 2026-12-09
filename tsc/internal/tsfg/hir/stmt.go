@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Scopes, Pre-Inference Fixed Point, Statement/Module/Class/Function Lowering, and Finalization
 // for the official Go TypeScript 7.0.2 -> `tsfg.hir.v1` Compiler.
-package main
+package hir
 
 import (
 	"fmt"
@@ -14,6 +14,9 @@ import (
 
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/checker"
+	"github.com/microsoft/typescript-go/internal/tsfg/prelude"
+	"github.com/microsoft/typescript-go/internal/tsfg/schema"
+	"github.com/microsoft/typescript-go/internal/tsfg/types"
 	"github.com/microsoft/typescript-go/internal/jsnum"
 )
 
@@ -52,7 +55,7 @@ func (s *hirScope) lookup(sym *ast.Symbol, name string) (*hirLocalBinding, *hirS
 	return nil, nil
 }
 
-func (c *hirCompiler) newFnBuild(hf *tsfgHirFunction, parent *hirFnBuild, sf *ast.SourceFile, typeSubst map[string]string, checkerSubst map[*checker.Type]*checker.Type) *hirFnBuild {
+func (c *hirCompiler) newFnBuild(hf *schema.Function, parent *hirFnBuild, sf *ast.SourceFile, typeSubst map[string]string, checkerSubst map[*checker.Type]*checker.Type) *hirFnBuild {
 	ownerCls := hf.OwnerClass
 	if hf.Kind == "static_method" || hf.Kind == "static_getter" || hf.Kind == "static_setter" {
 		ownerCls = ""
@@ -65,7 +68,7 @@ func (c *hirCompiler) newFnBuild(hf *tsfgHirFunction, parent *hirFnBuild, sf *as
 		typeSubst:    typeSubst,
 		checkerSubst: checkerSubst,
 		envBySym:     map[*ast.Symbol]int{},
-		capBySym:     map[*ast.Symbol]tsfgHirCapture{},
+		capBySym:     map[*ast.Symbol]schema.Capture{},
 		effects:      map[string]bool{},
 		directCalls:  map[string]bool{},
 	}
@@ -78,9 +81,9 @@ func (fb *hirFnBuild) freshTemp(prefix string) string {
 	return fmt.Sprintf("__%s_%d", prefix, fb.tempSeq)
 }
 
-func (fb *hirFnBuild) allocTemp(prefix, typ string, sp tsfgHirSpan) string {
+func (fb *hirFnBuild) allocTemp(prefix, typ string, sp schema.Span) string {
 	name := fb.freshTemp(prefix)
-	fb.tempDecls = append(fb.tempDecls, tsfgHirStmt{
+	fb.tempDecls = append(fb.tempDecls, schema.Stmt{
 		Kind: "var", Name: name, Type: typ, Mutable: true, Span: sp,
 	})
 	return name
@@ -98,7 +101,7 @@ func (fb *hirFnBuild) ensureEnvSlot(sym *ast.Symbol, b *hirLocalBinding) int {
 		}
 	}
 	slot := len(fb.envSlots)
-	fb.envSlots = append(fb.envSlots, tsfgHirCapture{
+	fb.envSlots = append(fb.envSlots, schema.Capture{
 		Name:      b.name,
 		Type:      b.typ,
 		SlotIndex: slot,
@@ -134,50 +137,8 @@ func (c *hirCompiler) declareBinding(scope *hirScope, sym *ast.Symbol, name, typ
 	return b
 }
 
-func stmtsContainsMatchingBreak(stmts []tsfgHirStmt, targetLabel string, matchUnlabeled bool) bool {
-	for i := range stmts {
-		st := &stmts[i]
-		switch st.Kind {
-		case "break":
-			if st.Label == "" && matchUnlabeled {
-				return true
-			}
-			if targetLabel != "" && st.Label == targetLabel {
-				return true
-			}
-		case "if":
-			if stmtsContainsMatchingBreak(st.Then, targetLabel, matchUnlabeled) || stmtsContainsMatchingBreak(st.Else, targetLabel, matchUnlabeled) {
-				return true
-			}
-		case "block", "labeled":
-			if stmtsContainsMatchingBreak(st.Body, targetLabel, matchUnlabeled) {
-				return true
-			}
-		case "try":
-			if stmtsContainsMatchingBreak(st.Body, targetLabel, matchUnlabeled) ||
-				stmtsContainsMatchingBreak(st.CatchBody, targetLabel, matchUnlabeled) ||
-				stmtsContainsMatchingBreak(st.Finally, targetLabel, matchUnlabeled) {
-				return true
-			}
-		case "for", "while", "do_while", "for_of":
-			// Nested loops capture unlabeled breaks, so only search for a matching outer label!
-			if targetLabel != "" && stmtsContainsMatchingBreak(st.Body, targetLabel, false) {
-				return true
-			}
-		case "switch":
-			if targetLabel != "" {
-				for ci := range st.Cases {
-					if stmtsContainsMatchingBreak(st.Cases[ci].Body, targetLabel, false) {
-						return true
-					}
-				}
-			}
-		}
-	}
-	return false
-}
 
-func stmtsContainsMatchingContinue(stmts []tsfgHirStmt, targetLabel string, matchUnlabeled bool) bool {
+func stmtsContainsMatchingContinue(stmts []schema.Stmt, targetLabel string, matchUnlabeled bool) bool {
 	for i := range stmts {
 		st := &stmts[i]
 		switch st.Kind {
@@ -219,14 +180,14 @@ func stmtsContainsMatchingContinue(stmts []tsfgHirStmt, targetLabel string, matc
 	return false
 }
 
-func stmtsAlwaysTerminate(stmts []tsfgHirStmt) bool {
+func stmtsAlwaysTerminate(stmts []schema.Stmt) bool {
 	for i := range stmts {
 		st := &stmts[i]
 		switch st.Kind {
 		case "return", "throw":
 			return true
 		case "block", "labeled":
-			if stmtsAlwaysTerminate(st.Body) && (st.Label == "" || !stmtsContainsMatchingBreak(st.Body, st.Label, false)) {
+			if stmtsAlwaysTerminate(st.Body) && (st.Label == "" || !schema.StmtsContainsMatchingBreak(st.Body, st.Label, false)) {
 				return true
 			}
 		case "if":
@@ -245,7 +206,7 @@ func stmtsAlwaysTerminate(stmts []tsfgHirStmt) bool {
 					hasDefault = true
 				}
 				if len(st.Cases[ci].Body) > 0 {
-					if stmtsContainsMatchingBreak(st.Cases[ci].Body, st.Label, true) || !stmtsAlwaysTerminate(st.Cases[ci].Body) {
+					if schema.StmtsContainsMatchingBreak(st.Cases[ci].Body, st.Label, true) || !stmtsAlwaysTerminate(st.Cases[ci].Body) {
 						allCasesTerminate = false
 					}
 				}
@@ -254,19 +215,19 @@ func stmtsAlwaysTerminate(stmts []tsfgHirStmt) bool {
 				return true
 			}
 		case "while":
-			if st.Cond != nil && st.Cond.Kind == "bool_lit" && st.Cond.BoolVal && !stmtsContainsMatchingBreak(st.Body, st.Label, true) {
+			if st.Cond != nil && st.Cond.Kind == "bool_lit" && st.Cond.BoolVal && !schema.StmtsContainsMatchingBreak(st.Body, st.Label, true) {
 				return true
 			}
 		case "for":
-			if st.Cond == nil && !stmtsContainsMatchingBreak(st.Body, st.Label, true) {
+			if st.Cond == nil && !schema.StmtsContainsMatchingBreak(st.Body, st.Label, true) {
 				return true
 			}
 		case "do_while":
 			isInf := st.Cond != nil && st.Cond.Kind == "bool_lit" && st.Cond.BoolVal
-			if isInf && !stmtsContainsMatchingBreak(st.Body, st.Label, true) {
+			if isInf && !schema.StmtsContainsMatchingBreak(st.Body, st.Label, true) {
 				return true
 			}
-			if stmtsAlwaysTerminate(st.Body) && !stmtsContainsMatchingBreak(st.Body, st.Label, true) && !stmtsContainsMatchingContinue(st.Body, st.Label, true) {
+			if stmtsAlwaysTerminate(st.Body) && !schema.StmtsContainsMatchingBreak(st.Body, st.Label, true) && !stmtsContainsMatchingContinue(st.Body, st.Label, true) {
 				return true
 			}
 		}
@@ -316,20 +277,20 @@ func computeEnumBackingType(hir *hirCompiler, check *checker.Checker, ed *ast.En
 	if ed == nil || ed.Members == nil || len(ed.Members.Nodes) == 0 {
 		return "i32"
 	}
-	var types []string
+	var memberTypes []string
 	for _, m := range ed.Members.Nodes {
-		types = append(types, enumMemberBackingType(hir, check, m))
+		memberTypes = append(memberTypes, enumMemberBackingType(hir, check, m))
 	}
-	return canonicalUnion(types)
+	return types.CanonicalUnion(memberTypes)
 }
 
-func inferReturnTypeFromBody(stmts []tsfgHirStmt) string {
+func inferReturnTypeFromBody(stmts []schema.Stmt) string {
 	var found string
 	hasBareReturn := false
 	sawUnknownReturn := false
 	sawUnresolvedReturn := false
-	var walk func(ss []tsfgHirStmt)
-	walk = func(ss []tsfgHirStmt) {
+	var walk func(ss []schema.Stmt)
+	walk = func(ss []schema.Stmt) {
 		for i := range ss {
 			st := &ss[i]
 			if st.Kind == "return" {
@@ -344,7 +305,7 @@ func inferReturnTypeFromBody(stmts []tsfgHirStmt) string {
 						found = st.Expr.Type
 					} else if found != st.Expr.Type {
 						// Merge union if branches return distinct types (e.g. T | undefined)
-						parts := append(splitUnionTopLevel(found), splitUnionTopLevel(st.Expr.Type)...)
+						parts := append(types.SplitUnionTopLevel(found), types.SplitUnionTopLevel(st.Expr.Type)...)
 						seen := map[string]bool{}
 						var uniq []string
 						for _, p := range parts {
@@ -379,7 +340,7 @@ func inferReturnTypeFromBody(stmts []tsfgHirStmt) string {
 		return "void"
 	}
 	if hasBareReturn || !stmtsAlwaysTerminate(stmts) {
-		return addUndefinedUnion(found)
+		return types.AddUndefinedUnion(found)
 	}
 	return found
 }
@@ -388,21 +349,21 @@ func (c *hirCompiler) lowerClassBodies(sf *ast.SourceFile, stmts []*ast.Node, ns
 	for _, stmt := range stmts {
 		switch stmt.Kind {
 		case ast.KindModuleDeclaration:
-			if isAmbientNode(stmt) {
+			if schema.IsAmbientNode(stmt) {
 				continue
 			}
 			if bodyStmts, sub := unwrapModuleBody(stmt.AsModuleDeclaration(), nsPrefix); bodyStmts != nil {
 				c.lowerClassBodies(sf, bodyStmts, sub)
 			}
 		case ast.KindClassDeclaration:
-			if isAmbientNode(stmt) {
+			if schema.IsAmbientNode(stmt) {
 				continue
 			}
 			cd := stmt.AsClassDeclaration()
 			if cd.TypeParameters != nil && len(cd.TypeParameters.Nodes) > 0 {
 				if cd.Members != nil {
 					for _, m := range cd.Members.Nodes {
-						if !hasStaticModifier(m) || m.Body() == nil || m.Name() == nil {
+						if !schema.HasStaticModifier(m) || m.Body() == nil || m.Name() == nil {
 							continue
 						}
 						switch m.Kind {
@@ -433,7 +394,7 @@ func (c *hirCompiler) lowerClassBodies(sf *ast.SourceFile, stmts []*ast.Node, ns
 				}
 				continue
 			}
-			var td *tsfgHirTypeDecl
+			var td *schema.TypeDecl
 			if cd.Name() != nil {
 				sym := c.resolveSymbol(c.check.GetSymbolAtLocation(cd.Name()))
 				td = c.typeBySym[sym]
@@ -537,9 +498,9 @@ func (c *hirCompiler) bodyAssignsSym(root *ast.Node, sym *ast.Symbol) bool {
 	return found
 }
 
-func (c *hirCompiler) bindFunctionParams(params []*ast.Node, paramOffset int, hf *tsfgHirFunction, scope *hirScope, sf *ast.SourceFile) []tsfgHirStmt {
-	params = filterThisParamNodes(params)
-	var prologue []tsfgHirStmt
+func (c *hirCompiler) bindFunctionParams(params []*ast.Node, paramOffset int, hf *schema.Function, scope *hirScope, sf *ast.SourceFile) []schema.Stmt {
+	params = schema.FilterThisParamNodes(params)
+	var prologue []schema.Stmt
 	fb := scope.fn
 	for i, p := range params {
 		if i+paramOffset >= len(hf.Params) {
@@ -547,15 +508,15 @@ func (c *hirCompiler) bindFunctionParams(params []*ast.Node, paramOffset int, hf
 		}
 		pd := p.AsParameterDeclaration()
 		rawType := hf.Params[i+paramOffset].Type
-		sp := nodeHirSpan(sf, p)
+		sp := schema.NodeSpan(sf, p)
 		declType := rawType
 		if pd.Type != nil {
 			declType = c.resolveTypeNode(pd.Type, fb.typeSubst, 0)
 			if pd.QuestionToken != nil {
-				declType = addUndefinedUnion(declType)
+				declType = types.AddUndefinedUnion(declType)
 			}
 		}
-		var defExpr *tsfgHirExpr
+		var defExpr *schema.Expr
 		innerType := rawType
 		if pd.Initializer != nil {
 			narrowed := removeUndefinedUnion(declType)
@@ -567,8 +528,8 @@ func (c *hirCompiler) bindFunctionParams(params []*ast.Node, paramOffset int, hf
 			if declType != "" && declType != "unknown" {
 				c.checkScalarCompat(declType, defExpr.Type, sf, pd.Initializer)
 			}
-			declHasUndef := slices.Contains(splitUnionTopLevel(declType), "undefined")
-			defHasUndef := slices.Contains(splitUnionTopLevel(defExpr.Type), "undefined")
+			declHasUndef := slices.Contains(types.SplitUnionTopLevel(declType), "undefined")
+			defHasUndef := slices.Contains(types.SplitUnionTopLevel(defExpr.Type), "undefined")
 			reassignedInBody := false
 			if declHasUndef && !defHasUndef && pd.Name() != nil && pd.Name().Kind == ast.KindIdentifier && p.Parent != nil {
 				if pBody := p.Parent.Body(); pBody != nil {
@@ -596,20 +557,20 @@ func (c *hirCompiler) bindFunctionParams(params []*ast.Node, paramOffset int, hf
 				if !b.captured && c.capturedDecls[p] {
 					scope.fn.ensureEnvSlot(sym, b)
 				}
-				rawRef := &tsfgHirExpr{Kind: "local", Type: rawType, Name: rawName, Span: sp}
-				initExpr := &tsfgHirExpr{
+				rawRef := &schema.Expr{Kind: "local", Type: rawType, Name: rawName, Span: sp}
+				initExpr := &schema.Expr{
 					Kind: "ternary", Type: innerType,
-					Cond: &tsfgHirExpr{
+					Cond: &schema.Expr{
 						Kind: "binary", Type: "bool", Op: "===",
 						Left:  rawRef,
-						Right: &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp},
+						Right: &schema.Expr{Kind: "undef", Type: "undefined", Span: sp},
 						Span:  sp,
 					},
 					Then: defExpr,
-					Else: &tsfgHirExpr{Kind: "cast", Type: innerType, Left: rawRef, Span: sp},
+					Else: &schema.Expr{Kind: "cast", Type: innerType, Left: rawRef, Span: sp},
 					Span: sp,
 				}
-				prologue = append(prologue, tsfgHirStmt{
+				prologue = append(prologue, schema.Stmt{
 					Kind: "var", Name: pname, Type: innerType, Mutable: true,
 					Captured: b.captured, EnvSlot: b.envSlot, Expr: initExpr, Span: sp,
 				})
@@ -621,25 +582,25 @@ func (c *hirCompiler) bindFunctionParams(params []*ast.Node, paramOffset int, hf
 				}
 				hf.Params[i+paramOffset].Captured = b.captured
 				hf.Params[i+paramOffset].EnvSlot = b.envSlot
-				var targetRef *tsfgHirExpr
+				var targetRef *schema.Expr
 				if b.captured {
-					targetRef = &tsfgHirExpr{Kind: "env_var", Type: rawType, Name: pname, EnvDepth: 0, EnvSlot: b.envSlot, Span: sp}
+					targetRef = &schema.Expr{Kind: "env_var", Type: rawType, Name: pname, EnvDepth: 0, EnvSlot: b.envSlot, Span: sp}
 				} else {
-					targetRef = &tsfgHirExpr{Kind: "local", Type: rawType, Name: pname, Span: sp}
+					targetRef = &schema.Expr{Kind: "local", Type: rawType, Name: pname, Span: sp}
 				}
 				if pd.Initializer != nil {
-					cond := &tsfgHirExpr{
+					cond := &schema.Expr{
 						Kind: "binary", Type: "bool", Op: "===",
 						Left:  targetRef,
-						Right: &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp},
+						Right: &schema.Expr{Kind: "undef", Type: "undefined", Span: sp},
 						Span:  sp,
 					}
-					assignStmt := tsfgHirStmt{
+					assignStmt := schema.Stmt{
 						Kind: "expr",
-						Expr: &tsfgHirExpr{Kind: "assign", Type: rawType, Op: "=", Left: targetRef, Right: defExpr, Span: sp},
+						Expr: &schema.Expr{Kind: "assign", Type: rawType, Op: "=", Left: targetRef, Right: defExpr, Span: sp},
 						Span: sp,
 					}
-					prologue = append(prologue, tsfgHirStmt{Kind: "if", Cond: cond, Then: []tsfgHirStmt{assignStmt}, Span: sp})
+					prologue = append(prologue, schema.Stmt{Kind: "if", Cond: cond, Then: []schema.Stmt{assignStmt}, Span: sp})
 				}
 			}
 		} else if pd.Name() != nil {
@@ -648,40 +609,40 @@ func (c *hirCompiler) bindFunctionParams(params []*ast.Node, paramOffset int, hf
 				synthName := fmt.Sprintf("__param_%d", i)
 				hf.Params[i+paramOffset].Name = rawName
 				scope.declare(nil, synthName, innerType, true)
-				rawRef := &tsfgHirExpr{Kind: "local", Type: rawType, Name: rawName, Span: sp}
-				initExpr := &tsfgHirExpr{
+				rawRef := &schema.Expr{Kind: "local", Type: rawType, Name: rawName, Span: sp}
+				initExpr := &schema.Expr{
 					Kind: "ternary", Type: innerType,
-					Cond: &tsfgHirExpr{
+					Cond: &schema.Expr{
 						Kind: "binary", Type: "bool", Op: "===",
 						Left:  rawRef,
-						Right: &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp},
+						Right: &schema.Expr{Kind: "undef", Type: "undefined", Span: sp},
 						Span:  sp,
 					},
 					Then: defExpr,
-					Else: &tsfgHirExpr{Kind: "cast", Type: innerType, Left: rawRef, Span: sp},
+					Else: &schema.Expr{Kind: "cast", Type: innerType, Left: rawRef, Span: sp},
 					Span: sp,
 				}
-				prologue = append(prologue, tsfgHirStmt{Kind: "var", Name: synthName, Type: innerType, Mutable: true, Expr: initExpr, Span: sp})
-				srcExpr := &tsfgHirExpr{Kind: "local", Type: innerType, Name: synthName, Span: sp}
+				prologue = append(prologue, schema.Stmt{Kind: "var", Name: synthName, Type: innerType, Mutable: true, Expr: initExpr, Span: sp})
+				srcExpr := &schema.Expr{Kind: "local", Type: innerType, Name: synthName, Span: sp}
 				prologue = append(prologue, c.lowerDestructuring(pd.Name(), srcExpr, innerType, true, scope, sf)...)
 			} else {
 				synthName := fmt.Sprintf("__param_%d", i)
 				hf.Params[i+paramOffset].Name = synthName
 				scope.declare(nil, synthName, rawType, true)
-				srcExpr := &tsfgHirExpr{Kind: "local", Type: rawType, Name: synthName, Span: sp}
+				srcExpr := &schema.Expr{Kind: "local", Type: rawType, Name: synthName, Span: sp}
 				if pd.Initializer != nil {
-					cond := &tsfgHirExpr{
+					cond := &schema.Expr{
 						Kind: "binary", Type: "bool", Op: "===",
 						Left:  srcExpr,
-						Right: &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp},
+						Right: &schema.Expr{Kind: "undef", Type: "undefined", Span: sp},
 						Span:  sp,
 					}
-					assignStmt := tsfgHirStmt{
+					assignStmt := schema.Stmt{
 						Kind: "expr",
-						Expr: &tsfgHirExpr{Kind: "assign", Type: rawType, Op: "=", Left: srcExpr, Right: defExpr, Span: sp},
+						Expr: &schema.Expr{Kind: "assign", Type: rawType, Op: "=", Left: srcExpr, Right: defExpr, Span: sp},
 						Span: sp,
 					}
-					prologue = append(prologue, tsfgHirStmt{Kind: "if", Cond: cond, Then: []tsfgHirStmt{assignStmt}, Span: sp})
+					prologue = append(prologue, schema.Stmt{Kind: "if", Cond: cond, Then: []schema.Stmt{assignStmt}, Span: sp})
 				}
 				prologue = append(prologue, c.lowerDestructuring(pd.Name(), srcExpr, rawType, true, scope, sf)...)
 			}
@@ -690,7 +651,7 @@ func (c *hirCompiler) bindFunctionParams(params []*ast.Node, paramOffset int, hf
 	return prologue
 }
 
-func (c *hirCompiler) ensureFunctionReturnType(hf *tsfgHirFunction) string {
+func (c *hirCompiler) ensureFunctionReturnType(hf *schema.Function) string {
 	if hf == nil {
 		return "void"
 	}
@@ -885,7 +846,7 @@ func (c *hirCompiler) preInferAllReturnTypes() {
 					continue
 				}
 				sf = ast.GetSourceFileOfNode(decl)
-				params = runtimeParamNodes(fd.Parameters)
+				params = schema.RuntimeParamNodes(fd.Parameters)
 				body = fd.Body
 				c.unannotatedFnIDs[hf.ID] = true
 			} else if mDecl, ok := c.methodDeclByID[hf.ID]; ok && mDecl != nil {
@@ -893,14 +854,14 @@ func (c *hirCompiler) preInferAllReturnTypes() {
 					continue
 				}
 				sf = ast.GetSourceFileOfNode(mDecl)
-				if !hasStaticModifier(mDecl) {
+				if !schema.HasStaticModifier(mDecl) {
 					offset = 1
 				}
 				switch mDecl.Kind {
 				case ast.KindMethodDeclaration:
-					params = runtimeParamNodes(mDecl.AsMethodDeclaration().Parameters)
+					params = schema.RuntimeParamNodes(mDecl.AsMethodDeclaration().Parameters)
 				case ast.KindSetAccessor:
-					params = runtimeParamNodes(mDecl.AsSetAccessorDeclaration().Parameters)
+					params = schema.RuntimeParamNodes(mDecl.AsSetAccessorDeclaration().Parameters)
 				}
 				body = mDecl.Body()
 				if tSubst == nil {
@@ -924,7 +885,7 @@ func (c *hirCompiler) preInferAllReturnTypes() {
 				typeSubst:    tSubst,
 				checkerSubst: chSubst,
 				envBySym:     map[*ast.Symbol]int{},
-				capBySym:     map[*ast.Symbol]tsfgHirCapture{},
+				capBySym:     map[*ast.Symbol]schema.Capture{},
 				effects:      map[string]bool{},
 				directCalls:  map[string]bool{},
 			}
@@ -935,9 +896,9 @@ func (c *hirCompiler) preInferAllReturnTypes() {
 				if pd.Initializer != nil {
 					pt = c.resolveParamOrVarType(pd.Type, pd.Initializer, p, tSubst, chSubst)
 					initT := c.inferExprHirType(pd.Initializer, sc)
-					initHasUndef := initT != "" && slices.Contains(splitUnionTopLevel(initT), "undefined")
+					initHasUndef := initT != "" && slices.Contains(types.SplitUnionTopLevel(initT), "undefined")
 					reassigned := false
-					if pd.Name() != nil && pd.Name().Kind == ast.KindIdentifier && slices.Contains(splitUnionTopLevel(pt), "undefined") {
+					if pd.Name() != nil && pd.Name().Kind == ast.KindIdentifier && slices.Contains(types.SplitUnionTopLevel(pt), "undefined") {
 						sym := c.resolveSymbol(c.check.GetSymbolAtLocation(pd.Name()))
 						reassigned = c.bodyAssignsSym(body, sym)
 					}
@@ -1013,7 +974,7 @@ func (c *hirCompiler) preInferBodyReturnType(bodyNode *ast.Node, scope *hirScope
 	return ret
 }
 
-func (c *hirCompiler) backpatchAndValidateSelfCalls(stmts []tsfgHirStmt, targetID, prevType, inferredType string, sf *ast.SourceFile, fnNode *ast.Node) {
+func (c *hirCompiler) backpatchAndValidateSelfCalls(stmts []schema.Stmt, targetID, prevType, inferredType string, sf *ast.SourceFile, fnNode *ast.Node) {
 	if inferredType == "" || inferredType == "unknown" {
 		return
 	}
@@ -1024,9 +985,9 @@ func (c *hirCompiler) backpatchAndValidateSelfCalls(stmts []tsfgHirStmt, targetI
 		}
 		return out
 	}
-	patchedExprs := map[*tsfgHirExpr]bool{}
-	var patchExpr func(e *tsfgHirExpr, curVars map[string]string)
-	patchExpr = func(e *tsfgHirExpr, curVars map[string]string) {
+	patchedExprs := map[*schema.Expr]bool{}
+	var patchExpr func(e *schema.Expr, curVars map[string]string)
+	patchExpr = func(e *schema.Expr, curVars map[string]string) {
 		if e == nil {
 			return
 		}
@@ -1062,7 +1023,7 @@ func (c *hirCompiler) backpatchAndValidateSelfCalls(stmts []tsfgHirStmt, targetI
 				patchedExprs[e] = true
 			} else if e.Kind == "ternary" && e.Then != nil && e.Then.Type != "" {
 				if e.Else != nil && e.Else.Type != "" && e.Else.Type != e.Then.Type {
-					e.Type = canonicalUnion([]string{e.Then.Type, e.Else.Type})
+					e.Type = types.CanonicalUnion([]string{e.Then.Type, e.Else.Type})
 				} else {
 					e.Type = e.Then.Type
 				}
@@ -1073,9 +1034,9 @@ func (c *hirCompiler) backpatchAndValidateSelfCalls(stmts []tsfgHirStmt, targetI
 			}
 		}
 	}
-	inferredVarStmts := map[*tsfgHirStmt]bool{}
-	var patchStmts func(ss []tsfgHirStmt, curVars map[string]string)
-	patchStmts = func(ss []tsfgHirStmt, curVars map[string]string) {
+	inferredVarStmts := map[*schema.Stmt]bool{}
+	var patchStmts func(ss []schema.Stmt, curVars map[string]string)
+	patchStmts = func(ss []schema.Stmt, curVars map[string]string) {
 		for i := range ss {
 			st := &ss[i]
 			patchExpr(st.Expr, curVars)
@@ -1093,7 +1054,7 @@ func (c *hirCompiler) backpatchAndValidateSelfCalls(stmts []tsfgHirStmt, targetI
 			}
 			if st.Init != nil {
 				initVars := cloneScopeMap(curVars)
-				tmp := []tsfgHirStmt{*st.Init}
+				tmp := []schema.Stmt{*st.Init}
 				patchStmts(tmp, initVars)
 				*st.Init = tmp[0]
 				patchStmts(st.Body, initVars)
@@ -1116,8 +1077,8 @@ func (c *hirCompiler) backpatchAndValidateSelfCalls(stmts []tsfgHirStmt, targetI
 	}
 	// Re-validate ALL consumers of newly-patched self-call expressions so deferred "" or widened
 	// inferred return types can never bypass scalar/type compatibility checks!
-	var validateExpr func(e *tsfgHirExpr)
-	validateExpr = func(e *tsfgHirExpr) {
+	var validateExpr func(e *schema.Expr)
+	validateExpr = func(e *schema.Expr) {
 		if e == nil {
 			return
 		}
@@ -1152,7 +1113,7 @@ func (c *hirCompiler) backpatchAndValidateSelfCalls(stmts []tsfgHirStmt, targetI
 					} else if e.OwnerType != "" && e.Name != "" {
 						if fT, fIdx := c.resolveMemberField(e.OwnerType, e.Name); fIdx >= 0 && fT != "" {
 							lhsT = fT
-						} else if ownerTD := c.typeByID[removeNullishUnion(e.OwnerType)]; ownerTD != nil {
+						} else if ownerTD := c.typeByID[types.RemoveNullishUnion(e.OwnerType)]; ownerTD != nil {
 							if setter := c.findMethod(ownerTD, e.Name, "setter"); setter != nil {
 								if sFn := c.fnByID[setter.FunctionID]; sFn != nil && len(sFn.Params) >= 2 {
 									lhsT = sFn.Params[1].Type
@@ -1166,7 +1127,7 @@ func (c *hirCompiler) backpatchAndValidateSelfCalls(stmts []tsfgHirStmt, targetI
 					if e.Left != nil && e.Left.Type != "" {
 						lhsT = e.Left.Type
 					} else if e.Receiver != nil {
-						if el, ok := extractIndexableElem(removeNullishUnion(e.Receiver.Type)); ok && el != "" {
+						if el, ok := types.ExtractIndexableElem(types.RemoveNullishUnion(e.Receiver.Type)); ok && el != "" {
 							lhsT = el
 						}
 					}
@@ -1183,14 +1144,14 @@ func (c *hirCompiler) backpatchAndValidateSelfCalls(stmts []tsfgHirStmt, targetI
 			}
 		case "elem_get":
 			if len(e.Args) > 0 && e.Args[0] != nil && patchedExprs[e.Args[0]] && e.Receiver != nil {
-				baseT := removeNullishUnion(e.Receiver.Type)
-				if _, ok := extractIndexableElem(baseT); ok || baseT == "string" {
-					if _, isInt := tsfgIntScalars[e.Args[0].Type]; !isInt {
+				baseT := types.RemoveNullishUnion(e.Receiver.Type)
+				if _, ok := types.ExtractIndexableElem(baseT); ok || baseT == "string" {
+					if _, isInt := prelude.IntScalars[e.Args[0].Type]; !isInt {
 						c.addError("r01-d-index-type", "r01-indexing", "types",
 							fmt.Sprintf("index must be an integer scalar, got '%s'", e.Args[0].Type), sf, fnNode)
 					}
-				} else if _, _, isTup := parseTupleOrEmpty(baseT); isTup {
-					if _, isInt := tsfgIntScalars[e.Args[0].Type]; !isInt {
+				} else if _, _, isTup := types.ParseTupleOrEmpty(baseT); isTup {
+					if _, isInt := prelude.IntScalars[e.Args[0].Type]; !isInt {
 						c.addError("r01-d-index-type", "r01-indexing", "types",
 							fmt.Sprintf("index must be an integer scalar, got '%s'", e.Args[0].Type), sf, fnNode)
 					}
@@ -1220,10 +1181,10 @@ func (c *hirCompiler) backpatchAndValidateSelfCalls(stmts []tsfgHirStmt, targetI
 				callee = e.Left
 			}
 			if callee != nil {
-				calleeT := removeNullishUnion(callee.Type)
+				calleeT := types.RemoveNullishUnion(callee.Type)
 				var ps []string
 				okFn := false
-				if p, _, ok := parseFnSigType(calleeT); ok {
+				if p, _, ok := types.ParseFnSigType(calleeT); ok {
 					ps, okFn = p, true
 				} else if td := c.typeByID[calleeT]; td != nil {
 					if cs := c.findMethod(td, "__call__", "call_sig"); cs != nil {
@@ -1241,13 +1202,13 @@ func (c *hirCompiler) backpatchAndValidateSelfCalls(stmts []tsfgHirStmt, targetI
 		case "cast":
 			if e.Left != nil && patchedExprs[e.Left] && e.Type != "" {
 				c.checkAsScalarCast(e.Left.Type, e.Type, sf, fnNode)
-				if !tsfgScalarTypes[e.Type] {
+				if !prelude.ScalarTypes[e.Type] {
 					c.checkAsNonScalarCast(e.Type, e.Left.Type, sf, fnNode)
 				}
 			}
 		case "unary":
 			if e.Op == "~" && e.Left != nil && patchedExprs[e.Left] {
-				if _, isInt := tsfgIntScalars[e.Left.Type]; !isInt {
+				if _, isInt := prelude.IntScalars[e.Left.Type]; !isInt {
 					c.addError("r01-d-scalar-type", "r01-conversions", "types",
 						fmt.Sprintf("bitwise '~' requires an integer scalar, got '%s'", e.Left.Type), sf, fnNode)
 				}
@@ -1255,7 +1216,7 @@ func (c *hirCompiler) backpatchAndValidateSelfCalls(stmts []tsfgHirStmt, targetI
 		case "binary":
 			if e.Left != nil && e.Right != nil && (patchedExprs[e.Left] || patchedExprs[e.Right]) {
 				if e.Op != "&&" && e.Op != "||" && e.Op != "??" && e.Op != "<<" && e.Op != ">>" && e.Op != ">>>" &&
-					tsfgScalarTypes[e.Left.Type] && tsfgScalarTypes[e.Right.Type] && e.Left.Type != e.Right.Type {
+					prelude.ScalarTypes[e.Left.Type] && prelude.ScalarTypes[e.Right.Type] && e.Left.Type != e.Right.Type {
 					c.addError("r01-d-scalar-type", "r01-conversions", "types",
 						fmt.Sprintf("implicit scalar conversion between '%s' and '%s' in '%s' is forbidden", e.Left.Type, e.Right.Type, e.Op), sf, fnNode)
 				}
@@ -1269,7 +1230,7 @@ func (c *hirCompiler) backpatchAndValidateSelfCalls(stmts []tsfgHirStmt, targetI
 				}
 			}
 		case "array_lit":
-			if elT, _, ok := parseArrayLikeElem(e.Type); ok && elT != "" {
+			if elT, _, ok := types.ParseArrayLikeElem(e.Type); ok && elT != "" {
 				for _, a := range e.Args {
 					if a != nil && patchedExprs[a] {
 						c.checkScalarCompat(elT, a.Type, sf, fnNode)
@@ -1277,7 +1238,7 @@ func (c *hirCompiler) backpatchAndValidateSelfCalls(stmts []tsfgHirStmt, targetI
 				}
 			}
 		case "tuple_lit":
-			if tup := parseTupleTypes(e.Type); len(tup) > 0 {
+			if tup := types.ParseTupleTypes(e.Type); len(tup) > 0 {
 				for i, a := range e.Args {
 					if i < len(tup) && a != nil && patchedExprs[a] {
 						c.checkScalarCompat(tup[i], a.Type, sf, fnNode)
@@ -1296,8 +1257,8 @@ func (c *hirCompiler) backpatchAndValidateSelfCalls(stmts []tsfgHirStmt, targetI
 			}
 		}
 	}
-	var validateStmts func(ss []tsfgHirStmt)
-	validateStmts = func(ss []tsfgHirStmt) {
+	var validateStmts func(ss []schema.Stmt)
+	validateStmts = func(ss []schema.Stmt) {
 		for i := range ss {
 			st := &ss[i]
 			validateExpr(st.Expr)
@@ -1315,7 +1276,7 @@ func (c *hirCompiler) backpatchAndValidateSelfCalls(stmts []tsfgHirStmt, targetI
 				}
 			}
 			if st.Init != nil {
-				validateStmts([]tsfgHirStmt{*st.Init})
+				validateStmts([]schema.Stmt{*st.Init})
 			}
 			validateStmts(st.Then)
 			validateStmts(st.Else)
@@ -1331,7 +1292,7 @@ func (c *hirCompiler) backpatchAndValidateSelfCalls(stmts []tsfgHirStmt, targetI
 	validateStmts(stmts)
 }
 
-func (c *hirCompiler) lowerBlockStmts(stmts []*ast.Node, scope *hirScope) []tsfgHirStmt {
+func (c *hirCompiler) lowerBlockStmts(stmts []*ast.Node, scope *hirScope) []schema.Stmt {
 	if len(stmts) == 0 {
 		return nil
 	}
@@ -1352,7 +1313,7 @@ func (c *hirCompiler) lowerBlockStmts(stmts []*ast.Node, scope *hirScope) []tsfg
 			name := fd.Name().Text()
 			sym := c.resolveSymbol(c.check.GetSymbolAtLocation(fd.Name()))
 			var pStrs []string
-			for _, p := range runtimeParamNodes(fd.Parameters) {
+			for _, p := range schema.RuntimeParamNodes(fd.Parameters) {
 				pd := p.AsParameterDeclaration()
 				pStrs = append(pStrs, c.resolveParamOrVarType(pd.Type, pd.Initializer, p, scope.fn.typeSubst, scope.fn.checkerSubst))
 			}
@@ -1360,7 +1321,7 @@ func (c *hirCompiler) lowerBlockStmts(stmts []*ast.Node, scope *hirScope) []tsfg
 			if fd.Type != nil {
 				retT = c.resolveTypeNode(fd.Type, scope.fn.typeSubst, 0)
 			}
-			placeholderSig := formatFnSigType(pStrs, retT)
+			placeholderSig := types.FormatFnSigType(pStrs, retT)
 			b := c.declareBinding(scope, sym, name, placeholderSig, true)
 			h := &pendingHoistedFn{stmt: s, name: name, sym: sym, bind: b, scope: scope, preScope: preScope}
 			hoisted = append(hoisted, h)
@@ -1444,7 +1405,7 @@ func (c *hirCompiler) lowerBlockStmts(stmts []*ast.Node, scope *hirScope) []tsfg
 				}
 				var propKey string
 				if be.PropertyName != nil {
-					propKey, _ = safePropNameText(be.PropertyName)
+					propKey, _ = schema.SafePropNameText(be.PropertyName)
 				} else if be.Name().Kind == ast.KindIdentifier {
 					propKey = be.Name().Text()
 				}
@@ -1518,7 +1479,7 @@ func (c *hirCompiler) lowerBlockStmts(stmts []*ast.Node, scope *hirScope) []tsfg
 			}
 			fd := h.stmt.AsFunctionDeclaration()
 			var pStrs []string
-			for _, p := range runtimeParamNodes(fd.Parameters) {
+			for _, p := range schema.RuntimeParamNodes(fd.Parameters) {
 				pd := p.AsParameterDeclaration()
 				pStrs = append(pStrs, c.resolveParamOrVarType(pd.Type, pd.Initializer, p, scope.fn.typeSubst, scope.fn.checkerSubst))
 			}
@@ -1527,7 +1488,7 @@ func (c *hirCompiler) lowerBlockStmts(stmts []*ast.Node, scope *hirScope) []tsfg
 			if fd.Type != nil {
 				retT = c.resolveTypeNode(fd.Type, scope.fn.typeSubst, 0)
 			}
-			h.bind.typ = formatFnSigType(pStrs, retT)
+			h.bind.typ = types.FormatFnSigType(pStrs, retT)
 		}
 		// Fixed-point pre-inference for unannotated hoisted nested functions so mutual recursion
 		// (`function b() { const _ = a(); return 1 as i8; } function a(): f32 { return b(); }`)
@@ -1543,7 +1504,7 @@ func (c *hirCompiler) lowerBlockStmts(stmts []*ast.Node, scope *hirScope) []tsfg
 					continue
 				}
 				inferScope := newHirScope(preScope, scope.fn, false)
-				for i, p := range runtimeParamNodes(fd.Parameters) {
+				for i, p := range schema.RuntimeParamNodes(fd.Parameters) {
 					pd := p.AsParameterDeclaration()
 					if pd.Name() != nil && pd.Name().Kind == ast.KindIdentifier && i < len(pStrsByH[idx]) {
 						psym := c.resolveSymbol(c.check.GetSymbolAtLocation(pd.Name()))
@@ -1552,7 +1513,7 @@ func (c *hirCompiler) lowerBlockStmts(stmts []*ast.Node, scope *hirScope) []tsfg
 				}
 				retT := c.inferBodyReturnHirType(fd.Body, inferScope)
 				if retT != "" && retT != "unknown" {
-					newSig := formatFnSigType(pStrsByH[idx], retT)
+					newSig := types.FormatFnSigType(pStrsByH[idx], retT)
 					if h.bind.typ != newSig {
 						h.bind.typ = newSig
 						if h.bind.captured && h.bind.envSlot >= 0 && h.bind.envSlot < len(scope.fn.envSlots) {
@@ -1578,7 +1539,7 @@ func (c *hirCompiler) lowerBlockStmts(stmts []*ast.Node, scope *hirScope) []tsfg
 						retT = rt
 					}
 				}
-				newSig := formatFnSigType(pStrsByH[idx], retT)
+				newSig := types.FormatFnSigType(pStrsByH[idx], retT)
 				h.bind.typ = newSig
 				if h.bind.captured && h.bind.envSlot >= 0 && h.bind.envSlot < len(scope.fn.envSlots) {
 					scope.fn.envSlots[h.bind.envSlot].Type = newSig
@@ -1712,12 +1673,12 @@ func (c *hirCompiler) lowerBlockStmts(stmts []*ast.Node, scope *hirScope) []tsfg
 			break
 		}
 	}
-	var hoistedStmts []tsfgHirStmt
+	var hoistedStmts []schema.Stmt
 	for _, h := range hoisted {
 		clExpr := c.ensureNestedFnLowered(h)
-		hoistedStmts = append(hoistedStmts, tsfgHirStmt{
+		hoistedStmts = append(hoistedStmts, schema.Stmt{
 			Kind: "var", Name: h.name, Type: clExpr.Type, Mutable: true,
-			Captured: h.bind.captured, EnvSlot: h.bind.envSlot, Expr: clExpr, Span: nodeHirSpan(sf, h.stmt),
+			Captured: h.bind.captured, EnvSlot: h.bind.envSlot, Expr: clExpr, Span: schema.NodeSpan(sf, h.stmt),
 		})
 	}
 	// Pass 0.5c: final refresh of any remaining deferred variables after all hoisted nested functions are lowered!
@@ -1725,7 +1686,7 @@ func (c *hirCompiler) lowerBlockStmts(stmts []*ast.Node, scope *hirScope) []tsfg
 
 	// Pass 2: lower all non-function statements in source order.
 	c.activeScope = scope
-	var body []tsfgHirStmt
+	var body []schema.Stmt
 	for _, s := range stmts {
 		if s.Kind == ast.KindFunctionDeclaration {
 			continue
@@ -1739,7 +1700,7 @@ func (c *hirCompiler) lowerBlockStmts(stmts []*ast.Node, scope *hirScope) []tsfg
 	return append(hoistedStmts, body...)
 }
 
-func (c *hirCompiler) ensureNestedFnLowered(h *pendingHoistedFn) *tsfgHirExpr {
+func (c *hirCompiler) ensureNestedFnLowered(h *pendingHoistedFn) *schema.Expr {
 	if h == nil {
 		return nil
 	}
@@ -1768,7 +1729,7 @@ func (c *hirCompiler) ensureNestedFnLowered(h *pendingHoistedFn) *tsfgHirExpr {
 	return clExpr
 }
 
-func (c *hirCompiler) lowerSingleClassBody(sf *ast.SourceFile, stmt *ast.Node, td *tsfgHirTypeDecl, typeSubst map[string]string, checkerSubst map[*checker.Type]*checker.Type) {
+func (c *hirCompiler) lowerSingleClassBody(sf *ast.SourceFile, stmt *ast.Node, td *schema.TypeDecl, typeSubst map[string]string, checkerSubst map[*checker.Type]*checker.Type) {
 	cd := stmt.AsClassDeclaration()
 	if cd.Members == nil {
 		return
@@ -1809,11 +1770,11 @@ func (c *hirCompiler) lowerSingleClassBody(sf *ast.SourceFile, stmt *ast.Node, t
 			ctorFn.Params[0].EnvSlot = thisB.envSlot
 		}
 
-		var paramPrologue []tsfgHirStmt
-		var paramProps []tsfgHirStmt
+		var paramPrologue []schema.Stmt
+		var paramProps []schema.Stmt
 		if explicitCtor != nil {
 			ctor := explicitCtor.AsConstructorDeclaration()
-			ctorParams := runtimeParamNodes(ctor.Parameters)
+			ctorParams := schema.RuntimeParamNodes(ctor.Parameters)
 			if len(ctorParams) > 0 {
 				paramPrologue = c.bindFunctionParams(ctorParams, 1, ctorFn, scope, sf)
 				for i, p := range ctorParams {
@@ -1831,25 +1792,25 @@ func (c *hirCompiler) lowerSingleClassBody(sf *ast.SourceFile, stmt *ast.Node, t
 							captured = b.captured
 							envSlot = b.envSlot
 						}
-						if fIdx := findFieldIndex(td, pname); fIdx >= 0 {
-							rhsExpr := &tsfgHirExpr{Kind: "local", Type: pt, Name: pname, Span: nodeHirSpan(sf, p)}
+						if fIdx := schema.FindFieldIndex(td, pname); fIdx >= 0 {
+							rhsExpr := &schema.Expr{Kind: "local", Type: pt, Name: pname, Span: schema.NodeSpan(sf, p)}
 							if captured {
-								rhsExpr = &tsfgHirExpr{Kind: "env_var", Type: pt, Name: pname, EnvDepth: 0, EnvSlot: envSlot, Span: nodeHirSpan(sf, p)}
+								rhsExpr = &schema.Expr{Kind: "env_var", Type: pt, Name: pname, EnvDepth: 0, EnvSlot: envSlot, Span: schema.NodeSpan(sf, p)}
 							}
-							paramProps = append(paramProps, tsfgHirStmt{
+							paramProps = append(paramProps, schema.Stmt{
 								Kind: "expr",
-								Expr: &tsfgHirExpr{
+								Expr: &schema.Expr{
 									Kind:       "prop_set",
 									Type:       pt,
 									Op:         "=",
 									Name:       pname,
 									OwnerType:  td.ID,
 									FieldIndex: fIdx,
-									Receiver:   &tsfgHirExpr{Kind: "this", Type: td.ID, Span: nodeHirSpan(sf, p)},
+									Receiver:   &schema.Expr{Kind: "this", Type: td.ID, Span: schema.NodeSpan(sf, p)},
 									Right:      rhsExpr,
-									Span:       nodeHirSpan(sf, p),
+									Span:       schema.NodeSpan(sf, p),
 								},
-								Span: nodeHirSpan(sf, p),
+								Span: schema.NodeSpan(sf, p),
 							})
 						}
 					}
@@ -1858,17 +1819,17 @@ func (c *hirCompiler) lowerSingleClassBody(sf *ast.SourceFile, stmt *ast.Node, t
 		}
 
 		// Collect own instance field initializers
-		var fieldInits []tsfgHirStmt
+		var fieldInits []schema.Stmt
 		for _, m := range cd.Members.Nodes {
-			if m.Kind != ast.KindPropertyDeclaration || hasStaticModifier(m) {
+			if m.Kind != ast.KindPropertyDeclaration || schema.HasStaticModifier(m) {
 				continue
 			}
 			pd := m.AsPropertyDeclaration()
 			if pd.Name() == nil || pd.Initializer == nil {
 				continue
 			}
-			fname := classMemberKey(stmt, pd.Name().Text())
-			fIdx := findFieldIndex(td, fname)
+			fname := schema.ClassMemberKey(stmt, pd.Name().Text())
+			fIdx := schema.FindFieldIndex(td, fname)
 			if fIdx < 0 {
 				continue
 			}
@@ -1885,37 +1846,37 @@ func (c *hirCompiler) lowerSingleClassBody(sf *ast.SourceFile, stmt *ast.Node, t
 				ft = initVal.Type
 			}
 			td.Fields[fIdx].DefaultVal = initVal
-			fieldInits = append(fieldInits, tsfgHirStmt{
+			fieldInits = append(fieldInits, schema.Stmt{
 				Kind: "expr",
-				Expr: &tsfgHirExpr{
+				Expr: &schema.Expr{
 					Kind:       "prop_set",
 					Type:       ft,
 					Op:         "=",
 					Name:       fname,
 					OwnerType:  td.ID,
 					FieldIndex: fIdx,
-					Receiver:   &tsfgHirExpr{Kind: "this", Type: td.ID, Span: nodeHirSpan(sf, m)},
+					Receiver:   &schema.Expr{Kind: "this", Type: td.ID, Span: schema.NodeSpan(sf, m)},
 					Right:      initVal,
-					Span:       nodeHirSpan(sf, m),
+					Span:       schema.NodeSpan(sf, m),
 				},
-				Span: nodeHirSpan(sf, m),
+				Span: schema.NodeSpan(sf, m),
 			})
 		}
 
-		var body []tsfgHirStmt
+		var body []schema.Stmt
 		body = append(body, paramPrologue...)
 		if explicitCtor == nil {
 			if td.BaseClass != "" {
 				if baseTD := c.typeByID[td.BaseClass]; baseTD != nil && baseTD.ConstructorID != "" {
 					fb.directCalls[baseTD.ConstructorID] = true
-					superArgs := []*tsfgHirExpr{{Kind: "this", Type: td.ID, Span: td.Span}}
+					superArgs := []*schema.Expr{{Kind: "this", Type: td.ID, Span: td.Span}}
 					for _, bp := range ctorFn.Params[1:] {
 						scope.declare(nil, bp.Name, bp.Type, false)
-						superArgs = append(superArgs, &tsfgHirExpr{Kind: "local", Type: bp.Type, Name: bp.Name, Span: td.Span})
+						superArgs = append(superArgs, &schema.Expr{Kind: "local", Type: bp.Type, Name: bp.Name, Span: td.Span})
 					}
-					body = append(body, tsfgHirStmt{
+					body = append(body, schema.Stmt{
 						Kind: "expr",
-						Expr: &tsfgHirExpr{
+						Expr: &schema.Expr{
 							Kind:   "super_ctor",
 							Type:   baseTD.ID,
 							Target: baseTD.ConstructorID,
@@ -1935,25 +1896,25 @@ func (c *hirCompiler) lowerSingleClassBody(sf *ast.SourceFile, stmt *ast.Node, t
 				body = append(body, c.lowerBlockStmts(ctorBody, scope)...)
 			} else {
 				loweredBody := c.lowerBlockStmts(ctorBody, scope)
-				cfgStmts := make([]tsfgHirStmt, 0, len(paramPrologue)+len(loweredBody))
+				cfgStmts := make([]schema.Stmt, 0, len(paramPrologue)+len(loweredBody))
 				cfgStmts = append(cfgStmts, paramPrologue...)
 				cfgStmts = append(cfgStmts, loweredBody...)
 				c.validateDerivedCtorSuperCFG(cfgStmts, td, sf, explicitCtor)
-				initSeq := make([]tsfgHirStmt, 0, len(paramProps)+len(fieldInits))
+				initSeq := make([]schema.Stmt, 0, len(paramProps)+len(fieldInits))
 				initSeq = append(initSeq, paramProps...)
 				initSeq = append(initSeq, fieldInits...)
 				if len(initSeq) == 0 {
 					body = append(body, loweredBody...)
 				} else {
-					initExprs := make([]*tsfgHirExpr, 0, len(initSeq))
+					initExprs := make([]*schema.Expr, 0, len(initSeq))
 					for _, ist := range initSeq {
 						if ist.Expr != nil {
 							initExprs = append(initExprs, ist.Expr)
 						}
 					}
 					injectedCount := 0
-					var injectExpr func(e *tsfgHirExpr) *tsfgHirExpr
-					injectExpr = func(e *tsfgHirExpr) *tsfgHirExpr {
+					var injectExpr func(e *schema.Expr) *schema.Expr
+					injectExpr = func(e *schema.Expr) *schema.Expr {
 						if e == nil {
 							return nil
 						}
@@ -1965,10 +1926,10 @@ func (c *hirCompiler) lowerSingleClassBody(sf *ast.SourceFile, stmt *ast.Node, t
 								e.Args[i] = injectExpr(a)
 							}
 							injectedCount++
-							seqArgs := make([]*tsfgHirExpr, 0, 1+len(initExprs))
+							seqArgs := make([]*schema.Expr, 0, 1+len(initExprs))
 							seqArgs = append(seqArgs, e)
 							seqArgs = append(seqArgs, initExprs...)
-							return &tsfgHirExpr{Kind: "seq", Type: e.Type, Args: seqArgs, Span: e.Span}
+							return &schema.Expr{Kind: "seq", Type: e.Type, Args: seqArgs, Span: e.Span}
 						}
 						e.Receiver = injectExpr(e.Receiver)
 						e.Left = injectExpr(e.Left)
@@ -1984,9 +1945,9 @@ func (c *hirCompiler) lowerSingleClassBody(sf *ast.SourceFile, stmt *ast.Node, t
 						}
 						return e
 					}
-					var injectList func(stmts []tsfgHirStmt) []tsfgHirStmt
-					injectList = func(stmts []tsfgHirStmt) []tsfgHirStmt {
-						out := make([]tsfgHirStmt, 0, len(stmts)+len(initSeq))
+					var injectList func(stmts []schema.Stmt) []schema.Stmt
+					injectList = func(stmts []schema.Stmt) []schema.Stmt {
+						out := make([]schema.Stmt, 0, len(stmts)+len(initSeq))
 						for _, st := range stmts {
 							switch st.Kind {
 							case "block", "labeled":
@@ -2003,17 +1964,17 @@ func (c *hirCompiler) lowerSingleClassBody(sf *ast.SourceFile, stmt *ast.Node, t
 								out = append(out, st)
 							case "for":
 								if st.Init != nil {
-									inits := injectList([]tsfgHirStmt{*st.Init})
+									inits := injectList([]schema.Stmt{*st.Init})
 									if len(inits) == 1 {
 										st.Init = &inits[0]
 									} else if len(inits) > 1 {
-										var seqExprs []*tsfgHirExpr
+										var seqExprs []*schema.Expr
 										for _, ins := range inits {
 											if ins.Expr != nil {
 												seqExprs = append(seqExprs, ins.Expr)
 											}
 										}
-										st.Init = &tsfgHirStmt{Kind: "expr", Expr: &tsfgHirExpr{Kind: "seq", Type: "void", Args: seqExprs, Span: st.Init.Span}, Span: st.Init.Span}
+										st.Init = &schema.Stmt{Kind: "expr", Expr: &schema.Expr{Kind: "seq", Type: "void", Args: seqExprs, Span: st.Init.Span}, Span: st.Init.Span}
 									}
 								}
 								st.Cond = injectExpr(st.Cond)
@@ -2063,9 +2024,9 @@ func (c *hirCompiler) lowerSingleClassBody(sf *ast.SourceFile, stmt *ast.Node, t
 				}
 			}
 		}
-		body = append(body, tsfgHirStmt{
+		body = append(body, schema.Stmt{
 			Kind: "return",
-			Expr: &tsfgHirExpr{Kind: "this", Type: td.ID, Span: td.Span},
+			Expr: &schema.Expr{Kind: "this", Type: td.ID, Span: td.Span},
 			Span: td.Span,
 		})
 		ctorFn.Body = body
@@ -2082,12 +2043,12 @@ func (c *hirCompiler) lowerSingleClassBody(sf *ast.SourceFile, stmt *ast.Node, t
 			if m.Kind == ast.KindMethodDeclaration && m.AsMethodDeclaration().TypeParameters != nil && len(m.AsMethodDeclaration().TypeParameters.Nodes) > 0 {
 				continue
 			}
-			mname, ok := safePropNameText(m.Name())
+			mname, ok := schema.SafePropNameText(m.Name())
 			if !ok {
 				continue
 			}
-			mname = classMemberKey(stmt, mname)
-			isStatic := hasStaticModifier(m)
+			mname = schema.ClassMemberKey(stmt, mname)
+			isStatic := schema.HasStaticModifier(m)
 			prefix := "method"
 			if m.Kind == ast.KindGetAccessor {
 				if isStatic {
@@ -2135,7 +2096,7 @@ func stmtContainsSuperCall(st *ast.Node) bool {
 	return found
 }
 
-func (c *hirCompiler) lowerMethodBody(sf *ast.SourceFile, member *ast.Node, hf *tsfgHirFunction, typeSubst map[string]string, checkerSubst map[*checker.Type]*checker.Type) {
+func (c *hirCompiler) lowerMethodBody(sf *ast.SourceFile, member *ast.Node, hf *schema.Function, typeSubst map[string]string, checkerSubst map[*checker.Type]*checker.Type) {
 	if c.fnBuilds[hf.ID] != nil || !c.isNodeSyntaxClean(sf, member) {
 		return
 	}
@@ -2170,9 +2131,9 @@ func (c *hirCompiler) lowerMethodBody(sf *ast.SourceFile, member *ast.Node, hf *
 	var params []*ast.Node
 	switch member.Kind {
 	case ast.KindMethodDeclaration:
-		params = runtimeParamNodes(member.AsMethodDeclaration().Parameters)
+		params = schema.RuntimeParamNodes(member.AsMethodDeclaration().Parameters)
 	case ast.KindSetAccessor:
-		params = runtimeParamNodes(member.AsSetAccessorDeclaration().Parameters)
+		params = schema.RuntimeParamNodes(member.AsSetAccessorDeclaration().Parameters)
 	}
 	hf.Body = append(hf.Body, c.bindFunctionParams(params, paramOffset, hf, scope, sf)...)
 	preRet := c.preInferredRet[hf.ID]
@@ -2244,7 +2205,7 @@ func (c *hirCompiler) propagateReturnTypeToSCCPeers(calleeID, prevType, finalTyp
 	}
 }
 
-func (c *hirCompiler) lowerFunctionBody(sf *ast.SourceFile, stmt *ast.Node, hf *tsfgHirFunction, typeSubst map[string]string, checkerSubst map[*checker.Type]*checker.Type) {
+func (c *hirCompiler) lowerFunctionBody(sf *ast.SourceFile, stmt *ast.Node, hf *schema.Function, typeSubst map[string]string, checkerSubst map[*checker.Type]*checker.Type) {
 	if c.fnBuilds[hf.ID] != nil || !c.isNodeSyntaxClean(sf, stmt) {
 		return
 	}
@@ -2300,13 +2261,13 @@ func (c *hirCompiler) lowerFunctionBody(sf *ast.SourceFile, stmt *ast.Node, hf *
 
 func (c *hirCompiler) lowerModuleFunctionsAndInit(sf *ast.SourceFile) {
 	mod := c.moduleByPth[sf.FileName()]
-	initFn := &tsfgHirFunction{
+	initFn := &schema.Function{
 		ID:         mod.InitFnID,
 		Name:       "$moduleInit",
 		Kind:       "module_init",
 		ModulePath: sf.FileName(),
 		ReturnType: "void",
-		Span:       nodeHirSpan(sf, sf.AsNode()),
+		Span:       schema.NodeSpan(sf, sf.AsNode()),
 	}
 	c.fnByID[initFn.ID] = initFn
 	c.functions = append(c.functions, initFn)
@@ -2363,7 +2324,7 @@ func (c *hirCompiler) lowerModuleFunctionsAndInit(sf *ast.SourceFile) {
 	c.finishFnBuild(initFb)
 }
 
-func (c *hirCompiler) lowerModuleStatements(sf *ast.SourceFile, stmts []*ast.Node, mod *tsfgHirModule, initFn *tsfgHirFunction, initScope *hirScope, nsPrefix string) {
+func (c *hirCompiler) lowerModuleStatements(sf *ast.SourceFile, stmts []*ast.Node, mod *schema.Module, initFn *schema.Function, initScope *hirScope, nsPrefix string) {
 	for _, stmt := range stmts {
 		if !c.isNodeSyntaxClean(sf, stmt) && stmt.Kind != ast.KindModuleDeclaration && stmt.Kind != ast.KindClassDeclaration {
 			continue
@@ -2372,7 +2333,7 @@ func (c *hirCompiler) lowerModuleStatements(sf *ast.SourceFile, stmts []*ast.Nod
 		case ast.KindEmptyStatement, ast.KindTypeAliasDeclaration, ast.KindInterfaceDeclaration:
 			continue
 		case ast.KindEnumDeclaration:
-			if isAmbientNode(stmt) {
+			if schema.IsAmbientNode(stmt) {
 				continue
 			}
 			ed := stmt.AsEnumDeclaration()
@@ -2396,15 +2357,15 @@ func (c *hirCompiler) lowerModuleStatements(sf *ast.SourceFile, stmts []*ast.Nod
 					}
 					g.InitExpr = val
 					mod.GlobalIDs = append(mod.GlobalIDs, g.ID)
-					initFn.Body = append(initFn.Body, tsfgHirStmt{
+					initFn.Body = append(initFn.Body, schema.Stmt{
 						Kind: "expr",
-						Expr: &tsfgHirExpr{
+						Expr: &schema.Expr{
 							Kind: "assign", Type: g.Type, Op: "=",
-							Left:  &tsfgHirExpr{Kind: "global", Type: g.Type, Name: g.Name, Target: g.ID, Span: nodeHirSpan(sf, m)},
+							Left:  &schema.Expr{Kind: "global", Type: g.Type, Name: g.Name, Target: g.ID, Span: schema.NodeSpan(sf, m)},
 							Right: val,
-							Span:  nodeHirSpan(sf, m),
+							Span:  schema.NodeSpan(sf, m),
 						},
-						Span: nodeHirSpan(sf, m),
+						Span: schema.NodeSpan(sf, m),
 					})
 				}
 			}
@@ -2434,7 +2395,7 @@ func (c *hirCompiler) lowerModuleStatements(sf *ast.SourceFile, stmts []*ast.Nod
 				val := c.lowerExpr(ea.Expression, "", initScope)
 				if g == nil {
 					gID := fmt.Sprintf("global:%s:default", sf.FileName())
-					g = &tsfgHirGlobal{
+					g = &schema.Global{
 						ID:         gID,
 						Name:       "default",
 						ModulePath: sf.FileName(),
@@ -2442,7 +2403,7 @@ func (c *hirCompiler) lowerModuleStatements(sf *ast.SourceFile, stmts []*ast.Nod
 						Type:       val.Type,
 						Mutable:    false,
 						Exported:   true,
-						Span:       nodeHirSpan(sf, stmt),
+						Span:       schema.NodeSpan(sf, stmt),
 					}
 					c.globalByID[gID] = g
 					if eaSym := c.resolveSymbol(stmt.Symbol()); eaSym != nil {
@@ -2456,28 +2417,28 @@ func (c *hirCompiler) lowerModuleStatements(sf *ast.SourceFile, stmts []*ast.Nod
 				g.InitExpr = val
 				mod.GlobalIDs = append(mod.GlobalIDs, g.ID)
 				mod.Exports["default"] = g.ID
-				initFn.Body = append(initFn.Body, tsfgHirStmt{
+				initFn.Body = append(initFn.Body, schema.Stmt{
 					Kind: "expr",
-					Expr: &tsfgHirExpr{
+					Expr: &schema.Expr{
 						Kind:  "assign",
 						Type:  g.Type,
 						Op:    "=",
-						Left:  &tsfgHirExpr{Kind: "global", Type: g.Type, Name: "default", Target: g.ID, Span: nodeHirSpan(sf, stmt)},
+						Left:  &schema.Expr{Kind: "global", Type: g.Type, Name: "default", Target: g.ID, Span: schema.NodeSpan(sf, stmt)},
 						Right: val,
-						Span:  nodeHirSpan(sf, stmt),
+						Span:  schema.NodeSpan(sf, stmt),
 					},
-					Span: nodeHirSpan(sf, stmt),
+					Span: schema.NodeSpan(sf, stmt),
 				})
 			}
 		case ast.KindModuleDeclaration:
-			if isAmbientNode(stmt) {
+			if schema.IsAmbientNode(stmt) {
 				continue
 			}
 			if bodyStmts, sub := unwrapModuleBody(stmt.AsModuleDeclaration(), nsPrefix); bodyStmts != nil {
 				c.lowerModuleStatements(sf, bodyStmts, mod, initFn, initScope, sub)
 			}
 		case ast.KindClassDeclaration:
-			if isAmbientNode(stmt) {
+			if schema.IsAmbientNode(stmt) {
 				continue
 			}
 			// Initialize static fields & static {} blocks (for BOTH concrete AND generic classes!) inside `$moduleInit` in source order!
@@ -2486,14 +2447,14 @@ func (c *hirCompiler) lowerModuleStatements(sf *ast.SourceFile, stmts []*ast.Nod
 			if cd.TypeParameters != nil && len(cd.TypeParameters.Nodes) > 0 {
 				if cd.Name() != nil {
 					className = cd.Name().Text()
-				} else if hasDefaultModifier(stmt) {
+				} else if schema.HasDefaultModifier(stmt) {
 					className = "default"
 				}
 				if nsPrefix != "" && className != "" {
 					className = nsPrefix + "." + className
 				}
 			} else {
-				var td *tsfgHirTypeDecl
+				var td *schema.TypeDecl
 				if cd.Name() != nil {
 					sym := c.resolveSymbol(c.check.GetSymbolAtLocation(cd.Name()))
 					td = c.typeBySym[sym]
@@ -2508,13 +2469,13 @@ func (c *hirCompiler) lowerModuleStatements(sf *ast.SourceFile, stmts []*ast.Nod
 				continue
 			}
 			for _, m := range cd.Members.Nodes {
-				if m.Kind == ast.KindPropertyDeclaration && hasStaticModifier(m) {
+				if m.Kind == ast.KindPropertyDeclaration && schema.HasStaticModifier(m) {
 					pd := m.AsPropertyDeclaration()
-					pname, ok := safePropNameText(pd.Name())
+					pname, ok := schema.SafePropNameText(pd.Name())
 					if !ok {
 						continue
 					}
-					pname = classMemberKey(stmt, pname)
+					pname = schema.ClassMemberKey(stmt, pname)
 					gID := fmt.Sprintf("global:%s:%s.%s", sf.FileName(), className, pname)
 					g := c.globalByID[gID]
 					if g == nil {
@@ -2528,17 +2489,17 @@ func (c *hirCompiler) lowerModuleStatements(sf *ast.SourceFile, stmts []*ast.Nod
 					val := c.lowerExpr(pd.Initializer, gType, initScope)
 					c.checkScalarCompat(gType, val.Type, sf, pd.Initializer)
 					g.InitExpr = val
-					initFn.Body = append(initFn.Body, tsfgHirStmt{
+					initFn.Body = append(initFn.Body, schema.Stmt{
 						Kind: "expr",
-						Expr: &tsfgHirExpr{
+						Expr: &schema.Expr{
 							Kind:  "assign",
 							Type:  gType,
 							Op:    "=",
-							Left:  &tsfgHirExpr{Kind: "global", Type: gType, Name: g.Name, Target: gID, Span: nodeHirSpan(sf, m)},
+							Left:  &schema.Expr{Kind: "global", Type: gType, Name: g.Name, Target: gID, Span: schema.NodeSpan(sf, m)},
 							Right: val,
-							Span:  nodeHirSpan(sf, m),
+							Span:  schema.NodeSpan(sf, m),
 						},
-						Span: nodeHirSpan(sf, m),
+						Span: schema.NodeSpan(sf, m),
 					})
 				} else if m.Kind == ast.KindClassStaticBlockDeclaration {
 					// Execute ES2022 `static { ... }` blocks inside `$moduleInit` in source order!
@@ -2554,7 +2515,7 @@ func (c *hirCompiler) lowerModuleStatements(sf *ast.SourceFile, stmts []*ast.Nod
 			if fd.Body == nil || (fd.TypeParameters != nil && len(fd.TypeParameters.Nodes) > 0) {
 				continue
 			}
-			var hf *tsfgHirFunction
+			var hf *schema.Function
 			if fd.Name() != nil {
 				sym := c.resolveSymbol(c.check.GetSymbolAtLocation(fd.Name()))
 				hf = c.fnBySym[sym]
@@ -2566,7 +2527,7 @@ func (c *hirCompiler) lowerModuleStatements(sf *ast.SourceFile, stmts []*ast.Nod
 			}
 			c.lowerFunctionBody(sf, stmt, hf, nil, nil)
 		case ast.KindVariableStatement:
-			if isAmbientNode(stmt) {
+			if schema.IsAmbientNode(stmt) {
 				continue
 			}
 			vs := stmt.AsVariableStatement()
@@ -2597,17 +2558,17 @@ func (c *hirCompiler) lowerModuleStatements(sf *ast.SourceFile, stmts []*ast.Nod
 							g.Type = val.Type
 						}
 						g.InitExpr = val
-						initFn.Body = append(initFn.Body, tsfgHirStmt{
+						initFn.Body = append(initFn.Body, schema.Stmt{
 							Kind: "expr",
-							Expr: &tsfgHirExpr{
+							Expr: &schema.Expr{
 								Kind:  "assign",
 								Type:  g.Type,
 								Op:    "=",
-								Left:  &tsfgHirExpr{Kind: "global", Type: g.Type, Name: g.Name, Target: g.ID, Span: nodeHirSpan(sf, d)},
+								Left:  &schema.Expr{Kind: "global", Type: g.Type, Name: g.Name, Target: g.ID, Span: schema.NodeSpan(sf, d)},
 								Right: val,
-								Span:  nodeHirSpan(sf, d),
+								Span:  schema.NodeSpan(sf, d),
 							},
-							Span: nodeHirSpan(sf, d),
+							Span: schema.NodeSpan(sf, d),
 						})
 					}
 				} else {
@@ -2616,15 +2577,15 @@ func (c *hirCompiler) lowerModuleStatements(sf *ast.SourceFile, stmts []*ast.Nod
 					if vd.Type != nil {
 						declType = c.resolveTypeNode(vd.Type, nil, 0)
 					}
-					var initExpr *tsfgHirExpr
-					sp := nodeHirSpan(sf, d)
+					var initExpr *schema.Expr
+					sp := schema.NodeSpan(sf, d)
 					if vd.Initializer != nil {
 						initExpr = c.lowerExpr(vd.Initializer, declType, initScope)
 						if declType != "" {
 							c.checkScalarCompat(declType, initExpr.Type, sf, vd.Initializer)
 						}
 					} else {
-						initExpr = &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+						initExpr = &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 					}
 					srcType := initExpr.Type
 					if declType != "" {
@@ -2632,8 +2593,8 @@ func (c *hirCompiler) lowerModuleStatements(sf *ast.SourceFile, stmts []*ast.Nod
 					}
 					tmpName := initScope.fn.freshTemp("destr")
 					initScope.declare(nil, tmpName, srcType, false)
-					initFn.Body = append(initFn.Body, tsfgHirStmt{Kind: "var", Name: tmpName, Type: srcType, Expr: initExpr, Span: sp})
-					tmpRef := &tsfgHirExpr{Kind: "local", Type: srcType, Name: tmpName, Span: sp}
+					initFn.Body = append(initFn.Body, schema.Stmt{Kind: "var", Name: tmpName, Type: srcType, Expr: initExpr, Span: sp})
+					tmpRef := &schema.Expr{Kind: "local", Type: srcType, Name: tmpName, Span: sp}
 					initFn.Body = append(initFn.Body, c.lowerDestructuringCore(vd.Name(), tmpRef, srcType, vs.DeclarationList.Flags&ast.NodeFlagsConst == 0, initScope, sf, mod)...)
 				}
 			}
@@ -2659,7 +2620,7 @@ func (c *hirCompiler) resolveImportPath(fromPath, spec string) string {
 	return ""
 }
 
-func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) []tsfgHirStmt {
+func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) []schema.Stmt {
 	if stmt == nil {
 		return nil
 	}
@@ -2668,7 +2629,7 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 	defer func() { c.activeScope = prevScope }()
 	fb := scope.fn
 	sf := fb.file
-	sp := nodeHirSpan(sf, stmt)
+	sp := schema.NodeSpan(sf, stmt)
 
 	switch stmt.Kind {
 	case ast.KindEmptyStatement, ast.KindTypeAliasDeclaration, ast.KindInterfaceDeclaration:
@@ -2676,7 +2637,7 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 	case ast.KindBlock:
 		child := newHirScope(scope, fb, false)
 		out := c.lowerBlockStmts(stmt.AsBlock().Statements.Nodes, child)
-		return []tsfgHirStmt{{Kind: "block", Body: out, Span: sp}}
+		return []schema.Stmt{{Kind: "block", Body: out, Span: sp}}
 	case ast.KindLabeledStatement:
 		ls := stmt.AsLabeledStatement()
 		lbl := ""
@@ -2688,12 +2649,12 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 			inner[0].Label = lbl
 			return inner
 		}
-		return []tsfgHirStmt{{Kind: "labeled", Label: lbl, Body: inner, Span: sp}}
+		return []schema.Stmt{{Kind: "labeled", Label: lbl, Body: inner, Span: sp}}
 	case ast.KindVariableStatement:
 		return c.lowerVarDeclList(stmt.AsVariableStatement().DeclarationList, scope)
 	case ast.KindExpressionStatement:
 		ex := c.lowerExpr(stmt.AsExpressionStatement().Expression, "", scope)
-		return []tsfgHirStmt{{Kind: "expr", Expr: ex, Span: sp}}
+		return []schema.Stmt{{Kind: "expr", Expr: ex, Span: sp}}
 	case ast.KindReturnStatement:
 		rs := stmt.AsReturnStatement()
 		if fb.fn.Kind == "constructor" {
@@ -2702,71 +2663,71 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 					"explicit value return in a class constructor is forbidden in tsfg; constructors always initialize and return 'this'", sf, rs.Expression)
 				return nil
 			}
-			return []tsfgHirStmt{{Kind: "return", Expr: &tsfgHirExpr{Kind: "this", Type: fb.ownerClass, Span: sp}, Span: sp}}
+			return []schema.Stmt{{Kind: "return", Expr: &schema.Expr{Kind: "this", Type: fb.ownerClass, Span: sp}, Span: sp}}
 		}
-		var ex *tsfgHirExpr
+		var ex *schema.Expr
 		if rs.Expression != nil {
 			expected := fb.fn.ReturnType
 			if expected == "void" {
 				expected = ""
 			}
 			if fb.effects["await"] {
-				if inner, ok := parseGenericTypeArg(expected, "Promise"); ok {
+				if inner, ok := types.ParseGenericArg(expected, "Promise"); ok {
 					expected = inner
 				}
 			}
 			ex = c.lowerExpr(rs.Expression, expected, scope)
 			c.checkScalarCompat(expected, ex.Type, sf, rs.Expression)
 		}
-		return []tsfgHirStmt{{Kind: "return", Expr: ex, Span: sp}}
+		return []schema.Stmt{{Kind: "return", Expr: ex, Span: sp}}
 	case ast.KindIfStatement:
 		ifs := stmt.AsIfStatement()
 		cond := c.lowerExpr(ifs.Expression, "bool", scope)
 		thenStmts := c.lowerStmt(ifs.ThenStatement, newHirScope(scope, fb, false), "")
-		var elseStmts []tsfgHirStmt
+		var elseStmts []schema.Stmt
 		if ifs.ElseStatement != nil {
 			elseStmts = c.lowerStmt(ifs.ElseStatement, newHirScope(scope, fb, false), "")
 		}
-		return []tsfgHirStmt{{Kind: "if", Cond: cond, Then: thenStmts, Else: elseStmts, Span: sp}}
+		return []schema.Stmt{{Kind: "if", Cond: cond, Then: thenStmts, Else: elseStmts, Span: sp}}
 	case ast.KindWhileStatement:
 		ws := stmt.AsWhileStatement()
 		cond := c.lowerExpr(ws.Expression, "bool", scope)
 		loopScope := newHirScope(scope, fb, true)
 		body := c.lowerStmt(ws.Statement, loopScope, "")
-		return []tsfgHirStmt{{Kind: "while", Label: label, Cond: cond, Body: body, FreshEnv: loopScope.loopEnv, Span: sp}}
+		return []schema.Stmt{{Kind: "while", Label: label, Cond: cond, Body: body, FreshEnv: loopScope.loopEnv, Span: sp}}
 	case ast.KindDoStatement:
 		ds := stmt.AsDoStatement()
 		loopScope := newHirScope(scope, fb, true)
 		body := c.lowerStmt(ds.Statement, loopScope, "")
 		cond := c.lowerExpr(ds.Expression, "bool", scope)
-		return []tsfgHirStmt{{Kind: "do_while", Label: label, Cond: cond, Body: body, FreshEnv: loopScope.loopEnv, Span: sp}}
+		return []schema.Stmt{{Kind: "do_while", Label: label, Cond: cond, Body: body, FreshEnv: loopScope.loopEnv, Span: sp}}
 	case ast.KindForStatement:
 		fs := stmt.AsForStatement()
 		loopScope := newHirScope(scope, fb, true)
-		var initStmt *tsfgHirStmt
+		var initStmt *schema.Stmt
 		if fs.Initializer != nil {
 			if fs.Initializer.Kind == ast.KindVariableDeclarationList {
 				decls := c.lowerVarDeclList(fs.Initializer, loopScope)
 				if len(decls) == 1 {
 					initStmt = &decls[0]
 				} else if len(decls) > 1 {
-					initStmt = &tsfgHirStmt{Kind: "block", Body: decls, Span: nodeHirSpan(sf, fs.Initializer)}
+					initStmt = &schema.Stmt{Kind: "block", Body: decls, Span: schema.NodeSpan(sf, fs.Initializer)}
 				}
 			} else {
 				ex := c.lowerExpr(fs.Initializer, "", loopScope)
-				initStmt = &tsfgHirStmt{Kind: "expr", Expr: ex, Span: nodeHirSpan(sf, fs.Initializer)}
+				initStmt = &schema.Stmt{Kind: "expr", Expr: ex, Span: schema.NodeSpan(sf, fs.Initializer)}
 			}
 		}
-		var cond *tsfgHirExpr
+		var cond *schema.Expr
 		if fs.Condition != nil {
 			cond = c.lowerExpr(fs.Condition, "bool", loopScope)
 		}
-		var update *tsfgHirExpr
+		var update *schema.Expr
 		if fs.Incrementor != nil {
 			update = c.lowerExpr(fs.Incrementor, "", loopScope)
 		}
 		body := c.lowerStmt(fs.Statement, loopScope, "")
-		return []tsfgHirStmt{{
+		return []schema.Stmt{{
 			Kind: "for", Label: label, Init: initStmt, Cond: cond, Update: update, Body: body,
 			FreshEnv: loopScope.loopEnv || c.loopFreshEnvs[stmt], Span: sp,
 		}}
@@ -2776,7 +2737,7 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 		iterExpr := c.lowerExpr(fo.Expression, "", scope)
 
 		// Detect `@system` ECS Query loop: `for (const [p, v] of q)` (including local query aliases `const q2 = q`)
-		_, isQueryIter := parseGenericTypeArg(removeNullishUnion(iterExpr.Type), "Query")
+		_, isQueryIter := types.ParseGenericArg(types.RemoveNullishUnion(iterExpr.Type), "Query")
 		if isQueryIter && fb.fn.EcsSystem == nil {
 			c.addError("r10-kernel-illegal-effect", "r01-kernel", "lowering",
 				"ECS Query<...> iteration is only permitted directly inside @system functions", sf, stmt)
@@ -2833,7 +2794,7 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 					"@system query loop must destructure the component tuple directly: for (const [c0, ...] of query)", sf, stmt)
 			}
 			body := c.lowerStmt(fo.Statement, loopScope, "")
-			return []tsfgHirStmt{{
+			return []schema.Stmt{{
 				Kind: "ecs_for_query", Label: label, Expr: iterExpr,
 				IterVars: iterVars, IterTypes: iterTypes, Body: body, Span: sp,
 			}}
@@ -2842,13 +2803,13 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 		// Standard `for (const x of arr)` / `for (const [a, b] of tuples)` / `for (const x of tup)` / `for (const x of arrUnion)`
 		elemType := "unknown"
 		if se := spreadElemTypes(iterExpr.Type); len(se) > 0 {
-			elemType = canonicalUnion(se)
-		} else if removeNullishUnion(iterExpr.Type) == "string" {
+			elemType = types.CanonicalUnion(se)
+		} else if types.RemoveNullishUnion(iterExpr.Type) == "string" {
 			elemType = "string"
 		}
 		varName := fb.freshTemp("iter")
 		var iterBind *hirLocalBinding
-		var extraPrologue []tsfgHirStmt
+		var extraPrologue []schema.Stmt
 		if fo.Initializer != nil && fo.Initializer.Kind == ast.KindVariableDeclarationList {
 			decls := fo.Initializer.AsVariableDeclarationList().Declarations.Nodes
 			if len(decls) == 1 {
@@ -2858,13 +2819,13 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 					sym := c.resolveSymbol(c.check.GetSymbolAtLocation(vd.Name()))
 					iterBind = c.declareBinding(loopScope, sym, varName, elemType, fo.Initializer.Flags&ast.NodeFlagsConst == 0)
 				} else {
-					tmpExpr := &tsfgHirExpr{Kind: "local", Type: elemType, Name: varName, Span: sp}
+					tmpExpr := &schema.Expr{Kind: "local", Type: elemType, Name: varName, Span: sp}
 					extraPrologue = c.lowerDestructuring(vd.Name(), tmpExpr, elemType, fo.Initializer.Flags&ast.NodeFlagsConst == 0, loopScope, sf)
 				}
 			}
 		} else if fo.Initializer != nil {
 			// Assignment target `for (x of xs)` / `for (h.val of xs)` / `for (obj.x of xs)`!
-			tmpExpr := &tsfgHirExpr{Kind: "local", Type: elemType, Name: varName, Span: sp}
+			tmpExpr := &schema.Expr{Kind: "local", Type: elemType, Name: varName, Span: sp}
 			lhsAst := fo.Initializer
 			for lhsAst != nil && lhsAst.Kind == ast.KindParenthesizedExpression {
 				lhsAst = lhsAst.AsParenthesizedExpression().Expression
@@ -2873,7 +2834,7 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 			if lhsAst != nil && (lhsAst.Kind == ast.KindArrayLiteralExpression || lhsAst.Kind == ast.KindObjectLiteralExpression) {
 				destrSteps := c.lowerDestructuringAssignFromExpr(lhsAst, tmpExpr, elemType, scope, sp)
 				for _, step := range destrSteps {
-					extraPrologue = append(extraPrologue, tsfgHirStmt{Kind: "expr", Expr: step, Span: sp})
+					extraPrologue = append(extraPrologue, schema.Stmt{Kind: "expr", Expr: step, Span: sp})
 				}
 				handledSetter = true
 			} else if lhsAst != nil && lhsAst.Kind == ast.KindPropertyAccessExpression {
@@ -2882,11 +2843,11 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 				if pa.Expression.Kind == ast.KindSuperKeyword {
 					if td := c.typeByID[fb.ownerClass]; td != nil && td.BaseClass != "" {
 						if baseTD := c.typeByID[td.BaseClass]; baseTD != nil {
-							var recvExpr *tsfgHirExpr
+							var recvExpr *schema.Expr
 							if b, defScope := scope.lookup(nil, "this"); b != nil && defScope.fn != fb {
 								recvExpr = c.captureBinding(nil, b, defScope, fb, sp)
 							} else {
-								recvExpr = &tsfgHirExpr{Kind: "this", Type: fb.ownerClass, Span: sp}
+								recvExpr = &schema.Expr{Kind: "this", Type: fb.ownerClass, Span: sp}
 							}
 							if setter := c.findMethod(baseTD, prop, "setter"); setter != nil {
 								paramT := ""
@@ -2905,11 +2866,11 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 										fb.effects["host_call"] = true
 									}
 								}
-								extraPrologue = append(extraPrologue, tsfgHirStmt{
+								extraPrologue = append(extraPrologue, schema.Stmt{
 									Kind: "expr",
-									Expr: &tsfgHirExpr{
+									Expr: &schema.Expr{
 										Kind: "super_method", Type: "void", Name: prop, Target: setter.FunctionID,
-										OwnerType: baseTD.ID, Receiver: recvExpr, Args: []*tsfgHirExpr{tmpExpr}, Span: sp,
+										OwnerType: baseTD.ID, Receiver: recvExpr, Args: []*schema.Expr{tmpExpr}, Span: sp,
 									},
 									Span: sp,
 								})
@@ -2917,9 +2878,9 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 							} else {
 								fType, fIdx := c.resolveMemberField(baseTD.ID, prop)
 								c.checkScalarCompat(fType, elemType, sf, fo.Initializer)
-								extraPrologue = append(extraPrologue, tsfgHirStmt{
+								extraPrologue = append(extraPrologue, schema.Stmt{
 									Kind: "expr",
-									Expr: &tsfgHirExpr{
+									Expr: &schema.Expr{
 										Kind: "prop_set", Type: fType, Op: "=", Name: prop, OwnerType: baseTD.ID,
 										FieldIndex: fIdx, Receiver: recvExpr, Right: tmpExpr, Span: sp,
 									},
@@ -2954,11 +2915,11 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 									fb.effects["host_call"] = true
 								}
 							}
-							extraPrologue = append(extraPrologue, tsfgHirStmt{
+							extraPrologue = append(extraPrologue, schema.Stmt{
 								Kind: "expr",
-								Expr: &tsfgHirExpr{
+								Expr: &schema.Expr{
 									Kind: "call", Type: "void", Name: prop, Target: setterID,
-									Args: []*tsfgHirExpr{tmpExpr}, Span: sp,
+									Args: []*schema.Expr{tmpExpr}, Span: sp,
 								},
 								Span: sp,
 							})
@@ -2987,15 +2948,15 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 											fb.effects["host_call"] = true
 										}
 									}
-									setterCall := &tsfgHirExpr{
+									setterCall := &schema.Expr{
 										Kind: "method_call", Type: "void", Name: prop, Target: setter.FunctionID,
 										OwnerType: td.ID, VtableSlot: setter.VtableSlot, Receiver: recv,
-										Args: []*tsfgHirExpr{tmpExpr}, Span: sp,
+										Args: []*schema.Expr{tmpExpr}, Span: sp,
 									}
-									extraPrologue = append(extraPrologue, tsfgHirStmt{Kind: "expr", Expr: setterCall, Span: sp})
+									extraPrologue = append(extraPrologue, schema.Stmt{Kind: "expr", Expr: setterCall, Span: sp})
 									handledSetter = true
 								}
-							} else if unionParts := splitUnionTopLevel(removeNullishUnion(recvType)); len(unionParts) > 1 {
+							} else if unionParts := types.SplitUnionTopLevel(types.RemoveNullishUnion(recvType)); len(unionParts) > 1 {
 								allSetters := true
 								for _, arm := range unionParts {
 									armT := ""
@@ -3024,20 +2985,20 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 									}
 									c.checkScalarCompat(armT, elemType, sf, fo.Initializer)
 								}
-								var writeExpr *tsfgHirExpr
+								var writeExpr *schema.Expr
 								if allSetters {
-									writeExpr = &tsfgHirExpr{
+									writeExpr = &schema.Expr{
 										Kind: "method_call", Type: "void", Name: prop, OwnerType: recvType,
-										Receiver: recv, Args: []*tsfgHirExpr{tmpExpr}, Span: sp,
+										Receiver: recv, Args: []*schema.Expr{tmpExpr}, Span: sp,
 									}
 								} else {
 									fType, _ := c.resolveMemberField(recvType, prop)
-									writeExpr = &tsfgHirExpr{
+									writeExpr = &schema.Expr{
 										Kind: "prop_set", Type: fType, Op: "=", Name: prop, OwnerType: recvType,
 										FieldIndex: -1, Receiver: recv, Right: tmpExpr, Span: sp,
 									}
 								}
-								extraPrologue = append(extraPrologue, tsfgHirStmt{Kind: "expr", Expr: writeExpr, Span: sp})
+								extraPrologue = append(extraPrologue, schema.Stmt{Kind: "expr", Expr: writeExpr, Span: sp})
 								handledSetter = true
 							}
 						}
@@ -3052,21 +3013,21 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 				} else {
 					c.checkScalarCompat(lhs.Type, elemType, sf, fo.Initializer)
 				}
-				var assignExpr *tsfgHirExpr
+				var assignExpr *schema.Expr
 				if lhs.Kind == "prop_get" {
-					assignExpr = &tsfgHirExpr{
+					assignExpr = &schema.Expr{
 						Kind: "prop_set", Type: lhs.Type, Op: "=", Name: lhs.Name, OwnerType: lhs.OwnerType,
 						FieldIndex: lhs.FieldIndex, Receiver: lhs.Receiver, Right: tmpExpr, Span: sp,
 					}
 				} else if lhs.Kind == "elem_get" {
-					assignExpr = &tsfgHirExpr{
+					assignExpr = &schema.Expr{
 						Kind: "elem_set", Type: lhs.Type, Op: "=", Receiver: lhs.Receiver,
 						Args: append(lhs.Args, tmpExpr), Span: sp,
 					}
 				} else {
-					assignExpr = &tsfgHirExpr{Kind: "assign", Type: lhs.Type, Op: "=", Left: lhs, Right: tmpExpr, Span: sp}
+					assignExpr = &schema.Expr{Kind: "assign", Type: lhs.Type, Op: "=", Left: lhs, Right: tmpExpr, Span: sp}
 				}
-				extraPrologue = append(extraPrologue, tsfgHirStmt{Kind: "expr", Expr: assignExpr, Span: sp})
+				extraPrologue = append(extraPrologue, schema.Stmt{Kind: "expr", Expr: assignExpr, Span: sp})
 			}
 		}
 		body := append(extraPrologue, c.lowerStmt(fo.Statement, loopScope, "")...)
@@ -3076,7 +3037,7 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 			iterCaptured = iterBind.captured
 			iterEnvSlot = iterBind.envSlot
 		}
-		return []tsfgHirStmt{{
+		return []schema.Stmt{{
 			Kind: "for_of", Label: label, Name: varName, Type: elemType, Expr: iterExpr,
 			Captured: iterCaptured, EnvSlot: iterEnvSlot,
 			Body: body, FreshEnv: loopScope.loopEnv || c.loopFreshEnvs[stmt], Span: sp,
@@ -3084,10 +3045,10 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 	case ast.KindSwitchStatement:
 		sw := stmt.AsSwitchStatement()
 		disc := c.lowerExpr(sw.Expression, "", scope)
-		var cases []tsfgHirSwitchCase
+		var cases []schema.SwitchCase
 		if sw.CaseBlock != nil {
 			for _, cl := range sw.CaseBlock.AsCaseBlock().Clauses.Nodes {
-				var testExpr *tsfgHirExpr
+				var testExpr *schema.Expr
 				var clStmts []*ast.Node
 				if cl.Kind == ast.KindCaseClause {
 					cc := cl.AsCaseOrDefaultClause()
@@ -3100,26 +3061,26 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 				}
 				caseScope := newHirScope(scope, fb, false)
 				cBody := c.lowerBlockStmts(clStmts, caseScope)
-				cases = append(cases, tsfgHirSwitchCase{Test: testExpr, Body: cBody, Span: nodeHirSpan(sf, cl)})
+				cases = append(cases, schema.SwitchCase{Test: testExpr, Body: cBody, Span: schema.NodeSpan(sf, cl)})
 			}
 		}
-		return []tsfgHirStmt{{Kind: "switch", Label: label, Expr: disc, Cases: cases, Span: sp}}
+		return []schema.Stmt{{Kind: "switch", Label: label, Expr: disc, Cases: cases, Span: sp}}
 	case ast.KindBreakStatement:
 		lbl := ""
 		if bs := stmt.AsBreakStatement(); bs.Label != nil {
 			lbl = bs.Label.Text()
 		}
-		return []tsfgHirStmt{{Kind: "break", Label: lbl, Span: sp}}
+		return []schema.Stmt{{Kind: "break", Label: lbl, Span: sp}}
 	case ast.KindContinueStatement:
 		lbl := ""
 		if cs := stmt.AsContinueStatement(); cs.Label != nil {
 			lbl = cs.Label.Text()
 		}
-		return []tsfgHirStmt{{Kind: "continue", Label: lbl, Span: sp}}
+		return []schema.Stmt{{Kind: "continue", Label: lbl, Span: sp}}
 	case ast.KindThrowStatement:
 		fb.effects["throw"] = true
 		ex := c.lowerExpr(stmt.AsThrowStatement().Expression, "", scope)
-		return []tsfgHirStmt{{Kind: "throw", Expr: ex, Span: sp}}
+		return []schema.Stmt{{Kind: "throw", Expr: ex, Span: sp}}
 	case ast.KindTryStatement:
 		fb.effects["try_stmt"] = true
 		ts := stmt.AsTryStatement()
@@ -3128,11 +3089,11 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 		var catchVar, catchType string
 		var catchCaptured bool
 		var catchEnvSlot int
-		var catchBody []tsfgHirStmt
+		var catchBody []schema.Stmt
 		if ts.CatchClause != nil {
 			cc := ts.CatchClause.AsCatchClause()
 			catchScope := newHirScope(scope, fb, false)
-			var catchPrologue []tsfgHirStmt
+			var catchPrologue []schema.Stmt
 			if cc.VariableDeclaration != nil {
 				vd := cc.VariableDeclaration.AsVariableDeclaration()
 				catchType = "unknown" // Preserve runtime unknown tag -- NEVER fold to f64!
@@ -3148,18 +3109,18 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 				} else if vd.Name() != nil {
 					catchVar = fb.freshTemp("catch")
 					catchScope.declare(nil, catchVar, catchType, false)
-					srcExpr := &tsfgHirExpr{Kind: "local", Type: catchType, Name: catchVar, Span: nodeHirSpan(sf, cc.VariableDeclaration)}
+					srcExpr := &schema.Expr{Kind: "local", Type: catchType, Name: catchVar, Span: schema.NodeSpan(sf, cc.VariableDeclaration)}
 					catchPrologue = c.lowerDestructuring(vd.Name(), srcExpr, catchType, true, catchScope, sf)
 				}
 			}
 			catchBody = append(catchPrologue, c.lowerBlockStmts(cc.Block.AsBlock().Statements.Nodes, catchScope)...)
 		}
-		var finBody []tsfgHirStmt
+		var finBody []schema.Stmt
 		if ts.FinallyBlock != nil {
 			finScope := newHirScope(scope, fb, false)
 			finBody = c.lowerBlockStmts(ts.FinallyBlock.AsBlock().Statements.Nodes, finScope)
 		}
-		return []tsfgHirStmt{{
+		return []schema.Stmt{{
 			Kind: "try", Body: tryBody, CatchVar: catchVar, CatchType: catchType,
 			HasCatch: ts.CatchClause != nil,
 			Captured: catchCaptured, EnvSlot: catchEnvSlot,
@@ -3175,7 +3136,7 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 		sym := c.resolveSymbol(c.check.GetSymbolAtLocation(fd.Name()))
 		clExpr := c.lowerClosureExpr(stmt, name, "", scope)
 		b := c.declareBinding(scope, sym, name, clExpr.Type, true)
-		return []tsfgHirStmt{{
+		return []schema.Stmt{{
 			Kind: "var", Name: name, Type: clExpr.Type, Mutable: true,
 			Captured: b.captured, EnvSlot: b.envSlot, Expr: clExpr, Span: sp,
 		}}
@@ -3194,14 +3155,14 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 	}
 }
 
-func (c *hirCompiler) lowerVarDeclList(listNode *ast.Node, scope *hirScope) []tsfgHirStmt {
+func (c *hirCompiler) lowerVarDeclList(listNode *ast.Node, scope *hirScope) []schema.Stmt {
 	vdl := listNode.AsVariableDeclarationList()
 	isMut := listNode.Flags&ast.NodeFlagsConst == 0
 	sf := scope.fn.file
-	var out []tsfgHirStmt
+	var out []schema.Stmt
 	for _, d := range vdl.Declarations.Nodes {
 		vd := d.AsVariableDeclaration()
-		sp := nodeHirSpan(sf, d)
+		sp := schema.NodeSpan(sf, d)
 		if vd.Name() == nil {
 			continue
 		}
@@ -3212,7 +3173,7 @@ func (c *hirCompiler) lowerVarDeclList(listNode *ast.Node, scope *hirScope) []ts
 			name := vd.Name().Text()
 			sym := c.resolveSymbol(c.check.GetSymbolAtLocation(vd.Name()))
 			var varType string
-			var initExpr *tsfgHirExpr
+			var initExpr *schema.Expr
 			if vd.Type != nil {
 				varType = c.resolveTypeNode(vd.Type, scope.fn.typeSubst, 0)
 			}
@@ -3237,7 +3198,7 @@ func (c *hirCompiler) lowerVarDeclList(listNode *ast.Node, scope *hirScope) []ts
 			if !isMut && vd.Type != nil && initExpr != nil && initExpr.Type != "" && initExpr.Type != "unknown" && initExpr.Type != "never" {
 				b.narrowed = c.narrowUnionByConstInit(varType, initExpr.Type)
 			}
-			out = append(out, tsfgHirStmt{
+			out = append(out, schema.Stmt{
 				Kind: "var", Name: name, Type: varType, Mutable: isMut,
 				Captured: b.captured, EnvSlot: b.envSlot, Expr: initExpr, Span: sp,
 			})
@@ -3247,14 +3208,14 @@ func (c *hirCompiler) lowerVarDeclList(listNode *ast.Node, scope *hirScope) []ts
 			if vd.Type != nil {
 				declType = c.resolveTypeNode(vd.Type, scope.fn.typeSubst, 0)
 			}
-			var initExpr *tsfgHirExpr
+			var initExpr *schema.Expr
 			if vd.Initializer != nil {
 				initExpr = c.lowerExpr(vd.Initializer, declType, scope)
 				if declType != "" {
 					c.checkScalarCompat(declType, initExpr.Type, sf, vd.Initializer)
 				}
 			} else {
-				initExpr = &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp}
+				initExpr = &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 			}
 			srcType := initExpr.Type
 			if declType != "" {
@@ -3262,36 +3223,36 @@ func (c *hirCompiler) lowerVarDeclList(listNode *ast.Node, scope *hirScope) []ts
 			}
 			tmpName := scope.fn.freshTemp("destr")
 			scope.declare(nil, tmpName, srcType, false)
-			out = append(out, tsfgHirStmt{Kind: "var", Name: tmpName, Type: srcType, Expr: initExpr, Span: sp})
-			tmpRef := &tsfgHirExpr{Kind: "local", Type: srcType, Name: tmpName, Span: sp}
+			out = append(out, schema.Stmt{Kind: "var", Name: tmpName, Type: srcType, Expr: initExpr, Span: sp})
+			tmpRef := &schema.Expr{Kind: "local", Type: srcType, Name: tmpName, Span: sp}
 			out = append(out, c.lowerDestructuring(vd.Name(), tmpRef, srcType, isMut, scope, sf)...)
 		}
 	}
 	return out
 }
 
-func (c *hirCompiler) lowerDestructuring(pat *ast.Node, src *tsfgHirExpr, srcType string, isMut bool, scope *hirScope, sf *ast.SourceFile) []tsfgHirStmt {
+func (c *hirCompiler) lowerDestructuring(pat *ast.Node, src *schema.Expr, srcType string, isMut bool, scope *hirScope, sf *ast.SourceFile) []schema.Stmt {
 	return c.lowerDestructuringCore(pat, src, srcType, isMut, scope, sf, nil)
 }
 
-func (c *hirCompiler) lowerDestructuringCore(pat *ast.Node, src *tsfgHirExpr, srcType string, isMut bool, scope *hirScope, sf *ast.SourceFile, targetMod *tsfgHirModule) []tsfgHirStmt {
-	var out []tsfgHirStmt
-	sp := nodeHirSpan(sf, pat)
-	bindDestrLeaf := func(identNode *ast.Node, valExpr *tsfgHirExpr, elNode *ast.Node) {
+func (c *hirCompiler) lowerDestructuringCore(pat *ast.Node, src *schema.Expr, srcType string, isMut bool, scope *hirScope, sf *ast.SourceFile, targetMod *schema.Module) []schema.Stmt {
+	var out []schema.Stmt
+	sp := schema.NodeSpan(sf, pat)
+	bindDestrLeaf := func(identNode *ast.Node, valExpr *schema.Expr, elNode *ast.Node) {
 		vname := identNode.Text()
 		sym := c.resolveSymbol(c.check.GetSymbolAtLocation(identNode))
-		elSp := nodeHirSpan(sf, elNode)
+		elSp := schema.NodeSpan(sf, elNode)
 		if targetMod != nil && sym != nil {
 			if g, ok := c.globalDecls[sym]; ok {
 				if valExpr.Type != "" && valExpr.Type != "unknown" {
 					g.Type = valExpr.Type
 				}
 				targetMod.GlobalIDs = append(targetMod.GlobalIDs, g.ID)
-				out = append(out, tsfgHirStmt{
+				out = append(out, schema.Stmt{
 					Kind: "expr",
-					Expr: &tsfgHirExpr{
+					Expr: &schema.Expr{
 						Kind: "assign", Type: g.Type, Op: "=",
-						Left:  &tsfgHirExpr{Kind: "global", Type: g.Type, Name: g.Name, Target: g.ID, Span: elSp},
+						Left:  &schema.Expr{Kind: "global", Type: g.Type, Name: g.Name, Target: g.ID, Span: elSp},
 						Right: valExpr, Span: elSp,
 					},
 					Span: elSp,
@@ -3300,7 +3261,7 @@ func (c *hirCompiler) lowerDestructuringCore(pat *ast.Node, src *tsfgHirExpr, sr
 			}
 		}
 		b := c.declareBinding(scope, sym, vname, valExpr.Type, isMut)
-		out = append(out, tsfgHirStmt{Kind: "var", Name: vname, Type: valExpr.Type, Mutable: isMut, Captured: b.captured, EnvSlot: b.envSlot, Expr: valExpr, Span: elSp})
+		out = append(out, schema.Stmt{Kind: "var", Name: vname, Type: valExpr.Type, Mutable: isMut, Captured: b.captured, EnvSlot: b.envSlot, Expr: valExpr, Span: elSp})
 	}
 	switch pat.Kind {
 	case ast.KindArrayBindingPattern:
@@ -3317,12 +3278,12 @@ func (c *hirCompiler) lowerDestructuringCore(pat *ast.Node, src *tsfgHirExpr, sr
 				continue
 			}
 			if be.DotDotDotToken != nil {
-				elSp := nodeHirSpan(sf, el)
+				elSp := schema.NodeSpan(sf, el)
 				restT := resolveArrayRestSliceType(srcType, i)
 				scope.fn.effects["alloc"] = true
-				sliceExpr := &tsfgHirExpr{
+				sliceExpr := &schema.Expr{
 					Kind: "arr_op", Op: "slice", Type: restT, Receiver: src,
-					Args: []*tsfgHirExpr{{Kind: "int_lit", Type: "i32", IntVal: strconv.Itoa(i), Span: elSp}},
+					Args: []*schema.Expr{{Kind: "int_lit", Type: "i32", IntVal: strconv.Itoa(i), Span: elSp}},
 					Span: elSp,
 				}
 				if be.Name().Kind == ast.KindIdentifier {
@@ -3330,23 +3291,23 @@ func (c *hirCompiler) lowerDestructuringCore(pat *ast.Node, src *tsfgHirExpr, sr
 				} else {
 					tmp := scope.fn.freshTemp("destr_rest")
 					scope.declare(nil, tmp, sliceExpr.Type, false)
-					out = append(out, tsfgHirStmt{Kind: "var", Name: tmp, Type: sliceExpr.Type, Expr: sliceExpr, Span: elSp})
-					out = append(out, c.lowerDestructuringCore(be.Name(), &tsfgHirExpr{Kind: "local", Type: sliceExpr.Type, Name: tmp, Span: sp}, sliceExpr.Type, isMut, scope, sf, targetMod)...)
+					out = append(out, schema.Stmt{Kind: "var", Name: tmp, Type: sliceExpr.Type, Expr: sliceExpr, Span: elSp})
+					out = append(out, c.lowerDestructuringCore(be.Name(), &schema.Expr{Kind: "local", Type: sliceExpr.Type, Name: tmp, Span: sp}, sliceExpr.Type, isMut, scope, sf, targetMod)...)
 				}
 				continue
 			}
 			elType := resolveIndexedSlotType(srcType, i)
-			idxExpr, elemType := c.lowerBoundedArrayDestrElem(src, srcType, i, elType, be.Initializer != nil, nodeHirSpan(sf, el))
+			idxExpr, elemType := c.lowerBoundedArrayDestrElem(src, srcType, i, elType, be.Initializer != nil, schema.NodeSpan(sf, el))
 			if be.Initializer != nil {
-				idxExpr = c.lowerDefaultOnUndefined(scope.fn, idxExpr, elemType, be.Initializer, scope, sf, nodeHirSpan(sf, el))
+				idxExpr = c.lowerDefaultOnUndefined(scope.fn, idxExpr, elemType, be.Initializer, scope, sf, schema.NodeSpan(sf, el))
 			}
 			if be.Name().Kind == ast.KindIdentifier {
 				bindDestrLeaf(be.Name(), idxExpr, el)
 			} else {
 				tmp := scope.fn.freshTemp("destr_el")
 				scope.declare(nil, tmp, idxExpr.Type, false)
-				out = append(out, tsfgHirStmt{Kind: "var", Name: tmp, Type: idxExpr.Type, Expr: idxExpr, Span: nodeHirSpan(sf, el)})
-				out = append(out, c.lowerDestructuringCore(be.Name(), &tsfgHirExpr{Kind: "local", Type: idxExpr.Type, Name: tmp, Span: sp}, idxExpr.Type, isMut, scope, sf, targetMod)...)
+				out = append(out, schema.Stmt{Kind: "var", Name: tmp, Type: idxExpr.Type, Expr: idxExpr, Span: schema.NodeSpan(sf, el)})
+				out = append(out, c.lowerDestructuringCore(be.Name(), &schema.Expr{Kind: "local", Type: idxExpr.Type, Name: tmp, Span: sp}, idxExpr.Type, isMut, scope, sf, targetMod)...)
 			}
 		}
 	case ast.KindObjectBindingPattern:
@@ -3366,7 +3327,7 @@ func (c *hirCompiler) lowerDestructuringCore(pat *ast.Node, src *tsfgHirExpr, sr
 			}
 			propName := ""
 			if be.PropertyName != nil {
-				if pn, ok := safePropNameText(be.PropertyName); ok {
+				if pn, ok := schema.SafePropNameText(be.PropertyName); ok {
 					propName = pn
 				}
 			} else if be.Name().Kind == ast.KindIdentifier {
@@ -3385,15 +3346,15 @@ func (c *hirCompiler) lowerDestructuringCore(pat *ast.Node, src *tsfgHirExpr, sr
 				}
 			}
 			if be.Initializer != nil {
-				getExpr = c.lowerDefaultOnUndefined(scope.fn, getExpr, fType, be.Initializer, scope, sf, nodeHirSpan(sf, el))
+				getExpr = c.lowerDefaultOnUndefined(scope.fn, getExpr, fType, be.Initializer, scope, sf, schema.NodeSpan(sf, el))
 			}
 			if be.Name().Kind == ast.KindIdentifier {
 				bindDestrLeaf(be.Name(), getExpr, el)
 			} else {
 				tmp := scope.fn.freshTemp("destr_prop")
 				scope.declare(nil, tmp, getExpr.Type, false)
-				out = append(out, tsfgHirStmt{Kind: "var", Name: tmp, Type: getExpr.Type, Expr: getExpr, Span: nodeHirSpan(sf, el)})
-				out = append(out, c.lowerDestructuringCore(be.Name(), &tsfgHirExpr{Kind: "local", Type: getExpr.Type, Name: tmp, Span: sp}, getExpr.Type, isMut, scope, sf, targetMod)...)
+				out = append(out, schema.Stmt{Kind: "var", Name: tmp, Type: getExpr.Type, Expr: getExpr, Span: schema.NodeSpan(sf, el)})
+				out = append(out, c.lowerDestructuringCore(be.Name(), &schema.Expr{Kind: "local", Type: getExpr.Type, Name: tmp, Span: sp}, getExpr.Type, isMut, scope, sf, targetMod)...)
 			}
 		}
 	}
@@ -3402,18 +3363,18 @@ func (c *hirCompiler) lowerDestructuringCore(pat *ast.Node, src *tsfgHirExpr, sr
 
 
 func resolveArrayRestSliceType(srcType string, startIdx int) string {
-	clean := removeNullishUnion(srcType)
-	if tup := parseTupleTypes(clean); len(tup) > 0 {
+	clean := types.RemoveNullishUnion(srcType)
+	if tup := types.ParseTupleTypes(clean); len(tup) > 0 {
 		if startIdx >= len(tup) {
 			return "Array<never>"
 		}
 		return "[" + strings.Join(tup[startIdx:], ",") + "]"
 	}
-	if elems := extractIndexableElems(clean); len(elems) > 0 {
+	if elems := types.ExtractIndexableElems(clean); len(elems) > 0 {
 		if len(elems) == 1 {
 			return "Array<" + elems[0] + ">"
 		}
-		return "Array<" + canonicalUnion(elems) + ">"
+		return "Array<" + types.CanonicalUnion(elems) + ">"
 	}
 	if clean == "string" {
 		return "Array<string>"
@@ -3421,41 +3382,41 @@ func resolveArrayRestSliceType(srcType string, startIdx int) string {
 	return "Array<unknown>"
 }
 
-func (c *hirCompiler) lowerBoundedArrayDestrElem(src *tsfgHirExpr, srcType string, i int, elType string, hasDefault bool, elSp tsfgHirSpan) (*tsfgHirExpr, string) {
-	elemExpr := &tsfgHirExpr{
+func (c *hirCompiler) lowerBoundedArrayDestrElem(src *schema.Expr, srcType string, i int, elType string, hasDefault bool, elSp schema.Span) (*schema.Expr, string) {
+	elemExpr := &schema.Expr{
 		Kind: "elem_get", Type: elType, Receiver: src,
-		Args: []*tsfgHirExpr{{Kind: "int_lit", Type: "i32", IntVal: strconv.Itoa(i), Span: elSp}},
+		Args: []*schema.Expr{{Kind: "int_lit", Type: "i32", IntVal: strconv.Itoa(i), Span: elSp}},
 		Span: elSp,
 	}
 	if !hasDefault {
 		return elemExpr, elType
 	}
-	cleanSrc := removeNullishUnion(srcType)
+	cleanSrc := types.RemoveNullishUnion(srcType)
 	allIdx, allStr := allArmsIndexableLength(cleanSrc)
-	var lenExpr *tsfgHirExpr
-	var idxCmp *tsfgHirExpr
+	var lenExpr *schema.Expr
+	var idxCmp *schema.Expr
 	if allIdx {
-		lenExpr = &tsfgHirExpr{Kind: "arr_op", Op: "length", Type: "u32", Receiver: src, Span: elSp}
-		idxCmp = &tsfgHirExpr{Kind: "int_lit", Type: "u32", IntVal: strconv.Itoa(i), Span: elSp}
+		lenExpr = &schema.Expr{Kind: "arr_op", Op: "length", Type: "u32", Receiver: src, Span: elSp}
+		idxCmp = &schema.Expr{Kind: "int_lit", Type: "u32", IntVal: strconv.Itoa(i), Span: elSp}
 	} else if allStr {
-		lenExpr = &tsfgHirExpr{Kind: "str_op", Op: "length", Type: "i32", Receiver: src, Span: elSp}
-		idxCmp = &tsfgHirExpr{Kind: "int_lit", Type: "i32", IntVal: strconv.Itoa(i), Span: elSp}
+		lenExpr = &schema.Expr{Kind: "str_op", Op: "length", Type: "i32", Receiver: src, Span: elSp}
+		idxCmp = &schema.Expr{Kind: "int_lit", Type: "i32", IntVal: strconv.Itoa(i), Span: elSp}
 	}
 	if lenExpr == nil {
 		return elemExpr, elType
 	}
-	guardedType := addUndefinedUnion(elType)
-	return &tsfgHirExpr{
+	guardedType := types.AddUndefinedUnion(elType)
+	return &schema.Expr{
 		Kind: "ternary",
 		Type: guardedType,
-		Cond: &tsfgHirExpr{Kind: "binary", Op: "<", Type: "bool", Left: idxCmp, Right: lenExpr, Span: elSp},
+		Cond: &schema.Expr{Kind: "binary", Op: "<", Type: "bool", Left: idxCmp, Right: lenExpr, Span: elSp},
 		Then: elemExpr,
-		Else: &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: elSp},
+		Else: &schema.Expr{Kind: "undef", Type: "undefined", Span: elSp},
 		Span: elSp,
 	}, guardedType
 }
 
-func (c *hirCompiler) lowerDefaultOnUndefined(fb *hirFnBuild, rawExpr *tsfgHirExpr, elType string, initNode *ast.Node, scope *hirScope, sf *ast.SourceFile, sp tsfgHirSpan) *tsfgHirExpr {
+func (c *hirCompiler) lowerDefaultOnUndefined(fb *hirFnBuild, rawExpr *schema.Expr, elType string, initNode *ast.Node, scope *hirScope, sf *ast.SourceFile, sp schema.Span) *schema.Expr {
 	resType := removeUndefinedUnion(elType)
 	defTarget := resType
 	if defTarget == "never" || defTarget == "unknown" || defTarget == "" {
@@ -3473,25 +3434,25 @@ func (c *hirCompiler) lowerDefaultOnUndefined(fb *hirFnBuild, rawExpr *tsfgHirEx
 		rawType = rawExpr.Type
 	}
 	tmpName := fb.allocTemp("ddef", rawType, sp)
-	tmpRef := &tsfgHirExpr{Kind: "local", Type: rawType, Name: tmpName, Span: sp}
+	tmpRef := &schema.Expr{Kind: "local", Type: rawType, Name: tmpName, Span: sp}
 	elseExpr := tmpRef
 	if rawType != resType {
-		elseExpr = &tsfgHirExpr{Kind: "cast", Type: resType, Left: tmpRef, Span: sp}
+		elseExpr = &schema.Expr{Kind: "cast", Type: resType, Left: tmpRef, Span: sp}
 	}
-	return &tsfgHirExpr{
+	return &schema.Expr{
 		Kind: "seq",
 		Type: resType,
-		Args: []*tsfgHirExpr{
+		Args: []*schema.Expr{
 			{Kind: "assign", Type: rawType, Op: "=", Left: tmpRef, Right: rawExpr, Span: sp},
 			{
 				Kind: "ternary",
 				Type: resType,
-				Cond: &tsfgHirExpr{
+				Cond: &schema.Expr{
 					Kind:  "binary",
 					Type:  "bool",
 					Op:    "===",
 					Left:  tmpRef,
-					Right: &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp},
+					Right: &schema.Expr{Kind: "undef", Type: "undefined", Span: sp},
 					Span:  sp,
 				},
 				Then: defVal,
@@ -3559,18 +3520,18 @@ func (c *hirCompiler) finishFnBuild(fb *hirFnBuild) {
 		}
 	}
 	if !fb.effects["managed_ref"] {
-		scanExpr := func(e *tsfgHirExpr) {
+		scanExpr := func(e *schema.Expr) {
 			if e == nil || fb.effects["managed_ref"] {
 				return
 			}
-			walkHirExpr(e, func(sub *tsfgHirExpr) {
+			schema.WalkExpr(e, func(sub *schema.Expr) {
 				if !fb.effects["managed_ref"] && c.isManagedRefType(sub.Type) {
 					fb.effects["managed_ref"] = true
 				}
 			})
 		}
-		var scanStmts func(stmts []tsfgHirStmt)
-		scanStmts = func(stmts []tsfgHirStmt) {
+		var scanStmts func(stmts []schema.Stmt)
+		scanStmts = func(stmts []schema.Stmt) {
 			for i := range stmts {
 				if fb.effects["managed_ref"] {
 					return
@@ -3590,7 +3551,7 @@ func (c *hirCompiler) finishFnBuild(fb *hirFnBuild) {
 				scanExpr(st.Cond)
 				scanExpr(st.Update)
 				if st.Init != nil {
-					scanStmts([]tsfgHirStmt{*st.Init})
+					scanStmts([]schema.Stmt{*st.Init})
 				}
 				scanStmts(st.Body)
 				scanStmts(st.Then)
@@ -3650,7 +3611,7 @@ func (c *hirCompiler) populateInterfaceImplementors() {
 
 type tsfgFieldClosureIndex struct {
 	c                       *hirCompiler
-	subclasses              map[string][]*tsfgHirTypeDecl
+	subclasses              map[string][]*schema.TypeDecl
 	implToSupertypes        map[string][]string
 	fieldClosureTargets     map[string]map[string]bool
 	fieldClosureDynamic     map[string]bool
@@ -3665,11 +3626,11 @@ type tsfgFieldClosureIndex struct {
 	globalContainerThisDyn  map[string]bool
 	localContainerClosures  map[string]map[string]map[string]bool
 	localContainerDynamic   map[string]map[string]bool
-	resolveFnVal            func(fnID string, e *tsfgHirExpr, depth int) ([]string, bool)
-	extractContClosures     func(fnID string, e *tsfgHirExpr, depth int) ([]string, bool)
+	resolveFnVal            func(fnID string, e *schema.Expr, depth int) ([]string, bool)
+	extractContClosures     func(fnID string, e *schema.Expr, depth int) ([]string, bool)
 }
 
-func (idx *tsfgFieldClosureIndex) collectContainerClosuresForReadonly(ownerTD *tsfgHirTypeDecl, fieldName string) ([]string, bool) {
+func (idx *tsfgFieldClosureIndex) collectContainerClosuresForReadonly(ownerTD *schema.TypeDecl, fieldName string) ([]string, bool) {
 	if idx == nil || ownerTD == nil || fieldName == "" {
 		return nil, false
 	}
@@ -3705,7 +3666,7 @@ func (idx *tsfgFieldClosureIndex) collectContainerClosuresForReadonly(ownerTD *t
 			break
 		}
 	}
-	var subs []*tsfgHirTypeDecl
+	var subs []*schema.TypeDecl
 	idx.collectSubtree(ownerTD.ID, &subs)
 	for _, sub := range subs {
 		addFrom(sub.ID)
@@ -3714,7 +3675,7 @@ func (idx *tsfgFieldClosureIndex) collectContainerClosuresForReadonly(ownerTD *t
 	return targets, isDyn
 }
 
-func (idx *tsfgFieldClosureIndex) collectSubtree(baseID string, out *[]*tsfgHirTypeDecl) {
+func (idx *tsfgFieldClosureIndex) collectSubtree(baseID string, out *[]*schema.TypeDecl) {
 	seen := map[string]bool{baseID: true}
 	var walk func(id string)
 	walk = func(id string) {
@@ -3730,7 +3691,7 @@ func (idx *tsfgFieldClosureIndex) collectSubtree(baseID string, out *[]*tsfgHirT
 	walk(baseID)
 }
 
-func (idx *tsfgFieldClosureIndex) collectTargets(ownerTD *tsfgHirTypeDecl, fieldName string, includeOutsideCtorMutation bool) ([]string, bool) {
+func (idx *tsfgFieldClosureIndex) collectTargets(ownerTD *schema.TypeDecl, fieldName string, includeOutsideCtorMutation bool) ([]string, bool) {
 	if idx == nil || ownerTD == nil || fieldName == "" {
 		return nil, false
 	}
@@ -3766,7 +3727,7 @@ func (idx *tsfgFieldClosureIndex) collectTargets(ownerTD *tsfgHirTypeDecl, field
 			break
 		}
 	}
-	var subs []*tsfgHirTypeDecl
+	var subs []*schema.TypeDecl
 	idx.collectSubtree(ownerTD.ID, &subs)
 	for _, sub := range subs {
 		addFrom(sub.ID)
@@ -3775,16 +3736,16 @@ func (idx *tsfgFieldClosureIndex) collectTargets(ownerTD *tsfgHirTypeDecl, field
 	return targets, isDyn
 }
 
-func (idx *tsfgFieldClosureIndex) collectForBridge(ownerTD *tsfgHirTypeDecl, fieldName string) ([]string, bool) {
+func (idx *tsfgFieldClosureIndex) collectForBridge(ownerTD *schema.TypeDecl, fieldName string) ([]string, bool) {
 	return idx.collectTargets(ownerTD, fieldName, true)
 }
 
-func (idx *tsfgFieldClosureIndex) collectForReadonly(ownerTD *tsfgHirTypeDecl, fieldName string) ([]string, bool) {
+func (idx *tsfgFieldClosureIndex) collectForReadonly(ownerTD *schema.TypeDecl, fieldName string) ([]string, bool) {
 	return idx.collectTargets(ownerTD, fieldName, false)
 }
 
 func (c *hirCompiler) buildFieldClosureIndex() *tsfgFieldClosureIndex {
-	subclasses := map[string][]*tsfgHirTypeDecl{}
+	subclasses := map[string][]*schema.TypeDecl{}
 	for _, td := range c.types {
 		if td.BaseClass != "" {
 			subclasses[td.BaseClass] = append(subclasses[td.BaseClass], td)
@@ -3801,7 +3762,7 @@ func (c *hirCompiler) buildFieldClosureIndex() *tsfgFieldClosureIndex {
 	}
 	closureParent := map[string]string{}
 	for _, hf := range c.functions {
-		walkHirStmts(hf.Body, nil, func(e *tsfgHirExpr) {
+		schema.WalkStmts(hf.Body, nil, func(e *schema.Expr) {
 			if e.Kind == "closure" && e.Target != "" {
 				closureParent[e.Target] = hf.ID
 			}
@@ -3812,7 +3773,7 @@ func (c *hirCompiler) buildFieldClosureIndex() *tsfgFieldClosureIndex {
 		return ownerID
 	}
 	isCallableOrUnknown := func(ty string) bool {
-		rm := removeNullishUnion(ty)
+		rm := types.RemoveNullishUnion(ty)
 		if rm == "" || rm == "null" || rm == "undefined" || rm == "void" || rm == "never" {
 			return false
 		}
@@ -3902,7 +3863,7 @@ func (c *hirCompiler) buildFieldClosureIndex() *tsfgFieldClosureIndex {
 			return nil
 		}
 		var out []string
-		for _, rawArm := range splitUnionTopLevel(removeNullishUnion(ownerType)) {
+		for _, rawArm := range types.SplitUnionTopLevel(types.RemoveNullishUnion(ownerType)) {
 			arm := rawArm
 			if base := c.readonlyViewBase[arm]; base != "" {
 				arm = base
@@ -3915,8 +3876,8 @@ func (c *hirCompiler) buildFieldClosureIndex() *tsfgFieldClosureIndex {
 	}
 
 	seedFieldClosuresMode := false
-	var resolveFnVal func(fnID string, e *tsfgHirExpr, depth int) ([]string, bool)
-	resolveFnVal = func(fnID string, e *tsfgHirExpr, depth int) ([]string, bool) {
+	var resolveFnVal func(fnID string, e *schema.Expr, depth int) ([]string, bool)
+	resolveFnVal = func(fnID string, e *schema.Expr, depth int) ([]string, bool) {
 		if e == nil || depth > 12 {
 			return nil, false
 		}
@@ -4019,7 +3980,7 @@ func (c *hirCompiler) buildFieldClosureIndex() *tsfgFieldClosureIndex {
 		}
 	}
 
-	recordDirectFieldTargets := func(fnID, ownerType, fieldName string, rhs *tsfgHirExpr, inCtor bool) bool {
+	recordDirectFieldTargets := func(fnID, ownerType, fieldName string, rhs *schema.Expr, inCtor bool) bool {
 		if ownerType == "" || fieldName == "" || rhs == nil {
 			return false
 		}
@@ -4064,7 +4025,7 @@ func (c *hirCompiler) buildFieldClosureIndex() *tsfgFieldClosureIndex {
 						globalClosureDynamic[g.ID] = true
 						changed = true
 					}
-					walkHirExpr(g.InitExpr, func(e *tsfgHirExpr) {
+					schema.WalkExpr(g.InitExpr, func(e *schema.Expr) {
 						if e.Kind == "prop_set" && e.Name != "" && e.Right != nil {
 							ownerType := e.OwnerType
 							if ownerType == "" && e.Receiver != nil {
@@ -4085,7 +4046,7 @@ func (c *hirCompiler) buildFieldClosureIndex() *tsfgFieldClosureIndex {
 			}
 			for _, hf := range c.functions {
 				inCtor := hf.Kind == "constructor"
-				walkHirStmts(hf.Body, func(st *tsfgHirStmt) {
+				schema.WalkStmts(hf.Body, func(st *schema.Stmt) {
 					if st.Kind == "var" && st.Name != "" && st.Expr != nil {
 						tgts, isDyn := resolveFnVal(hf.ID, st.Expr, 0)
 						if addFnTargets(fnValTargetsByFn, hf.ID, st.Name, tgts) {
@@ -4095,7 +4056,7 @@ func (c *hirCompiler) buildFieldClosureIndex() *tsfgFieldClosureIndex {
 							changed = true
 						}
 					}
-				}, func(e *tsfgHirExpr) {
+				}, func(e *schema.Expr) {
 					switch e.Kind {
 					case "assign":
 						if e.Left != nil && e.Right != nil {
@@ -4204,8 +4165,8 @@ func (c *hirCompiler) buildFieldClosureIndex() *tsfgFieldClosureIndex {
 		var out []string
 		seenFn := map[string]bool{}
 		visited := map[string]bool{}
-		var walkTD func(td *tsfgHirTypeDecl)
-		walkTD = func(td *tsfgHirTypeDecl) {
+		var walkTD func(td *schema.TypeDecl)
+		walkTD = func(td *schema.TypeDecl) {
 			if td == nil || visited[td.ID] {
 				return
 			}
@@ -4223,7 +4184,7 @@ func (c *hirCompiler) buildFieldClosureIndex() *tsfgFieldClosureIndex {
 				}
 			}
 		}
-		for _, rawArm := range splitUnionTopLevel(removeNullishUnion(ownerType)) {
+		for _, rawArm := range types.SplitUnionTopLevel(types.RemoveNullishUnion(ownerType)) {
 			arm := rawArm
 			if base := c.readonlyViewBase[arm]; base != "" {
 				arm = base
@@ -4233,8 +4194,8 @@ func (c *hirCompiler) buildFieldClosureIndex() *tsfgFieldClosureIndex {
 		return out
 	}
 
-	var extractContClosures func(fnID string, e *tsfgHirExpr, depth int) ([]string, bool)
-	extractContClosures = func(fnID string, e *tsfgHirExpr, depth int) ([]string, bool) {
+	var extractContClosures func(fnID string, e *schema.Expr, depth int) ([]string, bool)
+	extractContClosures = func(fnID string, e *schema.Expr, depth int) ([]string, bool) {
 		if e == nil || depth > 12 {
 			return nil, false
 		}
@@ -4389,7 +4350,7 @@ func (c *hirCompiler) buildFieldClosureIndex() *tsfgFieldClosureIndex {
 		return nil, false
 	}
 
-	recordFieldClosure := func(fnID, ownerType, fieldName string, rhs *tsfgHirExpr, inCtor bool) {
+	recordFieldClosure := func(fnID, ownerType, fieldName string, rhs *schema.Expr, inCtor bool) {
 		if ownerType == "" || fieldName == "" || rhs == nil {
 			return
 		}
@@ -4418,8 +4379,8 @@ func (c *hirCompiler) buildFieldClosureIndex() *tsfgFieldClosureIndex {
 		}
 	}
 
-	var storeIntoContRecv func(fnID string, recv *tsfgHirExpr, tgts []string, isDyn bool, fromMethodOrCtor bool, depth int) bool
-	storeIntoContRecv = func(fnID string, recv *tsfgHirExpr, tgts []string, isDyn bool, fromMethodOrCtor bool, depth int) bool {
+	var storeIntoContRecv func(fnID string, recv *schema.Expr, tgts []string, isDyn bool, fromMethodOrCtor bool, depth int) bool
+	storeIntoContRecv = func(fnID string, recv *schema.Expr, tgts []string, isDyn bool, fromMethodOrCtor bool, depth int) bool {
 		if recv == nil || (len(tgts) == 0 && !isDyn) || depth > 16 {
 			return false
 		}
@@ -4550,7 +4511,7 @@ func (c *hirCompiler) buildFieldClosureIndex() *tsfgFieldClosureIndex {
 		return changed
 	}
 
-	recordContStore := func(fnID string, recv *tsfgHirExpr, vals []*tsfgHirExpr, fromMethodOrCtor bool) bool {
+	recordContStore := func(fnID string, recv *schema.Expr, vals []*schema.Expr, fromMethodOrCtor bool) bool {
 		if recv == nil || len(vals) == 0 {
 			return false
 		}
@@ -4573,8 +4534,8 @@ func (c *hirCompiler) buildFieldClosureIndex() *tsfgFieldClosureIndex {
 
 	// Pre-record local aliases pointing to field containers (`const a = this.cbs`, `const a = this.mp.get("k")`, `const a = this.arr2d[0]`)
 	// and global containers (`const a = gArr`) across multi-hop local/env_var chains.
-	var recordContAlias func(dstFnID, varName, srcFnID string, rhs *tsfgHirExpr, depth int) bool
-	recordContAlias = func(dstFnID, varName, srcFnID string, rhs *tsfgHirExpr, depth int) bool {
+	var recordContAlias func(dstFnID, varName, srcFnID string, rhs *schema.Expr, depth int) bool
+	recordContAlias = func(dstFnID, varName, srcFnID string, rhs *schema.Expr, depth int) bool {
 		if dstFnID == "" || varName == "" || rhs == nil || depth > 16 {
 			return false
 		}
@@ -4663,13 +4624,13 @@ func (c *hirCompiler) buildFieldClosureIndex() *tsfgFieldClosureIndex {
 	for {
 		aliasChanged := false
 		for _, hf := range c.functions {
-			walkHirStmts(hf.Body, func(st *tsfgHirStmt) {
+			schema.WalkStmts(hf.Body, func(st *schema.Stmt) {
 				if st.Kind == "var" && st.Name != "" && st.Expr != nil {
 					if recordContAlias(hf.ID, st.Name, hf.ID, st.Expr, 0) {
 						aliasChanged = true
 					}
 				}
-			}, func(e *tsfgHirExpr) {
+			}, func(e *schema.Expr) {
 				if e.Kind == "assign" && e.Left != nil && e.Right != nil {
 					if e.Left.Kind == "local" {
 						if recordContAlias(hf.ID, e.Left.Name, hf.ID, e.Right, 0) {
@@ -4689,14 +4650,14 @@ func (c *hirCompiler) buildFieldClosureIndex() *tsfgFieldClosureIndex {
 	}
 
 	isMutableContainerType := func(ty string) bool {
-		for _, arm := range splitUnionTopLevel(removeNullishUnion(ty)) {
-			if _, ok := parseGenericTypeArg(arm, "Array"); ok {
+		for _, arm := range types.SplitUnionTopLevel(types.RemoveNullishUnion(ty)) {
+			if _, ok := types.ParseGenericArg(arm, "Array"); ok {
 				return true
 			}
-			if _, _, ok := parseTwoGenericTypeArgs(arm, "Map"); ok {
+			if _, _, ok := types.ParseTwoGenericArgs(arm, "Map"); ok {
 				return true
 			}
-			if _, ok := parseGenericTypeArg(arm, "Set"); ok {
+			if _, ok := types.ParseGenericArg(arm, "Set"); ok {
 				return true
 			}
 		}
@@ -4721,7 +4682,7 @@ func (c *hirCompiler) buildFieldClosureIndex() *tsfgFieldClosureIndex {
 		for _, hf := range c.functions {
 			fromMethodOrCtor := hf.OwnerClass != ""
 			inCtor := hf.Kind == "constructor"
-			walkHirStmts(hf.Body, func(st *tsfgHirStmt) {
+			schema.WalkStmts(hf.Body, func(st *schema.Stmt) {
 				if st.Kind == "var" && st.Name != "" && st.Expr != nil {
 					ct, cd := extractContClosures(hf.ID, st.Expr, 0)
 					if addFnTargets(localContainerClosures, hf.ID, st.Name, ct) {
@@ -4740,7 +4701,7 @@ func (c *hirCompiler) buildFieldClosureIndex() *tsfgFieldClosureIndex {
 						changed = true
 					}
 				}
-			}, func(e *tsfgHirExpr) {
+			}, func(e *schema.Expr) {
 				switch e.Kind {
 				case "assign":
 					if e.Left != nil && e.Right != nil {
@@ -4820,7 +4781,7 @@ func (c *hirCompiler) buildFieldClosureIndex() *tsfgFieldClosureIndex {
 					if rhs == nil && len(e.Args) > 0 {
 						rhs = e.Args[len(e.Args)-1]
 					}
-					if rhs != nil && recordContStore(hf.ID, e.Receiver, []*tsfgHirExpr{rhs}, fromMethodOrCtor) {
+					if rhs != nil && recordContStore(hf.ID, e.Receiver, []*schema.Expr{rhs}, fromMethodOrCtor) {
 						changed = true
 					}
 				case "call", "method_call", "super_method", "call_indirect", "opt_call", "new", "super_ctor":
@@ -4915,7 +4876,7 @@ func (c *hirCompiler) buildFieldClosureIndex() *tsfgFieldClosureIndex {
 		}
 		for _, g := range c.globals {
 			if g != nil && g.InitExpr != nil {
-				walkHirExpr(g.InitExpr, func(e *tsfgHirExpr) {
+				schema.WalkExpr(g.InitExpr, func(e *schema.Expr) {
 					if e.Kind == "prop_set" && e.Name != "" && e.Right != nil {
 						ownerType := e.OwnerType
 						if ownerType == "" && e.Receiver != nil {
@@ -4957,7 +4918,7 @@ func (c *hirCompiler) buildFieldClosureIndex() *tsfgFieldClosureIndex {
 	}
 }
 
-func (c *hirCompiler) finalizeProgram(rootPath string) *tsfgHirProgram {
+func (c *hirCompiler) finalizeProgram(rootPath string) *schema.Program {
 	// 1. Populate implementing concrete classes on every interface (enables full N-class polymorphic dispatch!)
 	for _, td := range c.types {
 		c.ensureTypePopulated(td)
@@ -4973,7 +4934,7 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *tsfgHirProgram {
 	collectSubtree := fieldIdx.collectSubtree
 	globalClosureTargets := fieldIdx.globalClosureTargets
 	collectClosureTargetsForTypeField := fieldIdx.collectForBridge
-	collectGetterReturnClosures := func(getterFn *tsfgHirFunction) []string {
+	collectGetterReturnClosures := func(getterFn *schema.Function) []string {
 		if getterFn == nil {
 			return nil
 		}
@@ -4985,8 +4946,8 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *tsfgHirProgram {
 				out = append(out, id)
 			}
 		}
-		localBindings := map[string][]*tsfgHirExpr{}
-		walkHirStmts(getterFn.Body, func(st *tsfgHirStmt) {
+		localBindings := map[string][]*schema.Expr{}
+		schema.WalkStmts(getterFn.Body, func(st *schema.Stmt) {
 			if st.Kind == "var" && st.Name != "" && st.Expr != nil {
 				localBindings[st.Name] = append(localBindings[st.Name], st.Expr)
 			}
@@ -4995,8 +4956,8 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *tsfgHirProgram {
 			}
 		}, nil)
 		visitedLocals := map[string]bool{}
-		var walkRetExpr func(e *tsfgHirExpr, depth int)
-		walkRetExpr = func(e *tsfgHirExpr, depth int) {
+		var walkRetExpr func(e *schema.Expr, depth int)
+		walkRetExpr = func(e *schema.Expr, depth int) {
 			if e == nil || depth > 12 {
 				return
 			}
@@ -5013,7 +4974,7 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *tsfgHirProgram {
 				}
 			case "prop_get", "opt_prop":
 				if e.OwnerType != "" && e.Name != "" {
-					for _, arm := range splitUnionTopLevel(e.OwnerType) {
+					for _, arm := range types.SplitUnionTopLevel(e.OwnerType) {
 						if td := c.typeByID[arm]; td != nil {
 							if td.Kind == "interface" || td.Kind == "struct_lit" {
 								for _, implID := range td.ImplementingID {
@@ -5050,7 +5011,7 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *tsfgHirProgram {
 			walkRetExpr(e.Left, depth+1)
 			walkRetExpr(e.Right, depth+1)
 		}
-		walkHirStmts(getterFn.Body, func(st *tsfgHirStmt) {
+		schema.WalkStmts(getterFn.Body, func(st *schema.Stmt) {
 			if st.Kind == "return" {
 				walkRetExpr(st.Expr, 0)
 			}
@@ -5075,7 +5036,7 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *tsfgHirProgram {
 				if !found || hasNonCallable || hasUnknown || len(arms) == 0 {
 					continue
 				}
-				pTypes, rType := arms[0].params, arms[0].ret
+				pTypes, rType := arms[0].Params, arms[0].Ret
 				if len(arms) > 1 {
 					if mp, mr := c.resolveMethodSlotSig(m); len(mp) > 0 || (mr != "" && mr != "unknown") {
 						pTypes, rType = mp, mr
@@ -5084,35 +5045,35 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *tsfgHirProgram {
 				isOptBridge := m.Optional && hasNullish
 				bridgeRet := rType
 				if isOptBridge && rType != "void" && rType != "" {
-					bridgeRet = addUndefinedUnion(rType)
+					bridgeRet = types.AddUndefinedUnion(rType)
 				}
 				bridgeID := fmt.Sprintf("method:%s:%s#%s$bridge", implTD.ModulePath, implTD.Name, m.Name)
 				if existing := c.fnByID[bridgeID]; existing == nil {
-					params := make([]tsfgHirParam, 0, 1+len(pTypes))
-					params = append(params, tsfgHirParam{Name: "this", Type: implTD.ID, Span: implTD.Span})
-					callArgs := make([]*tsfgHirExpr, 0, len(pTypes))
+					params := make([]schema.Param, 0, 1+len(pTypes))
+					params = append(params, schema.Param{Name: "this", Type: implTD.ID, Span: implTD.Span})
+					callArgs := make([]*schema.Expr, 0, len(pTypes))
 					for pi, pt := range pTypes {
 						pname := fmt.Sprintf("p%d", pi)
-						params = append(params, tsfgHirParam{Name: pname, Type: pt, Span: implTD.Span})
-						callArgs = append(callArgs, &tsfgHirExpr{Kind: "local", Type: pt, Name: pname, Span: implTD.Span})
+						params = append(params, schema.Param{Name: pname, Type: pt, Span: implTD.Span})
+						callArgs = append(callArgs, &schema.Expr{Kind: "local", Type: pt, Name: pname, Span: implTD.Span})
 					}
-					var calleeExpr *tsfgHirExpr
+					var calleeExpr *schema.Expr
 					var directCalls []string
 					var isDynamic bool
 					if fIdx >= 0 {
-						calleeExpr = &tsfgHirExpr{
+						calleeExpr = &schema.Expr{
 							Kind: "prop_get", Type: fType, Name: m.Name, OwnerType: implTD.ID, FieldIndex: fIdx,
-							Receiver: &tsfgHirExpr{Kind: "this", Type: implTD.ID, Span: implTD.Span}, Span: implTD.Span,
+							Receiver: &schema.Expr{Kind: "this", Type: implTD.ID, Span: implTD.Span}, Span: implTD.Span,
 						}
 						directCalls, isDynamic = collectClosureTargetsForTypeField(implTD, m.Name)
 						if len(arms) > 1 {
 							isDynamic = true
 						}
 					} else {
-						calleeExpr = &tsfgHirExpr{
+						calleeExpr = &schema.Expr{
 							Kind: "method_call", Type: fType, Name: m.Name, Target: getterSlot.FunctionID,
 							OwnerType: implTD.ID, VtableSlot: getterSlot.VtableSlot,
-							Receiver: &tsfgHirExpr{Kind: "this", Type: implTD.ID, Span: implTD.Span}, Span: implTD.Span,
+							Receiver: &schema.Expr{Kind: "this", Type: implTD.ID, Span: implTD.Span}, Span: implTD.Span,
 						}
 						isDynamic = true
 						seenDC := map[string]bool{}
@@ -5132,14 +5093,14 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *tsfgHirProgram {
 					if isOptBridge {
 						callKind = "opt_call"
 					}
-					callExpr := &tsfgHirExpr{
+					callExpr := &schema.Expr{
 						Kind: callKind, Type: bridgeRet, Receiver: calleeExpr, Args: callArgs, Optional: isOptBridge, Span: implTD.Span,
 					}
-					var body []tsfgHirStmt
+					var body []schema.Stmt
 					if bridgeRet == "void" || bridgeRet == "" {
-						body = []tsfgHirStmt{{Kind: "expr", Expr: callExpr, Span: implTD.Span}}
+						body = []schema.Stmt{{Kind: "expr", Expr: callExpr, Span: implTD.Span}}
 					} else {
-						body = []tsfgHirStmt{{Kind: "return", Expr: callExpr, Span: implTD.Span}}
+						body = []schema.Stmt{{Kind: "return", Expr: callExpr, Span: implTD.Span}}
 					}
 					effects := []string{"managed_ref"}
 					if isDynamic || len(directCalls) != 1 {
@@ -5151,7 +5112,7 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *tsfgHirProgram {
 						sigP[si] = sp.Type
 					}
 					sigKey := fmt.Sprintf("%s(%s)->%s", implTD.Name+"#"+m.Name, strings.Join(sigP, ","), bridgeRet)
-					bridgeFn := &tsfgHirFunction{
+					bridgeFn := &schema.Function{
 						ID:                bridgeID,
 						Name:              implTD.Name + "#" + m.Name,
 						Kind:              "method",
@@ -5170,7 +5131,7 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *tsfgHirProgram {
 					c.fnByID[bridgeID] = bridgeFn
 					c.functions = append(c.functions, bridgeFn)
 				}
-				implTD.Methods = append(implTD.Methods, tsfgHirMethodSlot{
+				implTD.Methods = append(implTD.Methods, schema.MethodSlot{
 					Name:       m.Name,
 					FunctionID: bridgeID,
 					Kind:       "method",
@@ -5191,8 +5152,8 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *tsfgHirProgram {
 		for _, dc := range hf.DirectCalls {
 			callSet[dc] = true
 		}
-		var walkExpr func(e *tsfgHirExpr)
-		walkExpr = func(e *tsfgHirExpr) {
+		var walkExpr func(e *schema.Expr)
+		walkExpr = func(e *schema.Expr) {
 			if e == nil {
 				return
 			}
@@ -5206,7 +5167,7 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *tsfgHirProgram {
 						callSet[tgt] = true
 					}
 				} else if (e.Receiver.Kind == "prop_get" || e.Receiver.Kind == "opt_prop") && e.Receiver.OwnerType != "" && e.Receiver.Name != "" {
-					for _, arm := range splitUnionTopLevel(e.Receiver.OwnerType) {
+					for _, arm := range types.SplitUnionTopLevel(e.Receiver.OwnerType) {
 						td := c.typeByID[arm]
 						if td == nil {
 							continue
@@ -5232,7 +5193,7 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *tsfgHirProgram {
 				if ownerType == "" || memberName == "" {
 					return
 				}
-				for _, part := range splitUnionTopLevel(ownerType) {
+				for _, part := range types.SplitUnionTopLevel(ownerType) {
 					td := c.typeByID[part]
 					if td == nil {
 						continue
@@ -5253,7 +5214,7 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *tsfgHirProgram {
 								callSet[ms.FunctionID] = true
 							}
 						}
-						var subs []*tsfgHirTypeDecl
+						var subs []*schema.TypeDecl
 						collectSubtree(td.ID, &subs)
 						for _, sub := range subs {
 							for _, mkind := range mkinds {
@@ -5282,7 +5243,7 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *tsfgHirProgram {
 				expandOwnerAccess(e.Left.OwnerType, e.Left.Name, []string{"getter", "setter"})
 			}
 		}
-		walkHirStmts(hf.Body, nil, walkExpr)
+		schema.WalkStmts(hf.Body, nil, walkExpr)
 		if len(callSet) > len(hf.DirectCalls) {
 			hf.DirectCalls = hf.DirectCalls[:0]
 			for dc := range callSet {
@@ -5355,7 +5316,7 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *tsfgHirProgram {
 				rule = "r01-gpu"
 				tag = "@gpu_kernel"
 				if hf.ReturnType != "" && hf.ReturnType != "void" {
-					c.appendDiag(tsfgHirDiagnostic{
+					c.appendDiag(schema.Diagnostic{
 						Code:     code,
 						RuleID:   rule,
 						Phase:    "semantic",
@@ -5388,7 +5349,7 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *tsfgHirProgram {
 				}
 				checkGpuCycle(hf.ID)
 				if hasCycle {
-					c.appendDiag(tsfgHirDiagnostic{
+					c.appendDiag(schema.Diagnostic{
 						Code:     code,
 						RuleID:   rule,
 						Phase:    "semantic",
@@ -5398,7 +5359,7 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *tsfgHirProgram {
 					})
 				}
 			} else if hf.ReturnType != "" && hf.ReturnType != "void" && !c.isValuePlaneType(hf.ReturnType) {
-				c.appendDiag(tsfgHirDiagnostic{
+				c.appendDiag(schema.Diagnostic{
 					Code:     code,
 					RuleID:   rule,
 					Phase:    "semantic",
@@ -5413,7 +5374,7 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *tsfgHirProgram {
 					illegal = true
 				}
 				if illegal {
-					c.appendDiag(tsfgHirDiagnostic{
+					c.appendDiag(schema.Diagnostic{
 						Code:     code,
 						RuleID:   rule,
 						Phase:    "semantic",
@@ -5424,7 +5385,7 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *tsfgHirProgram {
 				}
 			}
 		} else if fb := c.fnBuilds[hf.ID]; fb != nil && fb.effects["await"] {
-			c.appendDiag(tsfgHirDiagnostic{
+			c.appendDiag(schema.Diagnostic{
 				Code:     "r01-unsupported-async",
 				RuleID:   "r01-statements",
 				Phase:    "semantic",
@@ -5435,7 +5396,7 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *tsfgHirProgram {
 		}
 		if hf.IsAbi {
 			if hf.ReturnType != "" && hf.ReturnType != "void" && !c.isAbiSafeType(hf.ReturnType) {
-				c.appendDiag(tsfgHirDiagnostic{
+				c.appendDiag(schema.Diagnostic{
 					Code:     "r04-abi-illegal-type",
 					RuleID:   "r04-abi",
 					Phase:    "types",
@@ -5446,7 +5407,7 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *tsfgHirProgram {
 			}
 			for _, eff := range hf.Effects {
 				if eff == "throw" || eff == "await" || eff == "indirect_call" {
-					c.appendDiag(tsfgHirDiagnostic{
+					c.appendDiag(schema.Diagnostic{
 						Code:     "r04-abi-illegal-effect",
 						RuleID:   "r04-abi",
 						Phase:    "semantic",
@@ -5480,7 +5441,7 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *tsfgHirProgram {
 	}
 
 	// 3b. Strip compile-time-only `const C = Class` aliases from runtime globals and re-index SlotIndex.
-	filteredGlobals := make([]*tsfgHirGlobal, 0, len(c.globals))
+	filteredGlobals := make([]*schema.Global, 0, len(c.globals))
 	strippedGlobalIDs := map[string]bool{}
 	oldToNewSlot := make(map[int]int, len(c.globals))
 	for _, g := range c.globals {
@@ -5550,7 +5511,7 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *tsfgHirProgram {
 
 	rootExports := map[string]string{}
 	rootMod := c.moduleByPth[rootPath]
-	if rootMod == nil && isWindowsDrivePath(rootPath) {
+	if rootMod == nil && prelude.IsWindowsDrivePath(rootPath) {
 		for k, m := range c.moduleByPth {
 			if strings.EqualFold(k, rootPath) {
 				rootMod = m
@@ -5564,24 +5525,24 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *tsfgHirProgram {
 		}
 	}
 
-	modulesOut := make([]tsfgHirModule, len(c.modules))
+	modulesOut := make([]schema.Module, len(c.modules))
 	for i, m := range c.modules {
 		modulesOut[i] = *m
 	}
-	typesOut := make([]tsfgHirTypeDecl, len(c.types))
+	typesOut := make([]schema.TypeDecl, len(c.types))
 	for i, td := range c.types {
 		typesOut[i] = *td
 	}
-	globalsOut := make([]tsfgHirGlobal, len(c.globals))
+	globalsOut := make([]schema.Global, len(c.globals))
 	for i, g := range c.globals {
 		globalsOut[i] = *g
 	}
-	funcsOut := make([]tsfgHirFunction, len(c.functions))
+	funcsOut := make([]schema.Function, len(c.functions))
 	for i, f := range c.functions {
 		funcsOut[i] = *f
 	}
 
-	return &tsfgHirProgram{
+	return &schema.Program{
 		SchemaVersion:    "tsfg.hir.v1",
 		Target:           c.target,
 		RootFile:         rootPath,
@@ -5597,7 +5558,7 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *tsfgHirProgram {
 	}
 }
 
-func (c *hirCompiler) structurallyImplements(cand, iface *tsfgHirTypeDecl) bool {
+func (c *hirCompiler) structurallyImplements(cand, iface *schema.TypeDecl) bool {
 	if len(iface.Fields) == 0 && len(iface.Methods) == 0 {
 		return false
 	}
@@ -5608,7 +5569,7 @@ func (c *hirCompiler) structurallyImplements(cand, iface *tsfgHirTypeDecl) bool 
 		if f.Optional || f.Readonly {
 			continue
 		}
-		fIdx := findFieldIndex(cand, f.Name)
+		fIdx := schema.FindFieldIndex(cand, f.Name)
 		if fIdx >= 0 {
 			if cand.Fields[fIdx].Readonly {
 				return false
@@ -5626,17 +5587,17 @@ type tsfgReadonlyMutAnalysis struct {
 	returnEscapesMutable map[string]bool
 	thisMethodCallsSet   map[string]map[string]bool
 	thisVirtualCallsSet  map[string]map[string]bool
-	subclasses           map[string][]*tsfgHirTypeDecl
-	collectFieldClosures func(ownerTD *tsfgHirTypeDecl, fieldName string) ([]string, bool)
+	subclasses           map[string][]*schema.TypeDecl
+	collectFieldClosures func(ownerTD *schema.TypeDecl, fieldName string) ([]string, bool)
 	fieldIdx             *tsfgFieldClosureIndex
 	isDeepReadonly       func(ty string) bool
 }
 
-func (a *tsfgReadonlyMutAnalysis) containerFieldClosureMutatesOnBase(baseTD *tsfgHirTypeDecl, propName string) bool {
+func (a *tsfgReadonlyMutAnalysis) containerFieldClosureMutatesOnBase(baseTD *schema.TypeDecl, propName string) bool {
 	return a.containerFieldClosureMutatesOnBaseView(baseTD, propName, false)
 }
 
-func (a *tsfgReadonlyMutAnalysis) containerFieldClosureMutatesOnBaseView(baseTD *tsfgHirTypeDecl, propName string, deepView bool) bool {
+func (a *tsfgReadonlyMutAnalysis) containerFieldClosureMutatesOnBaseView(baseTD *schema.TypeDecl, propName string, deepView bool) bool {
 	if baseTD == nil || a.fieldIdx == nil {
 		return false
 	}
@@ -5652,11 +5613,11 @@ func (a *tsfgReadonlyMutAnalysis) containerFieldClosureMutatesOnBaseView(baseTD 
 	return a.fnSetMutatesForDynTypes(seeds, dynTypes, deepView)
 }
 
-func (a *tsfgReadonlyMutAnalysis) possibleDynTypes(rootTD *tsfgHirTypeDecl) []*tsfgHirTypeDecl {
-	var out []*tsfgHirTypeDecl
+func (a *tsfgReadonlyMutAnalysis) possibleDynTypes(rootTD *schema.TypeDecl) []*schema.TypeDecl {
+	var out []*schema.TypeDecl
 	visited := map[string]bool{}
-	var walk func(td *tsfgHirTypeDecl)
-	walk = func(td *tsfgHirTypeDecl) {
+	var walk func(td *schema.TypeDecl)
+	walk = func(td *schema.TypeDecl) {
 		if td == nil || visited[td.ID] {
 			return
 		}
@@ -5675,7 +5636,7 @@ func (a *tsfgReadonlyMutAnalysis) possibleDynTypes(rootTD *tsfgHirTypeDecl) []*t
 	return out
 }
 
-func (a *tsfgReadonlyMutAnalysis) fnSetMutatesForDynTypes(seeds []string, dynTypes []*tsfgHirTypeDecl, deepView bool) bool {
+func (a *tsfgReadonlyMutAnalysis) fnSetMutatesForDynTypes(seeds []string, dynTypes []*schema.TypeDecl, deepView bool) bool {
 	visited := map[string]bool{}
 	queue := make([]string, 0, len(seeds))
 	push := func(id string) {
@@ -5710,11 +5671,11 @@ func (a *tsfgReadonlyMutAnalysis) fnSetMutatesForDynTypes(seeds []string, dynTyp
 	return false
 }
 
-func (a *tsfgReadonlyMutAnalysis) methodMutatesOnBase(baseTD *tsfgHirTypeDecl, methodName, targetID string) bool {
+func (a *tsfgReadonlyMutAnalysis) methodMutatesOnBase(baseTD *schema.TypeDecl, methodName, targetID string) bool {
 	return a.methodMutatesOnBaseView(baseTD, methodName, targetID, false)
 }
 
-func (a *tsfgReadonlyMutAnalysis) methodMutatesOnBaseView(baseTD *tsfgHirTypeDecl, methodName, targetID string, deepView bool) bool {
+func (a *tsfgReadonlyMutAnalysis) methodMutatesOnBaseView(baseTD *schema.TypeDecl, methodName, targetID string, deepView bool) bool {
 	if targetID != "" {
 		if tf := a.c.fnByID[targetID]; tf != nil && tf.Kind == "setter" {
 			return true
@@ -5748,11 +5709,11 @@ func (a *tsfgReadonlyMutAnalysis) methodMutatesOnBaseView(baseTD *tsfgHirTypeDec
 	return a.fnSetMutatesForDynTypes(seeds, dynTypes, deepView)
 }
 
-func (a *tsfgReadonlyMutAnalysis) fieldClosureMutatesOnBase(baseTD *tsfgHirTypeDecl, propName string) bool {
+func (a *tsfgReadonlyMutAnalysis) fieldClosureMutatesOnBase(baseTD *schema.TypeDecl, propName string) bool {
 	return a.fieldClosureMutatesOnBaseView(baseTD, propName, false)
 }
 
-func (a *tsfgReadonlyMutAnalysis) fieldClosureMutatesOnBaseView(baseTD *tsfgHirTypeDecl, propName string, deepView bool) bool {
+func (a *tsfgReadonlyMutAnalysis) fieldClosureMutatesOnBaseView(baseTD *schema.TypeDecl, propName string, deepView bool) bool {
 	if baseTD == nil || a.collectFieldClosures == nil {
 		return false
 	}
@@ -5768,52 +5729,6 @@ func (a *tsfgReadonlyMutAnalysis) fieldClosureMutatesOnBaseView(baseTD *tsfgHirT
 	return a.fnSetMutatesForDynTypes(seeds, dynTypes, deepView)
 }
 
-func walkHirExpr(e *tsfgHirExpr, fn func(*tsfgHirExpr)) {
-	if e == nil || fn == nil {
-		return
-	}
-	fn(e)
-	walkHirExpr(e.Left, fn)
-	walkHirExpr(e.Right, fn)
-	walkHirExpr(e.Cond, fn)
-	walkHirExpr(e.Then, fn)
-	walkHirExpr(e.Else, fn)
-	walkHirExpr(e.Receiver, fn)
-	for _, a := range e.Args {
-		walkHirExpr(a, fn)
-	}
-	for _, p := range e.Props {
-		walkHirExpr(p.Value, fn)
-	}
-}
-
-func walkHirStmts(stmts []tsfgHirStmt, onStmt func(*tsfgHirStmt), onExpr func(*tsfgHirExpr)) {
-	for i := range stmts {
-		st := &stmts[i]
-		if onStmt != nil {
-			onStmt(st)
-		}
-		if onExpr != nil {
-			walkHirExpr(st.Expr, onExpr)
-			walkHirExpr(st.Cond, onExpr)
-			walkHirExpr(st.Update, onExpr)
-		}
-		if st.Init != nil {
-			walkHirStmts([]tsfgHirStmt{*st.Init}, onStmt, onExpr)
-		}
-		walkHirStmts(st.Then, onStmt, onExpr)
-		walkHirStmts(st.Else, onStmt, onExpr)
-		walkHirStmts(st.Body, onStmt, onExpr)
-		walkHirStmts(st.CatchBody, onStmt, onExpr)
-		walkHirStmts(st.Finally, onStmt, onExpr)
-		for ci := range st.Cases {
-			if onExpr != nil {
-				walkHirExpr(st.Cases[ci].Test, onExpr)
-			}
-			walkHirStmts(st.Cases[ci].Body, onStmt, onExpr)
-		}
-	}
-}
 
 // buildReadonlyMutationAnalysis runs the shared field-closure index + readonly mutation fixed-point
 // analysis for LSP completion filtering without running full finalizeProgram hashing.
@@ -5824,8 +5739,8 @@ func (c *hirCompiler) buildReadonlyMutationAnalysis() *tsfgReadonlyMutAnalysis {
 }
 
 func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) *tsfgReadonlyMutAnalysis {
-	var collectFieldClosures func(ownerTD *tsfgHirTypeDecl, fieldName string) ([]string, bool)
-	var resolveReturnFnVal func(fnID string, e *tsfgHirExpr, depth int) ([]string, bool)
+	var collectFieldClosures func(ownerTD *schema.TypeDecl, fieldName string) ([]string, bool)
+	var resolveReturnFnVal func(fnID string, e *schema.Expr, depth int) ([]string, bool)
 	if fieldIdx != nil {
 		collectFieldClosures = fieldIdx.collectForReadonly
 		resolveReturnFnVal = fieldIdx.resolveFnVal
@@ -5858,7 +5773,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 	closureParent := map[string]string{}
 	objLitClosures := map[string]map[string]bool{}
 	for _, hf := range c.functions {
-		walkHirStmts(hf.Body, nil, func(e *tsfgHirExpr) {
+		schema.WalkStmts(hf.Body, nil, func(e *schema.Expr) {
 			if e.Kind == "closure" && e.Target != "" {
 				closureParent[e.Target] = hf.ID
 			}
@@ -5904,8 +5819,8 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 	// Pre-resolve closure/fn_ref values held in local/env_var/global bindings (e.g. `const mutFn = () => ...; box = { inc: mutFn }`).
 	fnValTargetsByFn := map[string]map[string]map[string]bool{}
 	globalFnValTargets := map[string]map[string]bool{}
-	var resolveExprFnTargets func(fnID string, e *tsfgHirExpr, depth int) []string
-	resolveExprFnTargets = func(fnID string, e *tsfgHirExpr, depth int) []string {
+	var resolveExprFnTargets func(fnID string, e *schema.Expr, depth int) []string
+	resolveExprFnTargets = func(fnID string, e *schema.Expr, depth int) []string {
 		if e == nil || depth > 12 {
 			return nil
 		}
@@ -5952,13 +5867,13 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 			}
 		}
 		for _, hf := range c.functions {
-			walkHirStmts(hf.Body, func(st *tsfgHirStmt) {
+			schema.WalkStmts(hf.Body, func(st *schema.Stmt) {
 				if st.Kind == "var" && st.Name != "" && st.Expr != nil {
 					if addObjFnSet(ensureFnObjMap(fnValTargetsByFn, hf.ID), st.Name, resolveExprFnTargets(hf.ID, st.Expr, 0)) {
 						changed = true
 					}
 				}
-			}, func(e *tsfgHirExpr) {
+			}, func(e *schema.Expr) {
 				if e.Kind == "assign" && e.Left != nil && e.Right != nil {
 					tgts := resolveExprFnTargets(hf.ID, e.Right, 0)
 					switch e.Left.Kind {
@@ -5984,7 +5899,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 		}
 	}
 
-	extractAnyClosures := func(fnID string, e *tsfgHirExpr) []string {
+	extractAnyClosures := func(fnID string, e *schema.Expr) []string {
 		if e == nil {
 			return nil
 		}
@@ -6008,7 +5923,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 		return out
 	}
 
-	olAttachedFns := func(fnID string, ol *tsfgHirExpr) []string {
+	olAttachedFns := func(fnID string, ol *schema.Expr) []string {
 		if ol == nil || ol.Kind != "object_lit" {
 			return nil
 		}
@@ -6052,8 +5967,8 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 			}
 		}
 	}
-	var registerObjLitClosures func(fnID, targetType string, rhs *tsfgHirExpr, depth int)
-	registerObjLitClosures = func(fnID, targetType string, rhs *tsfgHirExpr, depth int) {
+	var registerObjLitClosures func(fnID, targetType string, rhs *schema.Expr, depth int)
+	registerObjLitClosures = func(fnID, targetType string, rhs *schema.Expr, depth int) {
 		if rhs == nil || depth > 16 {
 			return
 		}
@@ -6089,9 +6004,9 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 			if tupT == "" {
 				tupT = rhs.Type
 			}
-			elems := parseTupleTypes(tupT)
+			elems := types.ParseTupleTypes(tupT)
 			if len(elems) == 0 && rhs.Type != "" && rhs.Type != tupT {
-				elems = parseTupleTypes(rhs.Type)
+				elems = types.ParseTupleTypes(rhs.Type)
 			}
 			for i, a := range rhs.Args {
 				elT := ""
@@ -6106,9 +6021,9 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 			if arrT == "" {
 				arrT = rhs.Type
 			}
-			elT, _, _ := parseArrayLikeElem(arrT)
+			elT, _, _ := types.ParseArrayLikeElem(arrT)
 			if elT == "" && rhs.Type != "" && rhs.Type != arrT {
-				elT, _, _ = parseArrayLikeElem(rhs.Type)
+				elT, _, _ = types.ParseArrayLikeElem(rhs.Type)
 			}
 			for _, a := range rhs.Args {
 				registerObjLitClosures(fnID, elT, a, depth+1)
@@ -6120,10 +6035,10 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 		}
 		var typeIDs []string
 		if rhs.Type != "" {
-			typeIDs = append(typeIDs, splitUnionTopLevel(rhs.Type)...)
+			typeIDs = append(typeIDs, types.SplitUnionTopLevel(rhs.Type)...)
 		}
 		if targetType != "" && targetType != rhs.Type {
-			typeIDs = append(typeIDs, splitUnionTopLevel(targetType)...)
+			typeIDs = append(typeIDs, types.SplitUnionTopLevel(targetType)...)
 		}
 		for _, p := range rhs.Props {
 			if p.Value == nil {
@@ -6135,7 +6050,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 				propTarget := ""
 				for _, tid := range typeIDs {
 					if td := c.typeByID[tid]; td != nil {
-						if fi := findFieldIndex(td, p.Key); fi >= 0 {
+						if fi := schema.FindFieldIndex(td, p.Key); fi >= 0 {
 							propTarget = td.Fields[fi].Type
 							break
 						}
@@ -6148,7 +6063,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 
 	globalObjFns := map[string]map[string]bool{}
 	globalContObjFns := map[string]map[string]bool{}
-	rootRecvTarget := func(e *tsfgHirExpr) (localName string, globalID string) {
+	rootRecvTarget := func(e *schema.Expr) (localName string, globalID string) {
 		for e != nil {
 			switch e.Kind {
 			case "local":
@@ -6170,10 +6085,10 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 		}
 		return "", ""
 	}
-	extractGlobalObjFns := func(e *tsfgHirExpr) (direct []string, cont []string) {
-		var walkDirect func(ex *tsfgHirExpr, depth int)
-		var walkCont func(ex *tsfgHirExpr, depth int)
-		walkDirect = func(ex *tsfgHirExpr, depth int) {
+	extractGlobalObjFns := func(e *schema.Expr) (direct []string, cont []string) {
+		var walkDirect func(ex *schema.Expr, depth int)
+		var walkCont func(ex *schema.Expr, depth int)
+		walkDirect = func(ex *schema.Expr, depth int) {
 			if ex == nil || depth > 16 {
 				return
 			}
@@ -6203,7 +6118,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 				walkCont(ex.Receiver, depth+1)
 			}
 		}
-		walkCont = func(ex *tsfgHirExpr, depth int) {
+		walkCont = func(ex *schema.Expr, depth int) {
 			if ex == nil || depth > 16 {
 				return
 			}
@@ -6273,7 +6188,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 			}
 		}
 	}
-	rootRecvFrameTarget := func(fnID string, e *tsfgHirExpr) (ownerFnID string, localName string, globalID string, isDirectRecv bool) {
+	rootRecvFrameTarget := func(fnID string, e *schema.Expr) (ownerFnID string, localName string, globalID string, isDirectRecv bool) {
 		direct := true
 		for e != nil {
 			switch e.Kind {
@@ -6350,8 +6265,8 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 		}
 		return changed
 	}
-	var collectDirectLocalNames func(fnID string, e *tsfgHirExpr, out *[]frameVarKey, depth int)
-	collectDirectLocalNames = func(fnID string, e *tsfgHirExpr, out *[]frameVarKey, depth int) {
+	var collectDirectLocalNames func(fnID string, e *schema.Expr, out *[]frameVarKey, depth int)
+	collectDirectLocalNames = func(fnID string, e *schema.Expr, out *[]frameVarKey, depth int) {
 		if e == nil || depth > 12 {
 			return
 		}
@@ -6402,7 +6317,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 		}
 		return false
 	}
-	recordContOwnerFromExpr := func(dst frameVarKey, srcFnID string, rhs *tsfgHirExpr) bool {
+	recordContOwnerFromExpr := func(dst frameVarKey, srcFnID string, rhs *schema.Expr) bool {
 		owner, ln, gid, isDirect := rootRecvFrameTarget(srcFnID, rhs)
 		changed := false
 		if !isDirect {
@@ -6429,7 +6344,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 	}
 
 	for _, hf := range c.functions {
-		walkHirStmts(hf.Body, func(st *tsfgHirStmt) {
+		schema.WalkStmts(hf.Body, func(st *schema.Stmt) {
 			switch st.Kind {
 			case "var":
 				if st.Expr != nil {
@@ -6448,7 +6363,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 					registerObjLitClosures(hf.ID, hf.ReturnType, st.Expr, 0)
 				}
 			}
-		}, func(e *tsfgHirExpr) {
+		}, func(e *schema.Expr) {
 			switch e.Kind {
 			case "object_lit":
 				registerObjLitClosures(hf.ID, e.Type, e, 0)
@@ -6474,19 +6389,19 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 					if tgts := resolveExprFnTargets(hf.ID, e.Right, 0); len(tgts) > 0 && e.Name != "" {
 						var recvTypes []string
 						if e.OwnerType != "" {
-							recvTypes = append(recvTypes, splitUnionTopLevel(removeNullishUnion(e.OwnerType))...)
+							recvTypes = append(recvTypes, types.SplitUnionTopLevel(types.RemoveNullishUnion(e.OwnerType))...)
 						}
 						if e.Receiver != nil && e.Receiver.Type != "" {
-							recvTypes = append(recvTypes, splitUnionTopLevel(removeNullishUnion(e.Receiver.Type))...)
+							recvTypes = append(recvTypes, types.SplitUnionTopLevel(types.RemoveNullishUnion(e.Receiver.Type))...)
 						}
 						recordObjPropClosure(recvTypes, e.Name, tgts)
 					}
 				}
 			case "elem_set":
-				if rhs := assignRHS(e); rhs != nil {
+				if rhs := schema.AssignRHS(e); rhs != nil {
 					elT := e.Type
 					if e.Receiver != nil {
-						if ae, _, ok := parseArrayLikeElem(e.Receiver.Type); ok && ae != "" {
+						if ae, _, ok := types.ParseArrayLikeElem(e.Receiver.Type); ok && ae != "" {
 							elT = ae
 						}
 					}
@@ -6500,9 +6415,9 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 		})
 	}
 
-	var extractFrameDirect func(fnID string, e *tsfgHirExpr, depth int) []string
-	var extractFrameCont func(fnID string, e *tsfgHirExpr, depth int) []string
-	extractFrameDirect = func(fnID string, e *tsfgHirExpr, depth int) []string {
+	var extractFrameDirect func(fnID string, e *schema.Expr, depth int) []string
+	var extractFrameCont func(fnID string, e *schema.Expr, depth int) []string
+	extractFrameDirect = func(fnID string, e *schema.Expr, depth int) []string {
 		if e == nil || depth > 16 {
 			return nil
 		}
@@ -6543,7 +6458,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 		}
 		return nil
 	}
-	extractFrameCont = func(fnID string, e *tsfgHirExpr, depth int) []string {
+	extractFrameCont = func(fnID string, e *schema.Expr, depth int) []string {
 		if e == nil || depth > 16 {
 			return nil
 		}
@@ -6598,7 +6513,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 	for {
 		changed := false
 		for _, hf := range c.functions {
-			walkHirStmts(hf.Body, func(st *tsfgHirStmt) {
+			schema.WalkStmts(hf.Body, func(st *schema.Stmt) {
 				if st.Kind == "var" && st.Name != "" && st.Expr != nil {
 					if addObjFnSet(ensureFnObjMap(localObjFnsByFn, hf.ID), st.Name, extractFrameDirect(hf.ID, st.Expr, 0)) {
 						changed = true
@@ -6619,7 +6534,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 						}
 					}
 				}
-			}, func(e *tsfgHirExpr) {
+			}, func(e *schema.Expr) {
 				switch e.Kind {
 				case "assign":
 					if e.Left != nil && e.Right != nil {
@@ -6659,7 +6574,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 						}
 					}
 				case "prop_set", "elem_set":
-					if rhs := assignRHS(e); rhs != nil {
+					if rhs := schema.AssignRHS(e); rhs != nil {
 						owner, ln, gid, isDirect := rootRecvFrameTarget(hf.ID, e.Receiver)
 						// Storing a closure directly OR inside a container property on an object (`box.inc = fn`, `box.fns = [fn]`, `box.fns[0] = fn`)
 						// binds `box` as `this` for every closure reachable from `box`!
@@ -6796,7 +6711,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 	// taint the companion object parameter as `this` inside that helper!
 	if fieldIdx != nil {
 		for _, hf := range c.functions {
-			walkHirStmts(hf.Body, nil, func(e *tsfgHirExpr) {
+			schema.WalkStmts(hf.Body, nil, func(e *schema.Expr) {
 				if (e.Kind != "call" && e.Kind != "method_call" && e.Kind != "super_method" && e.Kind != "new") || len(e.Args) < 2 {
 					return
 				}
@@ -6868,7 +6783,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 		}
 	}
 	origCollectFieldClosures := collectFieldClosures
-	collectFieldClosures = func(ownerTD *tsfgHirTypeDecl, fieldName string) ([]string, bool) {
+	collectFieldClosures = func(ownerTD *schema.TypeDecl, fieldName string) ([]string, bool) {
 		var out []string
 		isOpen := false
 		seen := map[string]bool{}
@@ -6893,7 +6808,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 		return out, isOpen
 	}
 
-	subclasses := map[string][]*tsfgHirTypeDecl{}
+	subclasses := map[string][]*schema.TypeDecl{}
 	for _, td := range c.types {
 		if td.BaseClass != "" {
 			subclasses[td.BaseClass] = append(subclasses[td.BaseClass], td)
@@ -6917,8 +6832,8 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 		if ty == "" {
 			return true
 		}
-		for _, arm := range splitUnionTopLevel(ty) {
-			if arm == "null" || arm == "undefined" || arm == "never" || arm == "void" || arm == "string" || arm == "StringView" || tsfgScalarTypes[arm] {
+		for _, arm := range types.SplitUnionTopLevel(ty) {
+			if arm == "null" || arm == "undefined" || arm == "never" || arm == "void" || arm == "string" || arm == "StringView" || prelude.ScalarTypes[arm] {
 				continue
 			}
 			return true
@@ -6930,45 +6845,45 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 		if ty == "" || ty == "unknown" || depth > 16 {
 			return false
 		}
-		parts := splitUnionTopLevel(ty)
+		parts := types.SplitUnionTopLevel(ty)
 		if len(parts) == 0 {
 			return false
 		}
 		for _, arm := range parts {
-			if arm == "null" || arm == "undefined" || arm == "never" || arm == "void" || arm == "string" || arm == "StringView" || tsfgScalarTypes[arm] {
+			if arm == "null" || arm == "undefined" || arm == "never" || arm == "void" || arm == "string" || arm == "StringView" || prelude.ScalarTypes[arm] {
 				continue
 			}
-			if elem, ok := parseGenericTypeArg(arm, "ReadonlyArray"); ok {
+			if elem, ok := types.ParseGenericArg(arm, "ReadonlyArray"); ok {
 				if isAllReadonlyOrImmutableType(elem, depth+1, visited) {
 					continue
 				}
 				return false
 			}
-			if elem, ok := parseGenericTypeArg(arm, "ReadSpan"); ok {
+			if elem, ok := types.ParseGenericArg(arm, "ReadSpan"); ok {
 				if isAllReadonlyOrImmutableType(elem, depth+1, visited) {
 					continue
 				}
 				return false
 			}
-			if elem, ok := parseGenericTypeArg(arm, "StorageReadBuffer"); ok {
+			if elem, ok := types.ParseGenericArg(arm, "StorageReadBuffer"); ok {
 				if isAllReadonlyOrImmutableType(elem, depth+1, visited) {
 					continue
 				}
 				return false
 			}
-			if k, v, ok := parseTwoGenericTypeArgs(arm, "ReadonlyMap"); ok {
+			if k, v, ok := types.ParseTwoGenericArgs(arm, "ReadonlyMap"); ok {
 				if isAllReadonlyOrImmutableType(k, depth+1, visited) && isAllReadonlyOrImmutableType(v, depth+1, visited) {
 					continue
 				}
 				return false
 			}
-			if elem, ok := parseGenericTypeArg(arm, "ReadonlySet"); ok {
+			if elem, ok := types.ParseGenericArg(arm, "ReadonlySet"); ok {
 				if isAllReadonlyOrImmutableType(elem, depth+1, visited) {
 					continue
 				}
 				return false
 			}
-			if elems, isRO, ok := parseTupleOrEmpty(arm); ok {
+			if elems, isRO, ok := types.ParseTupleOrEmpty(arm); ok {
 				if isRO {
 					allRO := true
 					for _, el := range elems {
@@ -6983,7 +6898,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 				}
 				return false
 			}
-			if _, ret, ok := parseFnSigType(arm); ok {
+			if _, ret, ok := types.ParseFnSigType(arm); ok {
 				if isAllReadonlyOrImmutableType(ret, depth+1, visited) {
 					continue
 				}
@@ -7067,7 +6982,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 				}
 			}
 		}
-		walkHirStmts(hf.Body, nil, func(e *tsfgHirExpr) {
+		schema.WalkStmts(hf.Body, nil, func(e *schema.Expr) {
 			if e.Kind == "closure" && e.Target != "" {
 				closureParent[e.Target] = hf.ID
 			}
@@ -7082,8 +6997,8 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 		seen := map[string]bool{}
 		visited := map[string]bool{}
 		isDyn := false
-		var walkTD func(td *tsfgHirTypeDecl)
-		walkTD = func(td *tsfgHirTypeDecl) {
+		var walkTD func(td *schema.TypeDecl)
+		walkTD = func(td *schema.TypeDecl) {
 			if td == nil || visited[td.ID] {
 				return
 			}
@@ -7110,7 +7025,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 				}
 			}
 		}
-		for _, arm := range splitUnionTopLevel(removeNullishUnion(ownerType)) {
+		for _, arm := range types.SplitUnionTopLevel(types.RemoveNullishUnion(ownerType)) {
 			walkTD(c.typeByID[arm])
 		}
 		return out, isDyn
@@ -7124,8 +7039,8 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 		seen := map[string]bool{}
 		visited := map[string]bool{}
 		isDyn := false
-		var walkTD func(td *tsfgHirTypeDecl)
-		walkTD = func(td *tsfgHirTypeDecl) {
+		var walkTD func(td *schema.TypeDecl)
+		walkTD = func(td *schema.TypeDecl) {
 			if td == nil || visited[td.ID] {
 				return
 			}
@@ -7152,7 +7067,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 				}
 			}
 		}
-		for _, arm := range splitUnionTopLevel(removeNullishUnion(ownerType)) {
+		for _, arm := range types.SplitUnionTopLevel(types.RemoveNullishUnion(ownerType)) {
 			walkTD(c.typeByID[arm])
 		}
 		return out, isDyn
@@ -7458,9 +7373,9 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 				}
 			}
 
-			var isThisRef func(e *tsfgHirExpr, depth int) bool
-			var holdsThis func(e *tsfgHirExpr, depth int) bool
-			isThisRef = func(e *tsfgHirExpr, depth int) bool {
+			var isThisRef func(e *schema.Expr, depth int) bool
+			var holdsThis func(e *schema.Expr, depth int) bool
+			isThisRef = func(e *schema.Expr, depth int) bool {
 				if e == nil || depth > 16 {
 					return false
 				}
@@ -7511,7 +7426,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 				}
 				return false
 			}
-			holdsThis = func(e *tsfgHirExpr, depth int) bool {
+			holdsThis = func(e *schema.Expr, depth int) bool {
 				if e == nil || depth > 16 {
 					return false
 				}
@@ -7568,8 +7483,8 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 				}
 				return false
 			}
-			var rootedInThis func(e *tsfgHirExpr, depth int) bool
-			rootedInThis = func(e *tsfgHirExpr, depth int) bool {
+			var rootedInThis func(e *schema.Expr, depth int) bool
+			rootedInThis = func(e *schema.Expr, depth int) bool {
 				if e == nil || depth > 16 {
 					return false
 				}
@@ -7649,9 +7564,9 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 				}
 			}
 
-			var closureTargetsOfExpr func(e *tsfgHirExpr, depth int) ([]string, bool)
-			var containerClosureTargetsOfExpr func(e *tsfgHirExpr, depth int) ([]string, bool)
-			containerClosureTargetsOfExpr = func(e *tsfgHirExpr, depth int) ([]string, bool) {
+			var closureTargetsOfExpr func(e *schema.Expr, depth int) ([]string, bool)
+			var containerClosureTargetsOfExpr func(e *schema.Expr, depth int) ([]string, bool)
+			containerClosureTargetsOfExpr = func(e *schema.Expr, depth int) ([]string, bool) {
 				if e == nil || depth > 12 {
 					return nil, false
 				}
@@ -7786,7 +7701,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 				return nil, false
 			}
 
-			closureTargetsOfExpr = func(e *tsfgHirExpr, depth int) ([]string, bool) {
+			closureTargetsOfExpr = func(e *schema.Expr, depth int) ([]string, bool) {
 				if e == nil || depth > 12 {
 					return nil, false
 				}
@@ -7868,7 +7783,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 				}
 				return nil, false
 			}
-			recordLocalInit := func(name string, rhs *tsfgHirExpr) {
+			recordLocalInit := func(name string, rhs *schema.Expr) {
 				if name == "" || rhs == nil {
 					return
 				}
@@ -7895,13 +7810,13 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 				}
 			}
 
-			isMutableRootedEscape := func(e *tsfgHirExpr) bool {
+			isMutableRootedEscape := func(e *schema.Expr) bool {
 				return e != nil && isNonScalarRefType(e.Type) && rootedInThis(e, 0)
 			}
-			escapesThisOrMutableField := func(e *tsfgHirExpr) bool {
+			escapesThisOrMutableField := func(e *schema.Expr) bool {
 				return isThisRef(e, 0) || holdsThis(e, 0) || isMutableRootedEscape(e)
 			}
-			taintContainerTarget := func(recv, val *tsfgHirExpr) {
+			taintContainerTarget := func(recv, val *schema.Expr) {
 				if recv != nil && (recv.Kind == "local" || (recv.Kind == "env_var" && recv.EnvDepth == 0)) && val != nil {
 					if tgts, isDyn := closureTargetsOfExpr(val, 0); len(tgts) > 0 || isDyn {
 						markContClosureAlias(recv.Name, tgts)
@@ -7936,7 +7851,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 				markMut()
 			}
 
-			taintCallbackParam := func(cb *tsfgHirExpr, paramIdx int, asThis, asContainer, asField bool) {
+			taintCallbackParam := func(cb *schema.Expr, paramIdx int, asThis, asContainer, asField bool) {
 				if cb == nil {
 					return
 				}
@@ -7990,7 +7905,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 					}
 				}
 			}
-			taintCallbackClosureParam := func(cb *tsfgHirExpr, paramIdx int, tgts []string, isDyn bool) {
+			taintCallbackClosureParam := func(cb *schema.Expr, paramIdx int, tgts []string, isDyn bool) {
 				if cb == nil || (len(tgts) == 0 && !isDyn) {
 					return
 				}
@@ -8095,7 +8010,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 				}
 			}
 
-			addArgClosureCalls := func(a *tsfgHirExpr) {
+			addArgClosureCalls := func(a *schema.Expr) {
 				if isCtor || a == nil {
 					return
 				}
@@ -8115,7 +8030,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 				}
 			}
 
-			scanExpr := func(e *tsfgHirExpr) {
+			scanExpr := func(e *schema.Expr) {
 				switch e.Kind {
 				case "assign":
 					if e.Left != nil && (e.Left.Kind == "local" || (e.Left.Kind == "env_var" && e.Left.EnvDepth == 0)) && e.Right != nil {
@@ -8308,15 +8223,15 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 						if ownerT == "" && e.Receiver != nil {
 							ownerT = e.Receiver.Type
 						}
-						for _, rawArm := range splitUnionTopLevel(removeNullishUnion(ownerT)) {
+						for _, rawArm := range types.SplitUnionTopLevel(types.RemoveNullishUnion(ownerT)) {
 							arm := rawArm
 							if baseID := c.readonlyViewBase[arm]; baseID != "" {
 								arm = baseID
 							}
 							if otd := c.typeByID[arm]; otd != nil {
 								visitedDyn := map[string]bool{}
-								var walkDynGet func(dtd *tsfgHirTypeDecl)
-								walkDynGet = func(dtd *tsfgHirTypeDecl) {
+								var walkDynGet func(dtd *schema.TypeDecl)
+								walkDynGet = func(dtd *schema.TypeDecl) {
 									if dtd == nil || visitedDyn[dtd.ID] {
 										return
 									}
@@ -8434,7 +8349,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 							for _, tgt := range fTgts {
 								addThisCall(hf.ID, tgt)
 							}
-							for _, rawArm := range splitUnionTopLevel(removeNullishUnion(ownerT)) {
+							for _, rawArm := range types.SplitUnionTopLevel(types.RemoveNullishUnion(ownerT)) {
 								arm := rawArm
 								if baseID := c.readonlyViewBase[arm]; baseID != "" {
 									arm = baseID
@@ -8443,8 +8358,8 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 									visitedDyn := map[string]bool{}
 									foundAnyImpl := false
 									hasUnimpl := false
-									var walkDyn func(dtd *tsfgHirTypeDecl)
-									walkDyn = func(dtd *tsfgHirTypeDecl) {
+									var walkDyn func(dtd *schema.TypeDecl)
+									walkDyn = func(dtd *schema.TypeDecl) {
 										if dtd == nil || visitedDyn[dtd.ID] {
 											return
 										}
@@ -8597,7 +8512,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 					}
 				}
 			}
-			scanStmt := func(st *tsfgHirStmt) {
+			scanStmt := func(st *schema.Stmt) {
 				if st.Kind == "var" && st.Name != "" && st.Expr != nil {
 					recordLocalInit(st.Name, st.Expr)
 				}
@@ -8653,11 +8568,11 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 					addArgClosureCalls(st.Expr)
 				}
 				if st.Kind == "try" && st.CatchVar != "" {
-					walkHirStmts(st.Body, func(inner *tsfgHirStmt) {
+					schema.WalkStmts(st.Body, func(inner *schema.Stmt) {
 						if inner.Kind == "throw" && inner.Expr != nil {
 							recordLocalInit(st.CatchVar, inner.Expr)
 						}
-					}, func(innerE *tsfgHirExpr) {
+					}, func(innerE *schema.Expr) {
 						switch innerE.Kind {
 						case "call", "method_call", "super_method", "call_indirect", "opt_call", "new":
 							taintsCatch := escapesThisOrMutableField(innerE.Receiver)
@@ -8687,7 +8602,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 				}
 				if st.Kind == "return" && st.Expr != nil {
 					if escapesThisOrMutableField(st.Expr) && !isDeepReadonly(hf.ReturnType) {
-						if removeNullishUnion(hf.ReturnType) == "unknown" {
+						if types.RemoveNullishUnion(hf.ReturnType) == "unknown" {
 							markMut()
 						} else if !returnEscapesMutable[hf.ID] {
 							returnEscapesMutable[hf.ID] = true
@@ -8709,8 +8624,8 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 						addThisCall(hf.ID, tgt)
 					}
 					if hf.Kind == "getter" && !retDyn && len(retTgts) == 0 && resolveReturnFnVal != nil {
-						rmRet := removeNullishUnion(hf.ReturnType)
-						rmExpr := removeNullishUnion(st.Expr.Type)
+						rmRet := types.RemoveNullishUnion(hf.ReturnType)
+						rmExpr := types.RemoveNullishUnion(st.Expr.Type)
 						rArms, _, _, rUnk := c.extractCallableArms(rmRet)
 						eArms, _, _, eUnk := c.extractCallableArms(rmExpr)
 						if len(rArms) > 0 || rUnk || rmRet == "unknown" || len(eArms) > 0 || eUnk || rmExpr == "unknown" {
@@ -8725,7 +8640,7 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 					}
 				}
 			}
-			walkHirStmts(hf.Body, scanStmt, scanExpr)
+			schema.WalkStmts(hf.Body, scanStmt, scanExpr)
 		}
 		if !progressed && pass > 0 {
 			break
@@ -8773,14 +8688,14 @@ func (c *hirCompiler) analyzeReadonlyMutations(fieldIdx *tsfgFieldClosureIndex) 
 
 func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureIndex) {
 	analysis := c.analyzeReadonlyMutations(fieldIdx)
-	emitRoMutDiag := func(hf *tsfgHirFunction, kindLabel, memberName, baseName string, sp tsfgHirSpan) {
+	emitRoMutDiag := func(hf *schema.Function, kindLabel, memberName, baseName string, sp schema.Span) {
 		code := "r01-d-scalar-type"
 		rule := "r01-conversions"
 		if hf.Kind == "ecs_system" {
 			code = "r10-kernel-illegal-effect"
 			rule = "r01-kernel"
 		}
-		c.appendDiag(tsfgHirDiagnostic{
+		c.appendDiag(schema.Diagnostic{
 			Code:     code,
 			RuleID:   rule,
 			Phase:    "types",
@@ -8790,7 +8705,7 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 		})
 	}
 	type roContPropRef struct {
-		baseTD   *tsfgHirTypeDecl
+		baseTD   *schema.TypeDecl
 		baseName string
 		propName string
 		deepView bool
@@ -8801,7 +8716,7 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 	}
 	closureParent := map[string]string{}
 	for _, hf := range c.functions {
-		walkHirStmts(hf.Body, nil, func(e *tsfgHirExpr) {
+		schema.WalkStmts(hf.Body, nil, func(e *schema.Expr) {
 			if e.Kind == "closure" && e.Target != "" {
 				closureParent[e.Target] = hf.ID
 			}
@@ -8829,8 +8744,8 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 		}
 		return changed
 	}
-	var roContRefsOf func(fnID string, e *tsfgHirExpr, depth int) []roContPropRef
-	roContRefsOf = func(fnID string, e *tsfgHirExpr, depth int) []roContPropRef {
+	var roContRefsOf func(fnID string, e *schema.Expr, depth int) []roContPropRef
+	roContRefsOf = func(fnID string, e *schema.Expr, depth int) []roContPropRef {
 		if e == nil || depth > 12 {
 			return nil
 		}
@@ -8844,7 +8759,7 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 				return nil
 			}
 			var out []roContPropRef
-			for _, arm := range splitUnionTopLevel(removeNullishUnion(ownerT)) {
+			for _, arm := range types.SplitUnionTopLevel(types.RemoveNullishUnion(ownerT)) {
 				if baseID := c.readonlyViewBase[arm]; baseID != "" {
 					baseTD := c.typeByID[baseID]
 					baseName := baseID
@@ -8903,7 +8818,7 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 	for {
 		changed := false
 		for _, hf := range c.functions {
-			walkHirStmts(hf.Body, func(st *tsfgHirStmt) {
+			schema.WalkStmts(hf.Body, func(st *schema.Stmt) {
 				if st.Kind == "var" && st.Name != "" && st.Expr != nil {
 					if refs := roContRefsOf(hf.ID, st.Expr, 0); len(refs) > 0 {
 						k := roFrameVarKey{fnID: hf.ID, name: st.Name}
@@ -8914,7 +8829,7 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 						}
 					}
 				}
-			}, func(e *tsfgHirExpr) {
+			}, func(e *schema.Expr) {
 				if e.Kind == "assign" && e.Left != nil && (e.Left.Kind == "local" || e.Left.Kind == "env_var") && e.Right != nil {
 					if refs := roContRefsOf(hf.ID, e.Right, 0); len(refs) > 0 {
 						owner := hf.ID
@@ -8938,8 +8853,8 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 	// Verify that stripping Readonly<T> / DeepReadonly<T> into a structural interface or inline object type
 	// (including through function variance, nested wrappers, conditional/nullish branches, default params,
 	// or object spreads `{ ...b }`) never exposes a member holding mutating/escaping closures.
-	var checkReadonlyStrip func(hf *tsfgHirFunction, srcType, dstType string, sp tsfgHirSpan, depth int, visited map[string]bool)
-	checkReadonlyStrip = func(hf *tsfgHirFunction, srcType, dstType string, sp tsfgHirSpan, depth int, visited map[string]bool) {
+	var checkReadonlyStrip func(hf *schema.Function, srcType, dstType string, sp schema.Span, depth int, visited map[string]bool)
+	checkReadonlyStrip = func(hf *schema.Function, srcType, dstType string, sp schema.Span, depth int, visited map[string]bool) {
 		if srcType == "" || dstType == "" || srcType == dstType || depth > 12 {
 			return
 		}
@@ -8953,8 +8868,8 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 		visited[vKey] = true
 		defer delete(visited, vKey)
 
-		srcParts := splitUnionTopLevel(removeNullishUnion(srcType))
-		dstParts := splitUnionTopLevel(removeNullishUnion(dstType))
+		srcParts := types.SplitUnionTopLevel(types.RemoveNullishUnion(srcType))
+		dstParts := types.SplitUnionTopLevel(types.RemoveNullishUnion(dstType))
 		if len(srcParts) == 0 || len(dstParts) == 0 {
 			return
 		}
@@ -8965,7 +8880,7 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 				code = "r10-kernel-illegal-effect"
 				rule = "r01-kernel"
 			}
-			c.appendDiag(tsfgHirDiagnostic{
+			c.appendDiag(schema.Diagnostic{
 				Code:     code,
 				RuleID:   rule,
 				Phase:    "types",
@@ -8975,7 +8890,7 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 			})
 		}
 		extractSig := func(arm string) ([]string, string, bool) {
-			if ps, rt, ok := parseFnSigType(arm); ok {
+			if ps, rt, ok := types.ParseFnSigType(arm); ok {
 				return ps, rt, true
 			}
 			if td := c.typeByID[arm]; td != nil {
@@ -9002,49 +8917,49 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 					}
 				}
 				// Recurse across matching container wrappers (`ReadonlyArray<ro:deep:Box>` -> `ReadonlyArray<IReadFns>`, etc.)
-				if sEl, _, okS := parseArrayLikeElem(sArm); okS {
-					if dEl, _, okD := parseArrayLikeElem(dArm); okD {
+				if sEl, _, okS := types.ParseArrayLikeElem(sArm); okS {
+					if dEl, _, okD := types.ParseArrayLikeElem(dArm); okD {
 						checkReadonlyStrip(hf, sEl, dEl, sp, depth+1, visited)
 						continue
 					}
 				}
-				if sK, sV, okS := parseTwoGenericTypeArgs(sArm, "ReadonlyMap"); okS {
-					if dK, dV, okD := parseTwoGenericTypeArgs(dArm, "ReadonlyMap"); okD {
+				if sK, sV, okS := types.ParseTwoGenericArgs(sArm, "ReadonlyMap"); okS {
+					if dK, dV, okD := types.ParseTwoGenericArgs(dArm, "ReadonlyMap"); okD {
 						checkReadonlyStrip(hf, sK, dK, sp, depth+1, visited)
 						checkReadonlyStrip(hf, sV, dV, sp, depth+1, visited)
 						continue
 					}
 				}
-				if sK, sV, okS := parseTwoGenericTypeArgs(sArm, "Map"); okS {
-					if dK, dV, okD := parseTwoGenericTypeArgs(dArm, "ReadonlyMap"); okD {
+				if sK, sV, okS := types.ParseTwoGenericArgs(sArm, "Map"); okS {
+					if dK, dV, okD := types.ParseTwoGenericArgs(dArm, "ReadonlyMap"); okD {
 						checkReadonlyStrip(hf, sK, dK, sp, depth+1, visited)
 						checkReadonlyStrip(hf, sV, dV, sp, depth+1, visited)
 						continue
 					}
-					if dK, dV, okD := parseTwoGenericTypeArgs(dArm, "Map"); okD {
+					if dK, dV, okD := types.ParseTwoGenericArgs(dArm, "Map"); okD {
 						checkReadonlyStrip(hf, sK, dK, sp, depth+1, visited)
 						checkReadonlyStrip(hf, sV, dV, sp, depth+1, visited)
 						continue
 					}
 				}
-				if sEl, okS := parseGenericTypeArg(sArm, "ReadonlySet"); okS {
-					if dEl, okD := parseGenericTypeArg(dArm, "ReadonlySet"); okD {
+				if sEl, okS := types.ParseGenericArg(sArm, "ReadonlySet"); okS {
+					if dEl, okD := types.ParseGenericArg(dArm, "ReadonlySet"); okD {
 						checkReadonlyStrip(hf, sEl, dEl, sp, depth+1, visited)
 						continue
 					}
 				}
-				if sEl, okS := parseGenericTypeArg(sArm, "Set"); okS {
-					if dEl, okD := parseGenericTypeArg(dArm, "ReadonlySet"); okD {
+				if sEl, okS := types.ParseGenericArg(sArm, "Set"); okS {
+					if dEl, okD := types.ParseGenericArg(dArm, "ReadonlySet"); okD {
 						checkReadonlyStrip(hf, sEl, dEl, sp, depth+1, visited)
 						continue
 					}
-					if dEl, okD := parseGenericTypeArg(dArm, "Set"); okD {
+					if dEl, okD := types.ParseGenericArg(dArm, "Set"); okD {
 						checkReadonlyStrip(hf, sEl, dEl, sp, depth+1, visited)
 						continue
 					}
 				}
-				if sElems, _, okS := parseTupleOrEmpty(sArm); okS {
-					if dElems, _, okD := parseTupleOrEmpty(dArm); okD && len(sElems) == len(dElems) {
+				if sElems, _, okS := types.ParseTupleOrEmpty(sArm); okS {
+					if dElems, _, okD := types.ParseTupleOrEmpty(dArm); okD && len(sElems) == len(dElems) {
 						for i := range sElems {
 							checkReadonlyStrip(hf, sElems[i], dElems[i], sp, depth+1, visited)
 						}
@@ -9167,8 +9082,8 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 			}
 		}
 	}
-	var checkReadonlyStripExpr func(hf *tsfgHirFunction, e *tsfgHirExpr, dstType string, sp tsfgHirSpan, depth int)
-	checkReadonlyStripExpr = func(hf *tsfgHirFunction, e *tsfgHirExpr, dstType string, sp tsfgHirSpan, depth int) {
+	var checkReadonlyStripExpr func(hf *schema.Function, e *schema.Expr, dstType string, sp schema.Span, depth int)
+	checkReadonlyStripExpr = func(hf *schema.Function, e *schema.Expr, dstType string, sp schema.Span, depth int) {
 		if e == nil || dstType == "" || depth > 16 {
 			return
 		}
@@ -9199,16 +9114,16 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 			}
 		}
 	}
-	var checkReadonlySpreadExpr func(hf *tsfgHirFunction, e *tsfgHirExpr, overridden map[string]bool, sp tsfgHirSpan, depth int)
-	checkReadonlySpreadExpr = func(hf *tsfgHirFunction, e *tsfgHirExpr, overridden map[string]bool, sp tsfgHirSpan, depth int) {
+	var checkReadonlySpreadExpr func(hf *schema.Function, e *schema.Expr, overridden map[string]bool, sp schema.Span, depth int)
+	checkReadonlySpreadExpr = func(hf *schema.Function, e *schema.Expr, overridden map[string]bool, sp schema.Span, depth int) {
 		if e == nil || depth > 16 {
 			return
 		}
 		checkType := func(ty string) {
-			for _, arm := range splitUnionTopLevel(removeNullishUnion(ty)) {
+			for _, arm := range types.SplitUnionTopLevel(types.RemoveNullishUnion(ty)) {
 				baseID := c.readonlyViewBase[arm]
 				deepView := strings.HasPrefix(arm, "ro:deep:")
-				var baseTD *tsfgHirTypeDecl
+				var baseTD *schema.TypeDecl
 				var guarded map[string]bool
 				if baseID != "" {
 					baseTD = c.typeByID[baseID]
@@ -9282,7 +9197,7 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 		}
 	}
 	for _, hf := range c.functions {
-		checkRoContExtract := func(recv *tsfgHirExpr, sp tsfgHirSpan) {
+		checkRoContExtract := func(recv *schema.Expr, sp schema.Span) {
 			for _, ref := range roContRefsOf(hf.ID, recv, 0) {
 				if analysis.containerFieldClosureMutatesOnBaseView(ref.baseTD, ref.propName, ref.deepView) {
 					emitRoMutDiag(hf, "container closure", ref.propName, ref.baseName, sp)
@@ -9290,7 +9205,7 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 				}
 			}
 		}
-		onExpr := func(e *tsfgHirExpr) {
+		onExpr := func(e *schema.Expr) {
 			switch e.Kind {
 			case "elem_get", "opt_elem", "read_span", "mut_span":
 				checkRoContExtract(e.Receiver, e.Span)
@@ -9316,7 +9231,7 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 					checkReadonlyStripExpr(hf, e.Right, e.Type, e.Span, 0)
 				}
 			case "array_lit":
-				elT, _, _ := parseArrayLikeElem(e.Type)
+				elT, _, _ := types.ParseArrayLikeElem(e.Type)
 				for _, a := range e.Args {
 					checkRoContExtract(a, e.Span)
 					if a != nil && elT != "" {
@@ -9324,7 +9239,7 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 					}
 				}
 			case "tuple_lit":
-				tupElems, _, _ := parseTupleOrEmpty(e.Type)
+				tupElems, _, _ := types.ParseTupleOrEmpty(e.Type)
 				for i, a := range e.Args {
 					checkRoContExtract(a, e.Span)
 					if a != nil && i < len(tupElems) {
@@ -9354,7 +9269,7 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 				var paramTypes []string
 				if e.Kind == "call_indirect" || e.Kind == "opt_call" {
 					if e.Receiver != nil {
-						if ps, _, ok := parseFnSigType(removeNullishUnion(e.Receiver.Type)); ok {
+						if ps, _, ok := types.ParseFnSigType(types.RemoveNullishUnion(e.Receiver.Type)); ok {
 							paramTypes = ps
 						}
 					}
@@ -9393,7 +9308,7 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 						paramTypes = append(paramTypes, callee.Params[pi].Type)
 					}
 				} else if e.OwnerType != "" && e.Name != "" {
-					for _, arm := range splitUnionTopLevel(removeNullishUnion(e.OwnerType)) {
+					for _, arm := range types.SplitUnionTopLevel(types.RemoveNullishUnion(e.OwnerType)) {
 						if otd := c.typeByID[arm]; otd != nil {
 							if ms := c.findMethod(otd, e.Name, "method"); ms != nil {
 								paramTypes, _ = c.resolveMethodSlotSig(*ms)
@@ -9409,7 +9324,7 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 					}
 				}
 			case "prop_set":
-				rhs := assignRHS(e)
+				rhs := schema.AssignRHS(e)
 				checkRoContExtract(rhs, e.Span)
 				if rhs != nil && e.Name != "" {
 					ownerT := e.OwnerType
@@ -9421,10 +9336,10 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 					}
 				}
 			case "elem_set":
-				rhs := assignRHS(e)
+				rhs := schema.AssignRHS(e)
 				checkRoContExtract(rhs, e.Span)
 				if rhs != nil && e.Receiver != nil {
-					if elT, _, ok := parseArrayLikeElem(e.Receiver.Type); ok && elT != "" {
+					if elT, _, ok := types.ParseArrayLikeElem(e.Receiver.Type); ok && elT != "" {
 						checkReadonlyStripExpr(hf, rhs, elT, e.Span, 0)
 					}
 				}
@@ -9444,7 +9359,7 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 				if e.Op == "set" {
 					kT, vT := "", ""
 					if e.Receiver != nil {
-						kT, vT, _ = parseTwoGenericTypeArgs(removeNullishUnion(e.Receiver.Type), "Map")
+						kT, vT, _ = types.ParseTwoGenericArgs(types.RemoveNullishUnion(e.Receiver.Type), "Map")
 					}
 					for i, a := range e.Args {
 						checkRoContExtract(a, e.Span)
@@ -9462,7 +9377,7 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 				if e.Op == "add" {
 					elT := ""
 					if e.Receiver != nil {
-						elT, _ = parseGenericTypeArg(removeNullishUnion(e.Receiver.Type), "Set")
+						elT, _ = types.ParseGenericArg(types.RemoveNullishUnion(e.Receiver.Type), "Set")
 					}
 					for _, a := range e.Args {
 						checkRoContExtract(a, e.Span)
@@ -9478,7 +9393,7 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 				if e.Op != "indexOf" && e.Op != "includes" {
 					elT := ""
 					if e.Receiver != nil && (e.Op == "push" || e.Op == "unshift" || e.Op == "fill") {
-						elT, _, _ = parseArrayLikeElem(e.Receiver.Type)
+						elT, _, _ = types.ParseArrayLikeElem(e.Receiver.Type)
 					}
 					for _, a := range e.Args {
 						checkRoContExtract(a, e.Span)
@@ -9493,7 +9408,7 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 				if ownerT == "" && e.Receiver != nil {
 					ownerT = e.Receiver.Type
 				}
-				for _, arm := range splitUnionTopLevel(removeNullishUnion(ownerT)) {
+				for _, arm := range types.SplitUnionTopLevel(types.RemoveNullishUnion(ownerT)) {
 					if baseID := c.readonlyViewBase[arm]; baseID != "" {
 						baseName := baseID
 						if baseTD := c.typeByID[baseID]; baseTD != nil {
@@ -9515,7 +9430,7 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 				if ownerT == "" && e.Left.Receiver != nil {
 					ownerT = e.Left.Receiver.Type
 				}
-				for _, arm := range splitUnionTopLevel(removeNullishUnion(ownerT)) {
+				for _, arm := range types.SplitUnionTopLevel(types.RemoveNullishUnion(ownerT)) {
 					if baseID := c.readonlyViewBase[arm]; baseID != "" {
 						baseName := baseID
 						if baseTD := c.typeByID[baseID]; baseTD != nil {
@@ -9533,7 +9448,7 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 					}
 				}
 			} else if e.Kind == "method_call" && e.OwnerType != "" && e.Name != "" {
-				for _, arm := range splitUnionTopLevel(e.OwnerType) {
+				for _, arm := range types.SplitUnionTopLevel(e.OwnerType) {
 					if baseID := c.readonlyViewBase[arm]; baseID != "" {
 						baseTD := c.typeByID[baseID]
 						deepView := strings.HasPrefix(arm, "ro:deep:")
@@ -9558,7 +9473,7 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 					}
 				}
 			} else if (e.Kind == "prop_get" || e.Kind == "opt_prop") && e.OwnerType != "" && e.Name != "" {
-				for _, arm := range splitUnionTopLevel(e.OwnerType) {
+				for _, arm := range types.SplitUnionTopLevel(e.OwnerType) {
 					if baseID := c.readonlyViewBase[arm]; baseID != "" {
 						baseTD := c.typeByID[baseID]
 						deepView := strings.HasPrefix(arm, "ro:deep:")
@@ -9600,7 +9515,7 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 				}
 			}
 		}
-		walkHirStmts(hf.Body, func(st *tsfgHirStmt) {
+		schema.WalkStmts(hf.Body, func(st *schema.Stmt) {
 			switch st.Kind {
 			case "var":
 				if st.Expr != nil && st.Type != "" {
@@ -9617,7 +9532,7 @@ func (c *hirCompiler) checkReadonlyMethodMutations(fieldIdx *tsfgFieldClosureInd
 		}, onExpr)
 		for _, p := range hf.Params {
 			if p.DefaultVal != nil {
-				walkHirExpr(p.DefaultVal, onExpr)
+				schema.WalkExpr(p.DefaultVal, onExpr)
 				if p.Type != "" {
 					checkReadonlyStripExpr(hf, p.DefaultVal, p.Type, p.Span, 0)
 				}
@@ -9649,7 +9564,7 @@ type superCtorFlowTarget struct {
 // validateDerivedCtorSuperCFG verifies that an explicit derived class constructor
 // calls super() exactly once on every normal execution path (no missing/partial
 // super() on fallthrough or return, no duplicate super(), and no super() inside loops).
-func (c *hirCompiler) validateDerivedCtorSuperCFG(stmts []tsfgHirStmt, td *tsfgHirTypeDecl, sf *ast.SourceFile, ctorNode *ast.Node) {
+func (c *hirCompiler) validateDerivedCtorSuperCFG(stmts []schema.Stmt, td *schema.TypeDecl, sf *ast.SourceFile, ctorNode *ast.Node) {
 	if td == nil || td.BaseClass == "" {
 		return
 	}
@@ -9710,8 +9625,8 @@ func (c *hirCompiler) validateDerivedCtorSuperCFG(stmts []tsfgHirStmt, td *tsfgH
 		return out
 	}
 
-	var rootReceiverLocal func(e *tsfgHirExpr) string
-	rootReceiverLocal = func(e *tsfgHirExpr) string {
+	var rootReceiverLocal func(e *schema.Expr) string
+	rootReceiverLocal = func(e *schema.Expr) string {
 		for e != nil {
 			switch e.Kind {
 			case "local":
@@ -9732,8 +9647,8 @@ func (c *hirCompiler) validateDerivedCtorSuperCFG(stmts []tsfgHirStmt, td *tsfgH
 		return ""
 	}
 
-	var collectContainedLocals func(e *tsfgHirExpr, out *[]string, depth int)
-	collectContainedLocals = func(e *tsfgHirExpr, out *[]string, depth int) {
+	var collectContainedLocals func(e *schema.Expr, out *[]string, depth int)
+	collectContainedLocals = func(e *schema.Expr, out *[]string, depth int) {
 		if e == nil || depth > 12 {
 			return
 		}
@@ -9779,8 +9694,8 @@ func (c *hirCompiler) validateDerivedCtorSuperCFG(stmts []tsfgHirStmt, td *tsfgH
 		}
 	}
 
-	var linkFromRHS func(dst string, e *tsfgHirExpr, isMutStore bool, depth int)
-	linkFromRHS = func(dst string, e *tsfgHirExpr, isMutStore bool, depth int) {
+	var linkFromRHS func(dst string, e *schema.Expr, isMutStore bool, depth int)
+	linkFromRHS = func(dst string, e *schema.Expr, isMutStore bool, depth int) {
 		if dst == "" || e == nil || depth > 12 {
 			return
 		}
@@ -9884,7 +9799,7 @@ func (c *hirCompiler) validateDerivedCtorSuperCFG(stmts []tsfgHirStmt, td *tsfgH
 				markClosureCapturesEscaped(cid, seen)
 			}
 		}
-		walkHirStmts(fn.Body, nil, func(ex *tsfgHirExpr) {
+		schema.WalkStmts(fn.Body, nil, func(ex *schema.Expr) {
 			if ex == nil {
 				return
 			}
@@ -9929,8 +9844,8 @@ func (c *hirCompiler) validateDerivedCtorSuperCFG(stmts []tsfgHirStmt, td *tsfgH
 		}
 	}
 
-	var isFreshLocalContainerExpr func(e *tsfgHirExpr, depth int) bool
-	isFreshLocalContainerExpr = func(e *tsfgHirExpr, depth int) bool {
+	var isFreshLocalContainerExpr func(e *schema.Expr, depth int) bool
+	isFreshLocalContainerExpr = func(e *schema.Expr, depth int) bool {
 		if e == nil || depth > 12 {
 			return false
 		}
@@ -9968,8 +9883,8 @@ func (c *hirCompiler) validateDerivedCtorSuperCFG(stmts []tsfgHirStmt, td *tsfgH
 		return false
 	}
 
-	var markContainersEscaped func(e *tsfgHirExpr, depth int)
-	markContainersEscaped = func(e *tsfgHirExpr, depth int) {
+	var markContainersEscaped func(e *schema.Expr, depth int)
+	markContainersEscaped = func(e *schema.Expr, depth int) {
 		if e == nil || depth > 12 {
 			return
 		}
@@ -10026,7 +9941,7 @@ func (c *hirCompiler) validateDerivedCtorSuperCFG(stmts []tsfgHirStmt, td *tsfgH
 		}
 	}
 
-	var collectExprClosureIDs func(e *tsfgHirExpr, out *[]string)
+	var collectExprClosureIDs func(e *schema.Expr, out *[]string)
 	var collectFnBodyClosures func(fnID string, out *[]string, seen map[string]bool)
 	collectFnBodyClosures = func(fnID string, out *[]string, seen map[string]bool) {
 		if fnID == "" || seen[fnID] {
@@ -10037,7 +9952,7 @@ func (c *hirCompiler) validateDerivedCtorSuperCFG(stmts []tsfgHirStmt, td *tsfgH
 		if fn == nil {
 			return
 		}
-		walkHirStmts(fn.Body, nil, func(ex *tsfgHirExpr) {
+		schema.WalkStmts(fn.Body, nil, func(ex *schema.Expr) {
 			if ex == nil {
 				return
 			}
@@ -10051,7 +9966,7 @@ func (c *hirCompiler) validateDerivedCtorSuperCFG(stmts []tsfgHirStmt, td *tsfgH
 			}
 		})
 	}
-	collectExprClosureIDs = func(e *tsfgHirExpr, out *[]string) {
+	collectExprClosureIDs = func(e *schema.Expr, out *[]string) {
 		if e == nil {
 			return
 		}
@@ -10084,7 +9999,7 @@ func (c *hirCompiler) validateDerivedCtorSuperCFG(stmts []tsfgHirStmt, td *tsfgH
 		case "prop_get", "elem_get", "opt_prop", "opt_elem":
 			collectExprClosureIDs(e.Receiver, out)
 		case "arr_op", "map_op", "set_op":
-			if tsfgScalarTypes[e.Type] || e.Type == "string" || e.Type == "void" || e.Type == "null" || e.Type == "undefined" {
+			if prelude.ScalarTypes[e.Type] || e.Type == "string" || e.Type == "void" || e.Type == "null" || e.Type == "undefined" {
 				return
 			}
 			collectExprClosureIDs(e.Receiver, out)
@@ -10100,7 +10015,7 @@ func (c *hirCompiler) validateDerivedCtorSuperCFG(stmts []tsfgHirStmt, td *tsfgH
 				collectExprClosureIDs(p.Value, out)
 			}
 		case "call", "call_indirect", "method_call", "opt_call", "new":
-			if tsfgScalarTypes[e.Type] || e.Type == "string" || e.Type == "void" || e.Type == "null" || e.Type == "undefined" {
+			if prelude.ScalarTypes[e.Type] || e.Type == "string" || e.Type == "void" || e.Type == "null" || e.Type == "undefined" {
 				return
 			}
 			seen := map[string]bool{}
@@ -10137,7 +10052,7 @@ func (c *hirCompiler) validateDerivedCtorSuperCFG(stmts []tsfgHirStmt, td *tsfgH
 			}
 		}
 		used := false
-		walkHirStmts(fn.Body, nil, func(ex *tsfgHirExpr) {
+		schema.WalkStmts(fn.Body, nil, func(ex *schema.Expr) {
 			if used || ex == nil {
 				return
 			}
@@ -10164,8 +10079,8 @@ func (c *hirCompiler) validateDerivedCtorSuperCFG(stmts []tsfgHirStmt, td *tsfgH
 		return used
 	}
 
-	var exprHoldsThisClosure func(e *tsfgHirExpr) bool
-	exprHoldsThisClosure = func(e *tsfgHirExpr) bool {
+	var exprHoldsThisClosure func(e *schema.Expr) bool
+	exprHoldsThisClosure = func(e *schema.Expr) bool {
 		if e == nil {
 			return false
 		}
@@ -10183,12 +10098,12 @@ func (c *hirCompiler) validateDerivedCtorSuperCFG(stmts []tsfgHirStmt, td *tsfgH
 			}
 			return false
 		case "prop_get", "elem_get", "opt_prop", "opt_elem":
-			if tsfgScalarTypes[e.Type] || e.Type == "string" || e.Type == "void" || e.Type == "null" || e.Type == "undefined" {
+			if prelude.ScalarTypes[e.Type] || e.Type == "string" || e.Type == "void" || e.Type == "null" || e.Type == "undefined" {
 				return false
 			}
 			return exprHoldsThisClosure(e.Receiver)
 		case "arr_op", "map_op", "set_op":
-			if tsfgScalarTypes[e.Type] || e.Type == "string" || e.Type == "void" || e.Type == "null" || e.Type == "undefined" {
+			if prelude.ScalarTypes[e.Type] || e.Type == "string" || e.Type == "void" || e.Type == "null" || e.Type == "undefined" {
 				return false
 			}
 			if exprHoldsThisClosure(e.Receiver) {
@@ -10228,7 +10143,7 @@ func (c *hirCompiler) validateDerivedCtorSuperCFG(stmts []tsfgHirStmt, td *tsfgH
 				}
 			}
 		case "call", "call_indirect", "method_call", "opt_call", "new":
-			if tsfgScalarTypes[e.Type] || e.Type == "string" || e.Type == "void" || e.Type == "null" || e.Type == "undefined" {
+			if prelude.ScalarTypes[e.Type] || e.Type == "string" || e.Type == "void" || e.Type == "null" || e.Type == "undefined" {
 				return false
 			}
 			if e.Target != "" && closureUsesThis(e.Target, map[string]bool{}) {
@@ -10241,7 +10156,7 @@ func (c *hirCompiler) validateDerivedCtorSuperCFG(stmts []tsfgHirStmt, td *tsfgH
 		return false
 	}
 
-	recordVarClosure := func(varName string, rhs *tsfgHirExpr, propagateToAliases bool) {
+	recordVarClosure := func(varName string, rhs *schema.Expr, propagateToAliases bool) {
 		if varName == "" || rhs == nil {
 			return
 		}
@@ -10281,12 +10196,12 @@ func (c *hirCompiler) validateDerivedCtorSuperCFG(stmts []tsfgHirStmt, td *tsfgH
 		}
 	}
 
-	reportPreSuperThis := func(sp tsfgHirSpan, msg string) {
+	reportPreSuperThis := func(sp schema.Span, msg string) {
 		if preSuperThisReported {
 			return
 		}
 		preSuperThisReported = true
-		c.appendDiag(tsfgHirDiagnostic{
+		c.appendDiag(schema.Diagnostic{
 			Code:     "r01-ctor-super",
 			RuleID:   "r01-classes",
 			Phase:    "semantic",
@@ -10296,7 +10211,7 @@ func (c *hirCompiler) validateDerivedCtorSuperCFG(stmts []tsfgHirStmt, td *tsfgH
 		})
 	}
 
-	reportDup := func(sp tsfgHirSpan, inLoop bool) {
+	reportDup := func(sp schema.Span, inLoop bool) {
 		if dupReported {
 			return
 		}
@@ -10305,7 +10220,7 @@ func (c *hirCompiler) validateDerivedCtorSuperCFG(stmts []tsfgHirStmt, td *tsfgH
 		if inLoop {
 			msg = fmt.Sprintf("derived class '%s' constructor may call super() multiple times inside a loop", td.Name)
 		}
-		c.appendDiag(tsfgHirDiagnostic{
+		c.appendDiag(schema.Diagnostic{
 			Code:     "r01-ctor-super",
 			RuleID:   "r01-classes",
 			Phase:    "semantic",
@@ -10315,8 +10230,8 @@ func (c *hirCompiler) validateDerivedCtorSuperCFG(stmts []tsfgHirStmt, td *tsfgH
 		})
 	}
 
-	var evalExpr func(e *tsfgHirExpr, in superCtorState, emit bool, inLoop bool) superCtorState
-	evalExpr = func(e *tsfgHirExpr, in superCtorState, emit bool, inLoop bool) superCtorState {
+	var evalExpr func(e *schema.Expr, in superCtorState, emit bool, inLoop bool) superCtorState
+	evalExpr = func(e *schema.Expr, in superCtorState, emit bool, inLoop bool) superCtorState {
 		if e == nil || !in.reachable() {
 			return in
 		}
@@ -10511,10 +10426,10 @@ func (c *hirCompiler) validateDerivedCtorSuperCFG(stmts []tsfgHirStmt, td *tsfgH
 		return nil
 	}
 
-	var walkStmts func(list []tsfgHirStmt, in superCtorState, emit bool, inLoop bool, tryThrown *superCtorState) superCtorState
-	var walkStmt func(st tsfgHirStmt, in superCtorState, emit bool, inLoop bool, label string, tryThrown *superCtorState) superCtorState
+	var walkStmts func(list []schema.Stmt, in superCtorState, emit bool, inLoop bool, tryThrown *superCtorState) superCtorState
+	var walkStmt func(st schema.Stmt, in superCtorState, emit bool, inLoop bool, label string, tryThrown *superCtorState) superCtorState
 
-	walkStmts = func(list []tsfgHirStmt, in superCtorState, emit bool, inLoop bool, tryThrown *superCtorState) superCtorState {
+	walkStmts = func(list []schema.Stmt, in superCtorState, emit bool, inLoop bool, tryThrown *superCtorState) superCtorState {
 		cur := in
 		for _, st := range list {
 			if !cur.reachable() {
@@ -10531,7 +10446,7 @@ func (c *hirCompiler) validateDerivedCtorSuperCFG(stmts []tsfgHirStmt, td *tsfgH
 		return cur
 	}
 
-	walkStmt = func(st tsfgHirStmt, in superCtorState, emit bool, inLoop bool, label string, tryThrown *superCtorState) superCtorState {
+	walkStmt = func(st schema.Stmt, in superCtorState, emit bool, inLoop bool, label string, tryThrown *superCtorState) superCtorState {
 		if !in.reachable() {
 			return in
 		}

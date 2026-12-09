@@ -2,7 +2,7 @@
 // Unified Official Go TypeScript 7.0.2 -> Canonical Typed HIR (`tsfg.hir.v1`) Compiler.
 // Replaces all ad-hoc JS source rewriting and regex validation with genuine TS 7.0.2 AST,
 // Binder, TypeChecker, Control-Flow Narrowing, Module Resolution, and Monomorphization.
-package main
+package hir
 
 import (
 	"context"
@@ -24,6 +24,11 @@ import (
 	"github.com/microsoft/typescript-go/internal/json"
 	"github.com/microsoft/typescript-go/internal/locale"
 	"github.com/microsoft/typescript-go/internal/scanner"
+	"github.com/microsoft/typescript-go/internal/tsfg/borrow"
+	"github.com/microsoft/typescript-go/internal/tsfg/compat"
+	"github.com/microsoft/typescript-go/internal/tsfg/prelude"
+	"github.com/microsoft/typescript-go/internal/tsfg/schema"
+	"github.com/microsoft/typescript-go/internal/tsfg/types"
 	"github.com/microsoft/typescript-go/internal/tsoptions"
 	"github.com/microsoft/typescript-go/internal/tspath"
 	"github.com/microsoft/typescript-go/internal/vfs/vfstest"
@@ -55,7 +60,7 @@ type pendingHoistedFn struct {
 	preScope *hirScope
 	lowered  bool
 	lowering bool
-	clExpr   *tsfgHirExpr
+	clExpr   *schema.Expr
 }
 
 type hirScope struct {
@@ -75,26 +80,26 @@ type typeNodeBinding struct {
 }
 
 type hirFnBuild struct {
-	fn           *tsfgHirFunction
+	fn           *schema.Function
 	parent       *hirFnBuild
 	file         *ast.SourceFile
 	ownerClass   string
 	typeSubst    map[string]string
 	checkerSubst map[*checker.Type]*checker.Type
-	envSlots     []tsfgHirCapture
+	envSlots     []schema.Capture
 	envBySym     map[*ast.Symbol]int
-	captures     []tsfgHirCapture
-	capBySym     map[*ast.Symbol]tsfgHirCapture
+	captures     []schema.Capture
+	capBySym     map[*ast.Symbol]schema.Capture
 	closureSeq   int
 	tempSeq      int
-	tempDecls    []tsfgHirStmt
+	tempDecls    []schema.Stmt
 	effects      map[string]bool
 	directCalls  map[string]bool
 }
 
 type hirCompiler struct {
 	ctx     context.Context
-	req     tsfgHirRequest
+	req     schema.Request
 	program *compiler.Program
 	check   *checker.Checker
 	target  string
@@ -103,16 +108,16 @@ type hirCompiler struct {
 	allNonPrelude    []*ast.SourceFile // includes user .d.ts files for prohibition validation
 	fileByPath       map[string]*ast.SourceFile
 
-	diags                  []tsfgHirDiagnostic
-	rootDiags              []tsfgHirDiagnostic
-	otherDiags             []tsfgHirDiagnostic
+	diags                  []schema.Diagnostic
+	rootDiags              []schema.Diagnostic
+	otherDiags             []schema.Diagnostic
 	rootPath               string
 	continueForLsp         bool
 	rootUpstreamDiagCount  int
 	otherUpstreamDiagCount int
 	speculativeDepth       int
 	speculativeErrors      int
-	speculativeDiags       []tsfgHirDiagnostic
+	speculativeDiags       []schema.Diagnostic
 
 	// Symbol -> lowered IDs & declarations
 	typeAliases  map[*ast.Symbol]*ast.Node
@@ -122,13 +127,13 @@ type hirCompiler struct {
 	ifaceMergedDecls map[*ast.Symbol][]*ast.Node
 	funcDecls        map[*ast.Symbol]*ast.Node
 	ambientFuncDecls map[*ast.Symbol]*ast.Node
-	globalDecls      map[*ast.Symbol]*tsfgHirGlobal
-	globalByID       map[string]*tsfgHirGlobal
+	globalDecls      map[*ast.Symbol]*schema.Global
+	globalByID       map[string]*schema.Global
 
 	// Anonymous `export default function/class` and `export default <expr>` lookup by AST node
-	anonClassByNode    map[*ast.Node]*tsfgHirTypeDecl
-	anonFnByNode       map[*ast.Node]*tsfgHirFunction
-	exportAssignByNode map[*ast.Node]*tsfgHirGlobal
+	anonClassByNode    map[*ast.Node]*schema.TypeDecl
+	anonFnByNode       map[*ast.Node]*schema.Function
+	exportAssignByNode map[*ast.Node]*schema.Global
 
 	// On-demand lowering lookup for unannotated forward-called functions/methods/globals/nested-fns
 	fnDeclByID       map[string]*ast.Node
@@ -142,7 +147,6 @@ type hirCompiler struct {
 	populatingType     map[string]bool
 	populatedType      map[string]bool
 	circularClassDecls map[*ast.Node]bool
-	compatInvOk        map[string]bool
 	fnHeaderDone           map[string]bool
 	lspInferringNodes      map[*ast.Node]bool
 	lspIncompleteTemplates map[string]bool
@@ -150,7 +154,7 @@ type hirCompiler struct {
 	lspHitActiveTemplate   int
 	lspQueryActive         bool
 	inferringPreScan       bool
-	fnExprBySym      map[*ast.Symbol]*tsfgHirFunction
+	fnExprBySym      map[*ast.Symbol]*schema.Function
 	pendingNestedFns map[*ast.Symbol]*pendingHoistedFn
 
 	// Symbol-keyed pre-scan of all captured bindings, captured `this` methods, env-needing fns, & loop fresh-env markers
@@ -161,26 +165,24 @@ type hirCompiler struct {
 	loopFreshEnvs   map[*ast.Node]bool
 
 	// Lowered tables
-	types            []*tsfgHirTypeDecl
-	typeByID         map[string]*tsfgHirTypeDecl
-	typeBySym        map[*ast.Symbol]*tsfgHirTypeDecl
-	structLits       map[string]*tsfgHirTypeDecl
+	types            []*schema.TypeDecl
+	typeByID         map[string]*schema.TypeDecl
+	typeBySym        map[*ast.Symbol]*schema.TypeDecl
+	structLits       map[string]*schema.TypeDecl
 	readonlyViewBase       map[string]string
 	readonlyGuardedMembers map[string]map[string]bool
 	pendingMappedTypes     map[string][]*pendingMappedType
-	declInjectiveTPs       map[*ast.Node]map[string]bool
-	declInjectiveActive    map[*ast.Node]bool
 	nextTypeID             int
 
-	globals     []*tsfgHirGlobal
-	functions   []*tsfgHirFunction
-	fnByID      map[string]*tsfgHirFunction
-	fnBySym     map[*ast.Symbol]*tsfgHirFunction
-	staticGetterBySym map[*ast.Symbol]*tsfgHirFunction
-	staticSetterBySym map[*ast.Symbol]*tsfgHirFunction
+	globals     []*schema.Global
+	functions   []*schema.Function
+	fnByID      map[string]*schema.Function
+	fnBySym     map[*ast.Symbol]*schema.Function
+	staticGetterBySym map[*ast.Symbol]*schema.Function
+	staticSetterBySym map[*ast.Symbol]*schema.Function
 	fnBuilds    map[string]*hirFnBuild
-	modules     []*tsfgHirModule
-	moduleByPth map[string]*tsfgHirModule
+	modules     []*schema.Module
+	moduleByPth map[string]*schema.Module
 
 	// Generic monomorphization caches & per-class type parameter substitutions
 	monoFnCache        map[string]string // key -> functionId
@@ -197,10 +199,6 @@ type hirCompiler struct {
 	monoVirtualGenericSpecs    []monoVirtualGenericSpec
 	monoVirtualSpecSeen        map[string]bool
 	monoVirtualOverrideChecked map[string]bool
-	compatActive               map[string]bool
-	downcastActive             map[string]bool
-	subActive                  map[string]bool
-	mutInvActive               map[string]bool
 	checkerTypeActive          map[*checker.Type]bool
 	syntaxBrokenFiles          map[string]bool
 	synDiagsByFile             map[string][]*ast.Diagnostic
@@ -225,13 +223,11 @@ type hirCompiler struct {
 	typeBudgetReported         bool
 	synthInferDepth            int
 	structLitOpenVal            map[string]string
-	borrowObjLitScanned         bool
-	borrowObjLitCallables       map[string][]string
-	borrowObjLitCallableUnknown map[string]bool
 	monoDepth                   int
 	monoCount                   int
 	anonSeq                     int
-	compatFallbackNode          *ast.Node
+	compatChecker *compat.Checker
+	borrowChecker *borrow.Checker
 }
 
 type tupleOptEntry struct {
@@ -240,7 +236,7 @@ type tupleOptEntry struct {
 }
 
 type pendingMappedType struct {
-	td            *tsfgHirTypeDecl
+	td            *schema.TypeDecl
 	baseID        string
 	targetT       string
 	mt            *ast.MappedTypeNode
@@ -255,7 +251,7 @@ func (c *hirCompiler) isTypeActivelyPopulating(t string) (string, bool) {
 	if t == "" {
 		return "", false
 	}
-	for _, arm := range splitUnionTopLevel(t) {
+	for _, arm := range types.SplitUnionTopLevel(t) {
 		if c.populatingType[arm] {
 			return arm, true
 		}
@@ -283,7 +279,7 @@ func (c *hirCompiler) flushPendingMappedTypes(baseID string) {
 }
 
 type monoVirtualGenericSpec struct {
-	baseTD     *tsfgHirTypeDecl
+	baseTD     *schema.TypeDecl
 	methodName string
 	specMName  string
 	baseFnID   string
@@ -297,7 +293,7 @@ type monoVirtualGenericSpec struct {
 type pendingMonoClass struct {
 	sf       *ast.SourceFile
 	decl     *ast.Node
-	td       *tsfgHirTypeDecl
+	td       *schema.TypeDecl
 	subst    map[string]string
 	chkSubst map[*checker.Type]*checker.Type
 }
@@ -330,59 +326,15 @@ func isAsciiDrivePrefix(p string) bool {
 	return len(p) >= 2 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':'
 }
 
-func isWindowsDrivePath(p string) bool {
-	return len(p) >= 3 && isAsciiDrivePrefix(p) && p[2] == '/'
-}
 
 func isTsfgSourcePath(p string) bool {
 	base := strings.ToLower(path.Base(p))
 	return strings.HasSuffix(base, ".ts") && base != ".ts" && base != ".d.ts"
 }
 
-func isThisParamNode(p *ast.Node) bool {
-	return p != nil && ast.IsThisParameter(p)
-}
-
-func filterThisParamNodes(nodes []*ast.Node) []*ast.Node {
-	if len(nodes) == 0 {
-		return nil
-	}
-	hasThis := false
-	for _, p := range nodes {
-		if isThisParamNode(p) {
-			hasThis = true
-			break
-		}
-	}
-	if !hasThis {
-		return nodes
-	}
-	out := make([]*ast.Node, 0, len(nodes))
-	for _, p := range nodes {
-		if !isThisParamNode(p) {
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-func runtimeParamNodes(pl *ast.NodeList) []*ast.Node {
-	if pl == nil {
-		return nil
-	}
-	return filterThisParamNodes(pl.Nodes)
-}
-
-func isTsfgPreludePath(p string) bool {
-	if p == tsfgUnifiedPreludePath {
-		return true
-	}
-	return isWindowsDrivePath(p) && strings.EqualFold(p[2:], tsfgUnifiedPreludePath)
-}
-
 func normalizeVirtualPath(p string) string {
 	p = strings.ReplaceAll(p, "\\", "/")
-	if isWindowsDrivePath(p) {
+	if prelude.IsWindowsDrivePath(p) {
 		n := tspath.RemoveTrailingDirectorySeparator(tspath.NormalizePath(p))
 		if len(n) >= 2 {
 			n = strings.ToUpper(n[:1]) + n[1:]
@@ -402,7 +354,7 @@ func lookupFileMap(fileMap map[string]*ast.SourceFile, p string) *ast.SourceFile
 	if sf := fileMap[p]; sf != nil {
 		return sf
 	}
-	if isWindowsDrivePath(p) {
+	if prelude.IsWindowsDrivePath(p) {
 		for k, sf := range fileMap {
 			if strings.EqualFold(k, p) {
 				return sf
@@ -416,7 +368,7 @@ func sameVirtualPath(a, b string) bool {
 	if a == b {
 		return true
 	}
-	if isWindowsDrivePath(a) && isWindowsDrivePath(b) {
+	if prelude.IsWindowsDrivePath(a) && prelude.IsWindowsDrivePath(b) {
 		return strings.EqualFold(a, b)
 	}
 	return false
@@ -426,7 +378,7 @@ func stripUtf8Bom(s string) string {
 	return strings.TrimPrefix(s, "\uFEFF")
 }
 
-func writeHirResp(output io.Writer, resp tsfgHirResponse) error {
+func writeHirResp(output io.Writer, resp schema.Response) error {
 	encoded, err := json.Marshal(resp, json.Deterministic(true))
 	if err != nil {
 		return fmt.Errorf("tsfg-hir-v1: failed to encode response: %w", err)
@@ -439,28 +391,28 @@ func writeHirResp(output io.Writer, resp tsfgHirResponse) error {
 func runTsfgHirV1(ctx context.Context, input io.Reader, output io.Writer) error {
 	raw, err := io.ReadAll(io.LimitReader(input, tsfgMaxHirRequestBytes+1))
 	if err != nil {
-		return writeHirResp(output, tsfgHirResponse{
+		return writeHirResp(output, schema.Response{
 			Status: "error",
-			Diagnostics: []tsfgHirDiagnostic{{
+			Diagnostics: []schema.Diagnostic{{
 				Code: "r01-d-input", RuleID: "r01-input-boundary", Phase: "input", Severity: "error",
 				Message: fmt.Sprintf("failed to read stdin: %v", err),
 			}},
 		})
 	}
 	if len(raw) > tsfgMaxHirRequestBytes {
-		return writeHirResp(output, tsfgHirResponse{
+		return writeHirResp(output, schema.Response{
 			Status: "error",
-			Diagnostics: []tsfgHirDiagnostic{{
+			Diagnostics: []schema.Diagnostic{{
 				Code: "r01-d-input", RuleID: "r01-input-boundary", Phase: "input", Severity: "error",
 				Message: fmt.Sprintf("request exceeds maximum size of %d bytes", tsfgMaxHirRequestBytes),
 			}},
 		})
 	}
-	var req tsfgHirRequest
+	var req schema.Request
 	if err := json.Unmarshal(raw, &req); err != nil {
-		return writeHirResp(output, tsfgHirResponse{
+		return writeHirResp(output, schema.Response{
 			Status: "error",
-			Diagnostics: []tsfgHirDiagnostic{{
+			Diagnostics: []schema.Diagnostic{{
 				Code: "r01-d-input", RuleID: "r01-input-boundary", Phase: "input", Severity: "error",
 				Message: fmt.Sprintf("invalid JSON request: %v", err),
 			}},
@@ -505,29 +457,29 @@ func isInvalidNormalizedVfsPath(p string) bool {
 	return false
 }
 
-func buildTsfgProgram(req tsfgHirRequest) (*compiler.Program, map[string]*ast.SourceFile, []tsfgHirDiagnostic) {
-	var preDiags []tsfgHirDiagnostic
+func buildTsfgProgram(req schema.Request) (*compiler.Program, map[string]*ast.SourceFile, []schema.Diagnostic) {
+	var preDiags []schema.Diagnostic
 	winDrive := ""
 	if !isInvalidVirtualFilePath(req.RootFile) {
-		if rn := normalizeVirtualPath(req.RootFile); isWindowsDrivePath(rn) {
+		if rn := normalizeVirtualPath(req.RootFile); prelude.IsWindowsDrivePath(rn) {
 			winDrive = rn[:2]
 		}
 	}
 	for _, f := range req.Files {
 		if !isJsFilePath(f.Path) && !isInvalidVirtualFilePath(f.Path) {
-			if np := normalizeVirtualPath(f.Path); isWindowsDrivePath(np) && winDrive == "" {
+			if np := normalizeVirtualPath(f.Path); prelude.IsWindowsDrivePath(np) && winDrive == "" {
 				winDrive = np[:2]
 			}
 		}
 	}
-	preludePath := tsfgUnifiedPreludePath
+	preludePath := prelude.Path
 	hostRoot := "/src"
 	if winDrive != "" {
-		preludePath = winDrive + tsfgUnifiedPreludePath
+		preludePath = winDrive + prelude.Path
 		hostRoot = winDrive + "/"
 	}
 	contents := map[string]string{
-		preludePath: tsfgUnifiedPreludeDts,
+		preludePath: prelude.Dts,
 	}
 	fileNames := []string{preludePath}
 	seenKey := func(p string) string {
@@ -550,63 +502,63 @@ func buildTsfgProgram(req tsfgHirRequest) (*compiler.Program, map[string]*ast.So
 
 	for _, f := range req.Files {
 		if isInvalidVirtualFilePath(f.Path) {
-			preDiags = append(preDiags, tsfgHirDiagnostic{
+			preDiags = append(preDiags, schema.Diagnostic{
 				Code:     "r01-d-input",
 				RuleID:   "r01-input-boundary",
 				Phase:    "input",
 				Severity: "error",
 				Message:  fmt.Sprintf("invalid virtual file path '%s'", f.Path),
-				Span:     tsfgHirSpan{File: f.Path},
+				Span:     schema.Span{File: f.Path},
 			})
 			continue
 		}
 		if isJsFilePath(f.Path) {
-			preDiags = append(preDiags, tsfgHirDiagnostic{
+			preDiags = append(preDiags, schema.Diagnostic{
 				Code:     "r01-forbid-js-file",
 				RuleID:   "r01-forbid-js-file",
 				Phase:    "input",
 				Severity: "error",
 				Message:  fmt.Sprintf("JS input file '%s' is forbidden in tsfg", f.Path),
-				Span:     tsfgHirSpan{File: f.Path},
+				Span:     schema.Span{File: f.Path},
 			})
 			continue
 		}
 		np := normalizeVirtualPath(f.Path)
 		if isInvalidNormalizedVfsPath(np) {
-			preDiags = append(preDiags, tsfgHirDiagnostic{
+			preDiags = append(preDiags, schema.Diagnostic{
 				Code:     "r01-d-input",
 				RuleID:   "r01-input-boundary",
 				Phase:    "input",
 				Severity: "error",
 				Message:  fmt.Sprintf("invalid normalized file path '%s' (from '%s')", np, f.Path),
-				Span:     tsfgHirSpan{File: f.Path},
+				Span:     schema.Span{File: f.Path},
 			})
 			continue
 		}
 		if !isTsfgSourcePath(np) {
-			preDiags = append(preDiags, tsfgHirDiagnostic{
+			preDiags = append(preDiags, schema.Diagnostic{
 				Code:     "r01-d-input",
 				RuleID:   "r01-input-boundary",
 				Phase:    "input",
 				Severity: "error",
 				Message:  fmt.Sprintf("unsupported input file extension '%s'; only '.ts' and '.d.ts' files are supported", f.Path),
-				Span:     tsfgHirSpan{File: f.Path},
+				Span:     schema.Span{File: f.Path},
 			})
 			continue
 		}
-		if isTsfgPreludePath(np) {
-			preDiags = append(preDiags, tsfgHirDiagnostic{
+		if prelude.IsPath(np) {
+			preDiags = append(preDiags, schema.Diagnostic{
 				Code:     "r01-reserved-path",
 				RuleID:   "r01-input-boundary",
 				Phase:    "input",
 				Severity: "error",
-				Message:  fmt.Sprintf("input path '%s' collides with reserved tsfg prelude path '%s'", f.Path, tsfgUnifiedPreludePath),
-				Span:     tsfgHirSpan{File: f.Path},
+				Message:  fmt.Sprintf("input path '%s' collides with reserved tsfg prelude path '%s'", f.Path, prelude.Path),
+				Span:     schema.Span{File: f.Path},
 			})
 			continue
 		}
 		vfsPath := np
-		if winDrive != "" && !isWindowsDrivePath(vfsPath) {
+		if winDrive != "" && !prelude.IsWindowsDrivePath(vfsPath) {
 			// Ensure vfstest.FromMap never receives mixed POSIX and Windows paths.
 			vfsPath = tspath.RemoveTrailingDirectorySeparator(tspath.NormalizePath(winDrive + "/" + strings.TrimPrefix(vfsPath, "/")))
 		}
@@ -622,25 +574,25 @@ func buildTsfgProgram(req tsfgHirRequest) (*compiler.Program, map[string]*ast.So
 			vfsAlias[np] = vfsPath
 		}
 		if isInvalidNormalizedVfsPath(vfsPath) || !tspath.IsRootedDiskPath(vfsPath) || tspath.RemoveTrailingDirectorySeparator(tspath.NormalizePath(vfsPath)) != vfsPath {
-			preDiags = append(preDiags, tsfgHirDiagnostic{
+			preDiags = append(preDiags, schema.Diagnostic{
 				Code:     "r01-d-input",
 				RuleID:   "r01-input-boundary",
 				Phase:    "input",
 				Severity: "error",
 				Message:  fmt.Sprintf("invalid virtual VFS path '%s' (from '%s')", vfsPath, f.Path),
-				Span:     tsfgHirSpan{File: f.Path},
+				Span:     schema.Span{File: f.Path},
 			})
 			continue
 		}
 		sk := seenKey(vfsPath)
 		if seen[sk] {
-			preDiags = append(preDiags, tsfgHirDiagnostic{
+			preDiags = append(preDiags, schema.Diagnostic{
 				Code:     "r01-duplicate-file",
 				RuleID:   "r01-input-boundary",
 				Phase:    "input",
 				Severity: "error",
 				Message:  fmt.Sprintf("duplicate normalized input path '%s' (from '%s')", np, f.Path),
-				Span:     tsfgHirSpan{File: f.Path},
+				Span:     schema.Span{File: f.Path},
 			})
 			continue
 		}
@@ -661,7 +613,7 @@ func buildTsfgProgram(req tsfgHirRequest) (*compiler.Program, map[string]*ast.So
 		cur := p
 		for {
 			dir := path.Dir(cur)
-			if dir == "" || dir == cur || dir == "/" || dir == "." || (isWindowsDrivePath(dir) && len(dir) <= 3) {
+			if dir == "" || dir == cur || dir == "/" || dir == "." || (prelude.IsWindowsDrivePath(dir) && len(dir) <= 3) {
 				break
 			}
 			ancestorDirs[seenKey(dir)] = true
@@ -674,13 +626,13 @@ func buildTsfgProgram(req tsfgHirRequest) (*compiler.Program, map[string]*ast.So
 	}
 	for _, ent := range candidates {
 		if ancestorDirs[ent.sk] {
-			preDiags = append(preDiags, tsfgHirDiagnostic{
+			preDiags = append(preDiags, schema.Diagnostic{
 				Code:     "r01-d-input",
 				RuleID:   "r01-input-boundary",
 				Phase:    "input",
 				Severity: "error",
 				Message:  fmt.Sprintf("input path '%s' collides with a directory prefix of another file", ent.rawPath),
-				Span:     tsfgHirSpan{File: ent.rawPath},
+				Span:     schema.Span{File: ent.rawPath},
 			})
 			continue
 		}
@@ -732,13 +684,13 @@ func buildTsfgProgram(req tsfgHirRequest) (*compiler.Program, map[string]*ast.So
 			continue
 		}
 		if lookupFileMap(fileMap, ent.vfsPath) == nil && lookupFileMap(fileMap, ent.np) == nil {
-			preDiags = append(preDiags, tsfgHirDiagnostic{
+			preDiags = append(preDiags, schema.Diagnostic{
 				Code:     "r01-d-input",
 				RuleID:   "r01-input-boundary",
 				Phase:    "input",
 				Severity: "error",
 				Message:  fmt.Sprintf("failed to load input file '%s' into TypeScript program", ent.rawPath),
-				Span:     tsfgHirSpan{File: ent.rawPath},
+				Span:     schema.Span{File: ent.rawPath},
 			})
 		}
 	}
@@ -770,20 +722,20 @@ func isUnsupportedTargetTriple(target string) bool {
 	return true
 }
 
-func compileTsfgHirV1(ctx context.Context, req tsfgHirRequest) tsfgHirResponse {
+func compileTsfgHirV1(ctx context.Context, req schema.Request) schema.Response {
 	if isUnsupportedTargetTriple(req.Target) {
-		return tsfgHirResponse{
+		return schema.Response{
 			Status: "error",
-			Diagnostics: []tsfgHirDiagnostic{{
+			Diagnostics: []schema.Diagnostic{{
 				Code: "r01-d-input", RuleID: "r01-input-boundary", Phase: "input", Severity: "error",
 				Message: fmt.Sprintf("unsupported target '%s'; tsfg requires a 64-bit target architecture (isize/usize are 64-bit)", req.Target),
 			}},
 		}
 	}
 	if len(req.Files) == 0 {
-		return tsfgHirResponse{
+		return schema.Response{
 			Status: "error",
-			Diagnostics: []tsfgHirDiagnostic{{
+			Diagnostics: []schema.Diagnostic{{
 				Code: "r01-d-input", RuleID: "r01-input", Phase: "input", Severity: "error",
 				Message: "at least one TypeScript source file is required",
 			}},
@@ -795,7 +747,7 @@ func compileTsfgHirV1(ctx context.Context, req tsfgHirRequest) tsfgHirResponse {
 		preDiags = preDiags[:tsfgMaxDiagnostics]
 	}
 	if len(preDiags) > 0 {
-		return tsfgHirResponse{Status: "error", Diagnostics: preDiags}
+		return schema.Response{Status: "error", Diagnostics: preDiags}
 	}
 	return compileTsfgHirWithProgram(ctx, prog, fileMap, req, false)
 }
@@ -804,7 +756,7 @@ func compileTsfgHirV1(ctx context.Context, req tsfgHirRequest) tsfgHirResponse {
 // and canonical HIR lowering on an already-constructed Program. When continueForLsp is true,
 // declaration-local R01/@value/kernel diagnostics are still collected even if another declaration
 // has syntax/type/prohibition errors.
-func newHirCompiler(ctx context.Context, prog *compiler.Program, fileMap map[string]*ast.SourceFile, req tsfgHirRequest, rootPath string, continueForLsp bool) *hirCompiler {
+func newHirCompiler(ctx context.Context, prog *compiler.Program, fileMap map[string]*ast.SourceFile, req schema.Request, rootPath string, continueForLsp bool) *hirCompiler {
 	target := req.Target
 	if target == "" {
 		target = "windows-x86_64-msvc"
@@ -824,11 +776,11 @@ func newHirCompiler(ctx context.Context, prog *compiler.Program, fileMap map[str
 		ifaceMergedDecls:           map[*ast.Symbol][]*ast.Node{},
 		funcDecls:                  map[*ast.Symbol]*ast.Node{},
 		ambientFuncDecls:           map[*ast.Symbol]*ast.Node{},
-		globalDecls:                map[*ast.Symbol]*tsfgHirGlobal{},
-		globalByID:                 map[string]*tsfgHirGlobal{},
-		anonClassByNode:            map[*ast.Node]*tsfgHirTypeDecl{},
-		anonFnByNode:               map[*ast.Node]*tsfgHirFunction{},
-		exportAssignByNode:         map[*ast.Node]*tsfgHirGlobal{},
+		globalDecls:                map[*ast.Symbol]*schema.Global{},
+		globalByID:                 map[string]*schema.Global{},
+		anonClassByNode:            map[*ast.Node]*schema.TypeDecl{},
+		anonFnByNode:               map[*ast.Node]*schema.Function{},
+		exportAssignByNode:         map[*ast.Node]*schema.Global{},
 		fnDeclByID:                 map[string]*ast.Node{},
 		methodDeclByID:             map[string]*ast.Node{},
 		globalDeclByID:             map[string]*ast.Node{},
@@ -840,28 +792,26 @@ func newHirCompiler(ctx context.Context, prog *compiler.Program, fileMap map[str
 		populatedType:              map[string]bool{},
 		circularClassDecls:         map[*ast.Node]bool{},
 		fnHeaderDone:               map[string]bool{},
-		fnExprBySym:                map[*ast.Symbol]*tsfgHirFunction{},
+		fnExprBySym:                map[*ast.Symbol]*schema.Function{},
 		pendingNestedFns:           map[*ast.Symbol]*pendingHoistedFn{},
 		capturedSyms:               map[*ast.Symbol]bool{},
 		capturedDecls:              map[*ast.Node]bool{},
 		thisCapturedFns:            map[*ast.Node]bool{},
 		fnNeedsEnv:                 map[*ast.Node]bool{},
 		loopFreshEnvs:              map[*ast.Node]bool{},
-		typeByID:                   map[string]*tsfgHirTypeDecl{},
-		typeBySym:                  map[*ast.Symbol]*tsfgHirTypeDecl{},
-		structLits:                 map[string]*tsfgHirTypeDecl{},
+		typeByID:                   map[string]*schema.TypeDecl{},
+		typeBySym:                  map[*ast.Symbol]*schema.TypeDecl{},
+		structLits:                 map[string]*schema.TypeDecl{},
 		readonlyViewBase:           map[string]string{},
 		readonlyGuardedMembers:     map[string]map[string]bool{},
 		pendingMappedTypes:         map[string][]*pendingMappedType{},
-		declInjectiveTPs:           map[*ast.Node]map[string]bool{},
-		declInjectiveActive:        map[*ast.Node]bool{},
 		nextTypeID:                 100,
-		fnByID:                     map[string]*tsfgHirFunction{},
-		fnBySym:                    map[*ast.Symbol]*tsfgHirFunction{},
-		staticGetterBySym:          map[*ast.Symbol]*tsfgHirFunction{},
-		staticSetterBySym:          map[*ast.Symbol]*tsfgHirFunction{},
+		fnByID:                     map[string]*schema.Function{},
+		fnBySym:                    map[*ast.Symbol]*schema.Function{},
+		staticGetterBySym:          map[*ast.Symbol]*schema.Function{},
+		staticSetterBySym:          map[*ast.Symbol]*schema.Function{},
 		fnBuilds:                   map[string]*hirFnBuild{},
-		moduleByPth:                map[string]*tsfgHirModule{},
+		moduleByPth:                map[string]*schema.Module{},
 		monoFnCache:                map[string]string{},
 		monoClassCache:             map[string]string{},
 		monoIfaceCache:             map[string]string{},
@@ -874,10 +824,6 @@ func newHirCompiler(ctx context.Context, prog *compiler.Program, fileMap map[str
 		unannotatedFnIDs:           map[string]bool{},
 		monoVirtualSpecSeen:        map[string]bool{},
 		monoVirtualOverrideChecked: map[string]bool{},
-		compatActive:               map[string]bool{},
-		downcastActive:             map[string]bool{},
-		subActive:                  map[string]bool{},
-		mutInvActive:               map[string]bool{},
 		checkerTypeActive:          map[*checker.Type]bool{},
 		syntaxBrokenFiles:          map[string]bool{},
 		synDiagsByFile:             map[string][]*ast.Diagnostic{},
@@ -892,11 +838,12 @@ func newHirCompiler(ctx context.Context, prog *compiler.Program, fileMap map[str
 		recursiveAliasMemo:         map[*ast.Symbol]bool{},
 		structLitOpenVal:           map[string]string{},
 	}
+	c.initSubCheckers()
 	// Collect user source files (and all non-prelude files including user .d.ts for prohibition checks) in deterministic order.
 	for _, f := range req.Files {
 		np := normalizeVirtualPath(f.Path)
 		sf := lookupFileMap(fileMap, np)
-		if sf == nil || isTsfgPreludePath(np) {
+		if sf == nil || prelude.IsPath(np) {
 			continue
 		}
 		c.allNonPrelude = append(c.allNonPrelude, sf)
@@ -914,16 +861,16 @@ func newHirCompiler(ctx context.Context, prog *compiler.Program, fileMap map[str
 	return c
 }
 
-func compileTsfgHirWithProgram(ctx context.Context, prog *compiler.Program, fileMap map[string]*ast.SourceFile, req tsfgHirRequest, continueForLsp bool) tsfgHirResponse {
+func compileTsfgHirWithProgram(ctx context.Context, prog *compiler.Program, fileMap map[string]*ast.SourceFile, req schema.Request, continueForLsp bool) schema.Response {
 	rootPath := normalizeVirtualPath(req.RootFile)
 	if req.RootFile == "" && len(req.Files) > 0 {
 		rootPath = normalizeVirtualPath(req.Files[0].Path)
 	}
 	rootFile := lookupFileMap(fileMap, rootPath)
 	if rootFile == nil {
-		return tsfgHirResponse{
+		return schema.Response{
 			Status: "error",
-			Diagnostics: []tsfgHirDiagnostic{{
+			Diagnostics: []schema.Diagnostic{{
 				Code: "r01-d-input", RuleID: "r01-input", Phase: "input", Severity: "error",
 				Message: fmt.Sprintf("root file '%s' not found in input files", rootPath),
 			}},
@@ -1002,13 +949,13 @@ func compileTsfgHirWithProgram(ctx context.Context, prog *compiler.Program, file
 			// intact declarations always produce bit-for-bit identical canonical signatures to clean HIR!
 			check, release := prog.GetTypeCheckerForFileExclusive(ctx, rootFile)
 			defer release()
-			c.check = check
+			c.setCheck(check)
 			c.runSpeculative(func() {
 				c.indexUserDeclarations()
 				c.prescanAllCaptures()
 				c.lowerAllDeclarations()
 			})
-			hirProg := &tsfgHirProgram{
+			hirProg := &schema.Program{
 				SchemaVersion: "tsfg.hir.v1",
 				Target:        c.target,
 				RootFile:      rootPath,
@@ -1022,10 +969,10 @@ func compileTsfgHirWithProgram(ctx context.Context, prog *compiler.Program, file
 				}
 			}
 			c.sortDiags()
-			return tsfgHirResponse{Status: "error", Program: hirProg, Diagnostics: c.diags}
+			return schema.Response{Status: "error", Program: hirProg, Diagnostics: c.diags}
 		}
 		c.sortDiags()
-		return tsfgHirResponse{Status: "error", Diagnostics: c.diags}
+		return schema.Response{Status: "error", Diagnostics: c.diags}
 	}
 	// Keep secondary files with syntax errors indexed so intact exported declarations
 	// (functions, classes, aliases, constants) remain resolved for the active file, while skipping
@@ -1036,7 +983,7 @@ func compileTsfgHirWithProgram(ctx context.Context, prog *compiler.Program, file
 
 	check, release := prog.GetTypeCheckerForFileExclusive(ctx, rootFile)
 	defer release()
-	c.check = check
+	c.setCheck(check)
 
 	// 2b. Validate imported/re-exported/aliased references to prohibited globals (`Reflect`, `Proxy`, `eval`, `Function`)
 	// across `.d.ts` and `.ts` boundaries via official TS 7.0.2 symbol alias resolution.
@@ -1056,11 +1003,11 @@ func compileTsfgHirWithProgram(ctx context.Context, prog *compiler.Program, file
 	if c.hasDiags() {
 		c.sortDiags()
 		if continueForLsp {
-			return tsfgHirResponse{Status: "error", Program: hirProg, Diagnostics: c.diags}
+			return schema.Response{Status: "error", Program: hirProg, Diagnostics: c.diags}
 		}
-		return tsfgHirResponse{Status: "error", Diagnostics: c.diags}
+		return schema.Response{Status: "error", Diagnostics: c.diags}
 	}
-	return tsfgHirResponse{Status: "ok", Program: hirProg}
+	return schema.Response{Status: "ok", Program: hirProg}
 }
 
 func (c *hirCompiler) validateProhibitedSymbolRefs(files []*ast.SourceFile) {
@@ -1085,7 +1032,7 @@ func (c *hirCompiler) validateProhibitedSymbolRefs(files []*ast.SourceFile) {
 			case ast.KindVariableDeclaration, ast.KindFunctionDeclaration, ast.KindInterfaceDeclaration,
 				ast.KindExportAssignment, ast.KindExportSpecifier, ast.KindImportClause, ast.KindImportSpecifier:
 				// Exclude non-top-level local variable declarations unless ambient/exported.
-				if d.Kind == ast.KindVariableDeclaration && !isAmbientNode(d) {
+				if d.Kind == ast.KindVariableDeclaration && !schema.IsAmbientNode(d) {
 					if d.Parent != nil && d.Parent.Parent != nil && d.Parent.Parent.Parent != nil {
 						pk := d.Parent.Parent.Parent.Kind
 						if pk != ast.KindSourceFile && pk != ast.KindModuleBlock {
@@ -1154,7 +1101,7 @@ func (c *hirCompiler) validateProhibitedSymbolRefs(files []*ast.SourceFile) {
 		return ""
 	}
 	for _, sf := range files {
-		if sf == nil || isTsfgPreludePath(sf.FileName()) || sf.IsDeclarationFile {
+		if sf == nil || prelude.IsPath(sf.FileName()) || sf.IsDeclarationFile {
 			continue
 		}
 		var walk func(n *ast.Node) bool
@@ -1164,7 +1111,7 @@ func (c *hirCompiler) validateProhibitedSymbolRefs(files []*ast.SourceFile) {
 			}
 			switch n.Kind {
 			case ast.KindIdentifier:
-				if !isAmbientNode(n) && isValueExprIdentifier(n) && !isProhibitedName(n.Text()) {
+				if !schema.IsAmbientNode(n) && isValueExprIdentifier(n) && !isProhibitedName(n.Text()) {
 					if sym := c.check.GetSymbolAtLocation(n); sym != nil {
 						if orig := resolveProhibitedOrigin(sym, map[*ast.Symbol]bool{}, 0); orig != "" {
 							if d, okD := prohibitedGlobalDiag(orig, n.Text(), sf, n); okD {
@@ -1174,24 +1121,24 @@ func (c *hirCompiler) validateProhibitedSymbolRefs(files []*ast.SourceFile) {
 					}
 				}
 			case ast.KindPropertyAccessExpression:
-				if !isAmbientNode(n) {
+				if !schema.IsAmbientNode(n) {
 					pa := n.AsPropertyAccessExpression()
 					if sym := c.check.GetSymbolAtLocation(pa.Name()); sym != nil {
 						if orig := resolveProhibitedOrigin(sym, map[*ast.Symbol]bool{}, 0); orig != "" {
-							if d, okD := prohibitedGlobalDiag(orig, trimmedNodeText(sf, n), sf, n); okD {
+							if d, okD := prohibitedGlobalDiag(orig, schema.TrimmedNodeText(sf, n), sf, n); okD {
 								c.appendDiag(d)
 							}
 						}
 					}
 				}
 			case ast.KindElementAccessExpression:
-				if !isAmbientNode(n) {
+				if !schema.IsAmbientNode(n) {
 					ea := n.AsElementAccessExpression()
 					if ea.ArgumentExpression != nil && (ea.ArgumentExpression.Kind == ast.KindStringLiteral || ea.ArgumentExpression.Kind == ast.KindNoSubstitutionTemplateLiteral) {
 						if objT := c.check.GetTypeAtLocation(ea.Expression); objT != nil {
 							if propSym := c.check.GetPropertyOfType(objT, ea.ArgumentExpression.Text()); propSym != nil {
 								if orig := resolveProhibitedOrigin(propSym, map[*ast.Symbol]bool{}, 0); orig != "" {
-									if d, okD := prohibitedGlobalDiag(orig, trimmedNodeText(sf, n), sf, n); okD {
+									if d, okD := prohibitedGlobalDiag(orig, schema.TrimmedNodeText(sf, n), sf, n); okD {
 										c.appendDiag(d)
 									}
 								}
@@ -1237,7 +1184,7 @@ func (c *hirCompiler) diagBufferFullForFile(file string) bool {
 	return len(c.otherDiags) >= tsfgMaxInternalDiagnostics
 }
 
-func (c *hirCompiler) appendDiag(d tsfgHirDiagnostic) {
+func (c *hirCompiler) appendDiag(d schema.Diagnostic) {
 	if c.speculativeDepth > 0 {
 		if d.Severity == "" || d.Severity == "error" {
 			c.speculativeErrors++
@@ -1260,7 +1207,7 @@ func (c *hirCompiler) appendDiag(d tsfgHirDiagnostic) {
 
 // runSpeculative executes fn with an isolated diagnostic collector so speculative probes
 // never saturate against tsfgMaxDiagnostics and never mutate c.diags unless committed.
-func (c *hirCompiler) runSpeculative(fn func()) (bool, []tsfgHirDiagnostic) {
+func (c *hirCompiler) runSpeculative(fn func()) (bool, []schema.Diagnostic) {
 	prevErrors := c.speculativeErrors
 	prevDiags := c.speculativeDiags
 	c.speculativeDepth++
@@ -1311,7 +1258,7 @@ func isSupersededProhibitedOrStdlibDiag(ctx context.Context, prog *compiler.Prog
 	if prog == nil || sf == nil || d == nil {
 		return false
 	}
-	node := findNodeAtPosition(sf, d.Pos())
+	node := FindNodeAtPosition(sf, d.Pos())
 	if node == nil {
 		return false
 	}
@@ -1354,7 +1301,7 @@ func isSupersededProhibitedOrStdlibDiag(ctx context.Context, prog *compiler.Prog
 				return true
 			}
 			for _, decl := range sym.Declarations {
-				if decl != nil && isTsfgPreludePath(ast.GetSourceFileOfNode(decl).FileName()) {
+				if decl != nil && prelude.IsPath(ast.GetSourceFileOfNode(decl).FileName()) {
 					return true
 				}
 			}
@@ -1411,12 +1358,12 @@ func (c *hirCompiler) validateUnsupportedStdlibRefs(files []*ast.SourceFile) {
 		return
 	}
 	for _, sf := range files {
-		if sf == nil || isTsfgPreludePath(sf.FileName()) || sf.IsDeclarationFile {
+		if sf == nil || prelude.IsPath(sf.FileName()) || sf.IsDeclarationFile {
 			continue
 		}
 		var walk func(n *ast.Node) bool
 		walk = func(n *ast.Node) bool {
-			if n == nil || isAmbientNode(n) {
+			if n == nil || schema.IsAmbientNode(n) {
 				return false
 			}
 			switch n.Kind {
@@ -1454,7 +1401,7 @@ func (c *hirCompiler) validateUnsupportedStdlibRefs(files []*ast.SourceFile) {
 				pa := n.AsPropertyAccessExpression()
 				recv := unwrapProhibitedCallee(pa.Expression)
 				if recv != nil && recv.Kind == ast.KindIdentifier {
-					propName, _ := safePropNameText(pa.Name())
+					propName, _ := schema.SafePropNameText(pa.Name())
 					switch recv.Text() {
 					case "JSON":
 						if c.isUnshadowedUnsupportedGlobal(recv, "JSON") {
@@ -1533,7 +1480,7 @@ func isNullNarrowedOptionalChainDiag(ctx context.Context, prog *compiler.Program
 	if prog == nil || sf == nil || d == nil {
 		return false
 	}
-	node := findNodeAtPosition(sf, d.Pos())
+	node := FindNodeAtPosition(sf, d.Pos())
 	if node == nil {
 		return false
 	}
@@ -1589,7 +1536,7 @@ func isNullNarrowedOptionalChainDiag(ctx context.Context, prog *compiler.Program
 	if pa.QuestionDotToken == nil && !ast.IsOptionalChain(paNode) {
 		return false
 	}
-	propName, ok := safePropNameText(pa.Name())
+	propName, ok := schema.SafePropNameText(pa.Name())
 	if !ok || propName == "" {
 		return false
 	}
@@ -1631,7 +1578,7 @@ func (c *hirCompiler) addUpstreamDiag(d *ast.Diagnostic, phase string) {
 			return
 		}
 	}
-	sp := tsfgHirSpan{}
+	sp := schema.Span{}
 	if sf != nil {
 		pm := sf.GetPositionMap()
 		startB := d.Pos()
@@ -1647,7 +1594,7 @@ func (c *hirCompiler) addUpstreamDiag(d *ast.Diagnostic, phase string) {
 		}
 		sl, sc := scanner.GetECMALineAndUTF16CharacterOfPosition(sf, startB)
 		el, ec := scanner.GetECMALineAndUTF16CharacterOfPosition(sf, endB)
-		sp = tsfgHirSpan{
+		sp = schema.Span{
 			File:      sf.FileName(),
 			Start:     pm.UTF8ToUTF16(startB),
 			End:       pm.UTF8ToUTF16(endB),
@@ -1666,7 +1613,7 @@ func (c *hirCompiler) addUpstreamDiag(d *ast.Diagnostic, phase string) {
 		ruleID = "r01-classes"
 	} else if d.Code() == 2363 && sf != nil {
 		// Check if diagnostic falls inside a shift expression (`<<`, `>>`, `>>>`)
-		if node := findNodeAtPosition(sf, d.Pos()); node != nil {
+		if node := FindNodeAtPosition(sf, d.Pos()); node != nil {
 			for cur := node; cur != nil; cur = cur.Parent {
 				if cur.Kind == ast.KindBinaryExpression {
 					op := cur.AsBinaryExpression().OperatorToken.Kind
@@ -1679,7 +1626,7 @@ func (c *hirCompiler) addUpstreamDiag(d *ast.Diagnostic, phase string) {
 			}
 		}
 	} else if d.Code() == 2540 && sf != nil {
-		if node := findNodeAtPosition(sf, d.Pos()); node != nil {
+		if node := FindNodeAtPosition(sf, d.Pos()); node != nil {
 			for cur := node; cur != nil; cur = cur.Parent {
 				if cur.Kind == ast.KindFunctionDeclaration && hasAstDecoratorName(cur, "system") {
 					code = "r10-kernel-illegal-effect"
@@ -1705,7 +1652,7 @@ func (c *hirCompiler) addUpstreamDiag(d *ast.Diagnostic, phase string) {
 			c.otherUpstreamDiagCount++
 		}
 	}
-	c.appendDiag(tsfgHirDiagnostic{
+	c.appendDiag(schema.Diagnostic{
 		Code:         code,
 		RuleID:       ruleID,
 		Phase:        phase,
@@ -1798,7 +1745,7 @@ func (c *hirCompiler) classifyUpstreamLiteralScalarMismatch(d *ast.Diagnostic, s
 		return "", ""
 	}
 	src, dst := strings.TrimSpace(quoted[0]), strings.TrimSpace(quoted[1])
-	if !tsfgScalarTypes[dst] || dst == "bool" {
+	if !prelude.ScalarTypes[dst] || dst == "bool" {
 		return "", ""
 	}
 	// Check whether src is a numeric literal string (e.g. "128", "-1", "1.5", "65520", "2147483648"),
@@ -1807,12 +1754,12 @@ func (c *hirCompiler) classifyUpstreamLiteralScalarMismatch(d *ast.Diagnostic, s
 		isHex := strings.HasPrefix(rawTok, "0x") || strings.HasPrefix(rawTok, "0X")
 		isFloat := !isHex && strings.ContainsAny(rawTok, ".eE")
 		if dst == "f16" || dst == "f32" || dst == "f64" {
-			if _, _, ok := parseFloatLiteralToTarget(rawTok, negated, dst); !ok {
+			if _, _, ok := compat.ParseFloatLiteralToTarget(rawTok, negated, dst); !ok {
 				return "r01-d-float-overflow", "r01-literals"
 			}
 			return "r01-d-scalar-type", "r01-conversions"
 		}
-		if _, isInt := tsfgIntScalars[dst]; isInt {
+		if _, isInt := prelude.IntScalars[dst]; isInt {
 			if isFloat {
 				return "r01-d-scalar-type", "r01-conversions"
 			}
@@ -1835,7 +1782,7 @@ func (c *hirCompiler) classifyUpstreamLiteralScalarMismatch(d *ast.Diagnostic, s
 		}
 	}
 	if sf != nil {
-		if node := findNodeAtPosition(sf, d.Pos()); node != nil {
+		if node := FindNodeAtPosition(sf, d.Pos()); node != nil {
 			var expr *ast.Node
 			for cur := node; cur != nil; cur = cur.Parent {
 				switch cur.Kind {
@@ -1885,7 +1832,7 @@ func (c *hirCompiler) classifyUpstreamLiteralScalarMismatch(d *ast.Diagnostic, s
 					break
 				}
 				if litExpr != nil && litExpr.Kind == ast.KindNumericLiteral {
-					rawTok := trimmedNodeText(sf, litExpr)
+					rawTok := schema.TrimmedNodeText(sf, litExpr)
 					return classifyRawLit(rawTok, litNeg)
 				}
 			}
@@ -1955,7 +1902,7 @@ func classifyUpstreamScalarMismatch(d *ast.Diagnostic, topMsg string) (isBoolNum
 					hasBool = true
 				} else if tok == "number" {
 					numScalars["number"] = true
-				} else if tsfgScalarTypes[tok] && tok != "bool" {
+				} else if prelude.ScalarTypes[tok] && tok != "bool" {
 					numScalars[tok] = true
 				}
 			}
@@ -1998,69 +1945,14 @@ func classifyUpstreamScalarMismatch(d *ast.Diagnostic, topMsg string) (isBoolNum
 
 func (c *hirCompiler) addError(code, ruleID, phase, msg string, file *ast.SourceFile, node *ast.Node) {
 	if (node == nil || (file != nil && ast.GetSourceFileOfNode(node) != file)) &&
-		c.compatFallbackNode != nil && (file == nil || ast.GetSourceFileOfNode(c.compatFallbackNode) == file) {
-		node = c.compatFallbackNode
+		c.compatChecker.FallbackNode() != nil && (file == nil || ast.GetSourceFileOfNode(c.compatChecker.FallbackNode()) == file) {
+		node = c.compatChecker.FallbackNode()
 	}
-	c.appendDiag(makeHirDiag(code, ruleID, phase, msg, file, node, 0))
+	c.appendDiag(schema.MakeDiag(code, ruleID, phase, msg, file, node, 0))
 }
 
-func unwrapOuterParens(s string) string {
-	for len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' {
-		depth := 0
-		matchedEnd := false
-		for i := 0; i < len(s); i++ {
-			switch s[i] {
-			case '(', '<', '[':
-				depth++
-			case '>':
-				if i > 0 && s[i-1] == '-' {
-					continue
-				}
-				depth--
-			case ')', ']':
-				depth--
-				if depth == 0 && i == len(s)-1 {
-					matchedEnd = true
-				}
-			}
-			if depth == 0 && i < len(s)-1 {
-				break
-			}
-		}
-		if !matchedEnd {
-			break
-		}
-		s = s[1 : len(s)-1]
-	}
-	return s
-}
 
-func formatFnSigType(params []string, ret string) string {
-	if len(splitUnionTopLevel(ret)) > 1 {
-		return "fn(" + strings.Join(params, ",") + ")->(" + ret + ")"
-	}
-	return "fn(" + strings.Join(params, ",") + ")->" + ret
-}
-
-func canonicalUnion(parts []string) string {
-	seen := map[string]bool{}
-	var uniq []string
-	for _, p := range parts {
-		for _, sub := range splitUnionTopLevel(p) {
-			if sub != "" && !seen[sub] {
-				seen[sub] = true
-				uniq = append(uniq, sub)
-			}
-		}
-	}
-	if len(uniq) == 0 {
-		return "unknown"
-	}
-	sort.Strings(uniq)
-	return strings.Join(uniq, "|")
-}
-
-func sortAndDedupDiags(ds []tsfgHirDiagnostic) []tsfgHirDiagnostic {
+func sortAndDedupDiags(ds []schema.Diagnostic) []schema.Diagnostic {
 	sort.SliceStable(ds, func(i, j int) bool {
 		a, b := ds[i], ds[j]
 		if a.Span.File != b.Span.File {
@@ -2098,8 +1990,8 @@ func sortAndDedupDiags(ds []tsfgHirDiagnostic) []tsfgHirDiagnostic {
 }
 
 func (c *hirCompiler) sortDiags() {
-	rootDs := append([]tsfgHirDiagnostic(nil), c.rootDiags...)
-	otherDs := append([]tsfgHirDiagnostic(nil), c.otherDiags...)
+	rootDs := append([]schema.Diagnostic(nil), c.rootDiags...)
+	otherDs := append([]schema.Diagnostic(nil), c.otherDiags...)
 	for _, d := range c.diags {
 		if c.isRootDiagFile(d.Span.File) {
 			rootDs = append(rootDs, d)
@@ -2138,23 +2030,12 @@ func hasExportModifier(node *ast.Node) bool {
 	return node != nil && node.ModifierFlags()&ast.ModifierFlagsExport != 0
 }
 
-func hasDefaultModifier(node *ast.Node) bool {
-	return node != nil && node.ModifierFlags()&ast.ModifierFlagsDefault != 0
-}
-
-func hasStaticModifier(node *ast.Node) bool {
-	return node != nil && node.ModifierFlags()&ast.ModifierFlagsStatic != 0
-}
-
-func hasReadonlyModifier(node *ast.Node) bool {
-	return node != nil && node.ModifierFlags()&ast.ModifierFlagsReadonly != 0
-}
 
 func hasOverrideModifier(node *ast.Node) bool {
 	return node != nil && node.ModifierFlags()&ast.ModifierFlagsOverride != 0
 }
 
-// isOwnedPreludeSymbol verifies that sym's declarations all originate in tsfgUnifiedPreludePath,
+// isOwnedPreludeSymbol verifies that sym's declarations all originate in prelude.Path,
 // preventing user-defined local functions from spoofing tsfg compile-time decorators.
 func isOwnedPreludeSymbol(check *checker.Checker, ident *ast.Node) bool {
 	if check == nil || ident == nil {
@@ -2174,7 +2055,7 @@ func isOwnedPreludeSymbol(check *checker.Checker, ident *ast.Node) bool {
 	}
 	for _, decl := range sym.Declarations {
 		sf := ast.GetSourceFileOfNode(decl)
-		if sf == nil || !isTsfgPreludePath(sf.FileName()) {
+		if sf == nil || !prelude.IsPath(sf.FileName()) {
 			return false
 		}
 	}
@@ -2249,7 +2130,7 @@ func (c *hirCompiler) validateNodeDecorators(sf *ast.SourceFile, node *ast.Node,
 			}
 		}
 		if callee == nil || !isOwnedPreludeSymbol(c.check, callee) {
-			dText := trimmedNodeText(sf, dec)
+			dText := schema.TrimmedNodeText(sf, dec)
 			c.addError("r01-unsupported-decorator", "r01-decorators", "types",
 				fmt.Sprintf("unsupported or shadowed decorator '%s'; only tsfg prelude decorators (@value, @component, @system, @gpu_kernel, @abi) are supported", dText), sf, dec)
 		} else if isCall && callee.Text() != "gpu_kernel" {
@@ -2289,19 +2170,19 @@ func (c *hirCompiler) validateNodeDecorators(sf *ast.SourceFile, node *ast.Node,
 	return names, args
 }
 
-func (c *hirCompiler) internStructLit(fields []tsfgHirField) string {
+func (c *hirCompiler) internStructLit(fields []schema.Field) string {
 	return c.internStructLitWithOpenVal(fields, nil, "")
 }
 
-func (c *hirCompiler) internStructLitWithMethods(fields []tsfgHirField, methods []tsfgHirMethodSlot) string {
+func (c *hirCompiler) internStructLitWithMethods(fields []schema.Field, methods []schema.MethodSlot) string {
 	return c.internStructLitWithOpenVal(fields, methods, "")
 }
 
-func (c *hirCompiler) internStructLitWithOpenVal(fields []tsfgHirField, methods []tsfgHirMethodSlot, openRecordVal string) string {
-	sorted := make([]tsfgHirField, len(fields))
+func (c *hirCompiler) internStructLitWithOpenVal(fields []schema.Field, methods []schema.MethodSlot, openRecordVal string) string {
+	sorted := make([]schema.Field, len(fields))
 	copy(sorted, fields)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
-	sortedMethods := make([]tsfgHirMethodSlot, len(methods))
+	sortedMethods := make([]schema.MethodSlot, len(methods))
 	copy(sortedMethods, methods)
 	sort.Slice(sortedMethods, func(i, j int) bool {
 		if sortedMethods[i].Kind != sortedMethods[j].Kind {
@@ -2336,7 +2217,7 @@ func (c *hirCompiler) internStructLitWithOpenVal(fields []tsfgHirField, methods 
 		return existing.ID
 	}
 	id := fmt.Sprintf("struct_lit:%s", sha256Prefixed("tsfg.struct_lit.v1\x00", key)[7:19])
-	td := &tsfgHirTypeDecl{
+	td := &schema.TypeDecl{
 		ID:            id,
 		Name:          "__Struct_" + id[11:],
 		Kind:          "struct_lit",
@@ -2367,7 +2248,7 @@ func (c *hirCompiler) emptyObjectTypeID() string {
 	return c.internStructLit(nil)
 }
 
-func (c *hirCompiler) ensureBuiltinErrorType(sym *ast.Symbol) *tsfgHirTypeDecl {
+func (c *hirCompiler) ensureBuiltinErrorType(sym *ast.Symbol) *schema.TypeDecl {
 	const errID = "class:tsfg:Error"
 	const ctorID = "ctor:tsfg:Error"
 	if existing, ok := c.typeByID[errID]; ok {
@@ -2376,16 +2257,16 @@ func (c *hirCompiler) ensureBuiltinErrorType(sym *ast.Symbol) *tsfgHirTypeDecl {
 		}
 		return existing
 	}
-	sp := tsfgHirSpan{File: tsfgUnifiedPreludePath}
-	td := &tsfgHirTypeDecl{
+	sp := schema.Span{File: prelude.Path}
+	td := &schema.TypeDecl{
 		ID:            errID,
 		Name:          "Error",
 		Kind:          "class",
-		ModulePath:    tsfgUnifiedPreludePath,
+		ModulePath:    prelude.Path,
 		NumericTypeID: c.nextTypeID,
 		ConstructorID: ctorID,
 		LayoutHash:    sha256Prefixed("tsfg.layout.v1\x00", "class:tsfg:Error{name:string;message:string}"),
-		Fields: []tsfgHirField{
+		Fields: []schema.Field{
 			{Name: "name", Type: "string", Index: 0},
 			{Name: "message", Type: "string", Index: 1},
 		},
@@ -2397,26 +2278,26 @@ func (c *hirCompiler) ensureBuiltinErrorType(sym *ast.Symbol) *tsfgHirTypeDecl {
 	}
 	c.types = append(c.types, td)
 	if _, hasCtor := c.fnByID[ctorID]; !hasCtor {
-		msgParam := &tsfgHirExpr{Kind: "local", Type: "string|undefined", Name: "message", Span: sp}
-		msgInit := &tsfgHirExpr{
+		msgParam := &schema.Expr{Kind: "local", Type: "string|undefined", Name: "message", Span: sp}
+		msgInit := &schema.Expr{
 			Kind: "ternary", Type: "string",
-			Cond: &tsfgHirExpr{
+			Cond: &schema.Expr{
 				Kind: "binary", Op: "===", Type: "bool",
 				Left:  msgParam,
-				Right: &tsfgHirExpr{Kind: "undef", Type: "undefined", Span: sp},
+				Right: &schema.Expr{Kind: "undef", Type: "undefined", Span: sp},
 				Span:  sp,
 			},
-			Then: &tsfgHirExpr{Kind: "str_lit", Type: "string", StrVal: "", Span: sp},
-			Else: &tsfgHirExpr{Kind: "cast", Type: "string", Left: msgParam, Span: sp},
+			Then: &schema.Expr{Kind: "str_lit", Type: "string", StrVal: "", Span: sp},
+			Else: &schema.Expr{Kind: "cast", Type: "string", Left: msgParam, Span: sp},
 			Span: sp,
 		}
-		ctorFn := &tsfgHirFunction{
+		ctorFn := &schema.Function{
 			ID:         ctorID,
 			Name:       "Error#constructor",
 			Kind:       "constructor",
-			ModulePath: tsfgUnifiedPreludePath,
+			ModulePath: prelude.Path,
 			OwnerClass: errID,
-			Params: []tsfgHirParam{
+			Params: []schema.Param{
 				{Name: "this", Type: errID, Span: sp},
 				{Name: "message", Type: "string|undefined", Span: sp},
 			},
@@ -2424,22 +2305,22 @@ func (c *hirCompiler) ensureBuiltinErrorType(sym *ast.Symbol) *tsfgHirTypeDecl {
 			SignatureKey:      "Error#constructor(class:tsfg:Error,string|undefined)->void",
 			SignatureHash:     sha256Prefixed("tsfg.sig.v1\x00", "Error#constructor(class:tsfg:Error,string|undefined)->void"),
 			CaptureLayoutHash: sha256Prefixed("tsfg.capture.v1\x00top-level:0"),
-			Body: []tsfgHirStmt{
+			Body: []schema.Stmt{
 				{
 					Kind: "expr",
-					Expr: &tsfgHirExpr{
+					Expr: &schema.Expr{
 						Kind: "prop_set", Type: "string", Op: "=", Name: "name", OwnerType: errID, FieldIndex: 0,
-						Receiver: &tsfgHirExpr{Kind: "this", Type: errID, Span: sp},
-						Right:    &tsfgHirExpr{Kind: "str_lit", Type: "string", StrVal: "Error", Span: sp},
+						Receiver: &schema.Expr{Kind: "this", Type: errID, Span: sp},
+						Right:    &schema.Expr{Kind: "str_lit", Type: "string", StrVal: "Error", Span: sp},
 						Span:     sp,
 					},
 					Span: sp,
 				},
 				{
 					Kind: "expr",
-					Expr: &tsfgHirExpr{
+					Expr: &schema.Expr{
 						Kind: "prop_set", Type: "string", Op: "=", Name: "message", OwnerType: errID, FieldIndex: 1,
-						Receiver: &tsfgHirExpr{Kind: "this", Type: errID, Span: sp},
+						Receiver: &schema.Expr{Kind: "this", Type: errID, Span: sp},
 						Right:    msgInit,
 						Span:     sp,
 					},
@@ -2455,20 +2336,6 @@ func (c *hirCompiler) ensureBuiltinErrorType(sym *ast.Symbol) *tsfgHirTypeDecl {
 	return td
 }
 
-func isAmbientNode(n *ast.Node) bool {
-	if n == nil {
-		return false
-	}
-	if sf := ast.GetSourceFileOfNode(n); sf != nil && strings.HasSuffix(strings.ToLower(sf.FileName()), ".d.ts") {
-		return true
-	}
-	for cur := n; cur != nil; cur = cur.Parent {
-		if cur.ModifierFlags()&ast.ModifierFlagsAmbient != 0 {
-			return true
-		}
-	}
-	return false
-}
 
 func unwrapModuleBody(md *ast.ModuleDeclaration, nsPrefix string) ([]*ast.Node, string) {
 	sub := nsPrefix
@@ -2496,12 +2363,12 @@ func unwrapModuleBody(md *ast.ModuleDeclaration, nsPrefix string) ([]*ast.Node, 
 	return nil, sub
 }
 
-func (c *hirCompiler) collectReadableTypeProps(td *tsfgHirTypeDecl) []tsfgHirField {
+func (c *hirCompiler) collectReadableTypeProps(td *schema.TypeDecl) []schema.Field {
 	if td == nil {
 		return nil
 	}
 	c.ensureTypePopulated(td)
-	out := make([]tsfgHirField, 0, len(td.Fields)+len(td.Methods))
+	out := make([]schema.Field, 0, len(td.Fields)+len(td.Methods))
 	seen := map[string]bool{}
 	for _, f := range td.Fields {
 		if strings.HasPrefix(f.Name, "#") {
@@ -2536,7 +2403,7 @@ func (c *hirCompiler) collectReadableTypeProps(td *tsfgHirTypeDecl) []tsfgHirFie
 				gt = "unknown"
 			}
 			seen[m.Name] = true
-			out = append(out, tsfgHirField{
+			out = append(out, schema.Field{
 				Name:     m.Name,
 				Type:     gt,
 				Readonly: c.findMethod(td, m.Name, "setter") == nil,
@@ -2546,7 +2413,7 @@ func (c *hirCompiler) collectReadableTypeProps(td *tsfgHirTypeDecl) []tsfgHirFie
 	return out
 }
 
-func (c *hirCompiler) ensureTypePopulated(td *tsfgHirTypeDecl) {
+func (c *hirCompiler) ensureTypePopulated(td *schema.TypeDecl) {
 	if td == nil || c.populatedType[td.ID] || c.populatingType[td.ID] {
 		return
 	}
@@ -2578,14 +2445,14 @@ func (c *hirCompiler) ensureTypePopulated(td *tsfgHirTypeDecl) {
 	}
 }
 
-func (c *hirCompiler) populateReadonlyView(roTD, baseTD *tsfgHirTypeDecl) {
+func (c *hirCompiler) populateReadonlyView(roTD, baseTD *schema.TypeDecl) {
 	if roTD == nil || baseTD == nil || c.populatedType[roTD.ID] || c.populatingType[roTD.ID] {
 		return
 	}
 	c.populatingType[roTD.ID] = true
 	defer delete(c.populatingType, roTD.ID)
 	isDeep := strings.HasPrefix(roTD.ID, "ro:deep:")
-	roTD.Fields = make([]tsfgHirField, len(baseTD.Fields))
+	roTD.Fields = make([]schema.Field, len(baseTD.Fields))
 	for i, f := range baseTD.Fields {
 		f.Readonly = true
 		if isDeep && f.Type != "" {
@@ -2727,8 +2594,8 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 			case ast.KindNumericLiteral:
 				sf := ast.GetSourceFileOfNode(lt.Literal)
 				if sf != nil {
-					raw := trimmedNodeText(sf, lt.Literal)
-					if bi, ok := parseExactIntLiteral(raw, false); ok && bi.IsInt64() {
+					raw := schema.TrimmedNodeText(sf, lt.Literal)
+					if bi, ok := compat.ParseExactIntLiteral(raw, false); ok && bi.IsInt64() {
 						v := bi.Int64()
 						if v >= -2147483648 && v <= 2147483647 {
 							return "i32"
@@ -2741,8 +2608,8 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 				neg := pu.Operator == ast.KindMinusToken
 				sf := ast.GetSourceFileOfNode(pu.Operand)
 				if sf != nil && pu.Operand != nil && pu.Operand.Kind == ast.KindNumericLiteral {
-					raw := trimmedNodeText(sf, pu.Operand)
-					if bi, ok := parseExactIntLiteral(raw, neg); ok && bi.IsInt64() {
+					raw := schema.TrimmedNodeText(sf, pu.Operand)
+					if bi, ok := compat.ParseExactIntLiteral(raw, neg); ok && bi.IsInt64() {
 						v := bi.Int64()
 						if v >= -2147483648 && v <= 2147483647 {
 							return "i32"
@@ -2760,7 +2627,7 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 		to := node.AsTypeOperatorNode()
 		if to.Operator == ast.KindReadonlyKeyword {
 			res := c.resolveTypeNode(to.Type, subst, depth+1)
-			if el, ok := parseGenericTypeArg(res, "Array"); ok {
+			if el, ok := types.ParseGenericArg(res, "Array"); ok {
 				return c.checkTypeStringBudget("ReadonlyArray<"+el+">", node)
 			}
 			if strings.HasPrefix(res, "[") && strings.HasSuffix(res, "]") {
@@ -2787,7 +2654,7 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 		seen := map[string]bool{}
 		for _, member := range ut.Types.Nodes {
 			t := c.resolveTypeNode(member, subst, depth+1)
-			for _, sub := range splitUnionTopLevel(t) {
+			for _, sub := range types.SplitUnionTopLevel(t) {
 				if !seen[sub] {
 					seen[sub] = true
 					parts = append(parts, sub)
@@ -2797,7 +2664,7 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 		sort.Strings(parts)
 		return c.checkTypeStringBudget(strings.Join(parts, "|"), node)
 	case ast.KindOptionalType:
-		return addUndefinedUnion(c.resolveTypeNode(node.AsOptionalTypeNode().Type, subst, depth+1))
+		return types.AddUndefinedUnion(c.resolveTypeNode(node.AsOptionalTypeNode().Type, subst, depth+1))
 	case ast.KindTupleType:
 		tt := node.AsTupleTypeNode()
 		elems := make([]string, 0, len(tt.Elements.Nodes))
@@ -2806,7 +2673,7 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 				ntm := el.AsNamedTupleMember()
 				et := c.resolveTypeNode(ntm.Type, subst, depth+1)
 				if ntm.QuestionToken != nil {
-					et = addUndefinedUnion(et)
+					et = types.AddUndefinedUnion(et)
 				}
 				elems = append(elems, et)
 			} else {
@@ -2816,52 +2683,52 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 		return c.checkTypeStringBudget("["+strings.Join(elems, ",")+"]", node)
 	case ast.KindFunctionType:
 		ft := node.AsFunctionTypeNode()
-		ftParams := runtimeParamNodes(ft.Parameters)
+		ftParams := schema.RuntimeParamNodes(ft.Parameters)
 		ps := make([]string, 0, len(ftParams))
 		for _, p := range ftParams {
 			pd := p.AsParameterDeclaration()
 			pt := c.resolveTypeNode(pd.Type, subst, depth+1)
 			if pd.QuestionToken != nil {
-				pt = addUndefinedUnion(pt)
+				pt = types.AddUndefinedUnion(pt)
 			}
 			ps = append(ps, pt)
 		}
 		rt := c.resolveTypeNode(ft.Type, subst, depth+1)
-		return c.checkTypeStringBudget(formatFnSigType(ps, rt), node)
+		return c.checkTypeStringBudget(types.FormatFnSigType(ps, rt), node)
 	case ast.KindTypeLiteral:
 		// Structural inline object type (`{ x: f32, y?: i8, get val(): i8, foo(): i8 }`):
 		// lower AST properties, methods, getters, and setters directly via resolveTypeNode
 		// so fixed-width scalars NEVER erase to f64 through TS checker's `type f32 = number`!
 		tl := node.AsTypeLiteralNode()
-		var fields []tsfgHirField
-		var methods []tsfgHirMethodSlot
+		var fields []schema.Field
+		var methods []schema.MethodSlot
 		fieldLits := map[string][]string{}
 		if tl.Members != nil {
 			for _, m := range tl.Members.Nodes {
 				switch m.Kind {
 				case ast.KindPropertySignature:
 					ps := m.AsPropertySignatureDeclaration()
-					fname, ok := safePropNameText(ps.Name())
+					fname, ok := schema.SafePropNameText(ps.Name())
 					if !ok {
 						continue
 					}
 					ft := c.resolveTypeNode(ps.Type, subst, depth+1)
 					if ps.QuestionToken() != nil {
-						ft = addUndefinedUnion(ft)
+						ft = types.AddUndefinedUnion(ft)
 					}
 					if tags, okLit := c.extractTypeNodeLiteralTags(ps.Type, c.activeLitSubst, 0); okLit && len(tags) > 0 {
 						fieldLits[fname] = tags
 					}
-					fields = append(fields, tsfgHirField{
+					fields = append(fields, schema.Field{
 						Name:     fname,
 						Type:     ft,
-						Readonly: hasReadonlyModifier(m),
+						Readonly: schema.HasReadonlyModifier(m),
 						Optional: ps.QuestionToken() != nil,
-						Span:     nodeHirSpan(ast.GetSourceFileOfNode(m), m),
+						Span:     schema.NodeSpan(ast.GetSourceFileOfNode(m), m),
 					})
 				case ast.KindMethodSignature:
 					ms := m.AsMethodSignatureDeclaration()
-					mname, ok := safePropNameText(ms.Name())
+					mname, ok := schema.SafePropNameText(ms.Name())
 					if !ok {
 						continue
 					}
@@ -2871,14 +2738,14 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 						continue
 					}
 					var pTypes []string
-					for _, p := range runtimeParamNodes(ms.Parameters) {
+					for _, p := range schema.RuntimeParamNodes(ms.Parameters) {
 						pd := p.AsParameterDeclaration()
 						pt := "unknown"
 						if pd.Type != nil {
 							pt = c.resolveTypeNode(pd.Type, subst, depth+1)
 						}
 						if pd.QuestionToken != nil {
-							pt = addUndefinedUnion(pt)
+							pt = types.AddUndefinedUnion(pt)
 						}
 						pTypes = append(pTypes, pt)
 					}
@@ -2886,7 +2753,7 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 					if ms.Type != nil {
 						retT = c.resolveTypeNode(ms.Type, subst, depth+1)
 					}
-					methods = append(methods, tsfgHirMethodSlot{
+					methods = append(methods, schema.MethodSlot{
 						Name:       mname,
 						Kind:       "method",
 						Optional:   ms.QuestionToken() != nil,
@@ -2895,12 +2762,12 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 					})
 				case ast.KindGetAccessor:
 					ga := m.AsGetAccessorDeclaration()
-					if mname, ok := safePropNameText(ga.Name()); ok {
+					if mname, ok := schema.SafePropNameText(ga.Name()); ok {
 						retT := "unknown"
 						if ga.Type != nil {
 							retT = c.resolveTypeNode(ga.Type, subst, depth+1)
 						}
-						methods = append(methods, tsfgHirMethodSlot{
+						methods = append(methods, schema.MethodSlot{
 							Name:       mname,
 							Kind:       "getter",
 							ReturnType: retT,
@@ -2914,14 +2781,14 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 						continue
 					}
 					var pTypes []string
-					for _, p := range runtimeParamNodes(cs.Parameters) {
+					for _, p := range schema.RuntimeParamNodes(cs.Parameters) {
 						pd := p.AsParameterDeclaration()
 						pt := "unknown"
 						if pd.Type != nil {
 							pt = c.resolveTypeNode(pd.Type, subst, depth+1)
 						}
 						if pd.QuestionToken != nil {
-							pt = addUndefinedUnion(pt)
+							pt = types.AddUndefinedUnion(pt)
 						}
 						pTypes = append(pTypes, pt)
 					}
@@ -2929,7 +2796,7 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 					if cs.Type != nil {
 						retT = c.resolveTypeNode(cs.Type, subst, depth+1)
 					}
-					methods = append(methods, tsfgHirMethodSlot{
+					methods = append(methods, schema.MethodSlot{
 						Name:       "__call__",
 						Kind:       "call_sig",
 						ParamTypes: pTypes,
@@ -2937,9 +2804,9 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 					})
 				case ast.KindSetAccessor:
 					sa := m.AsSetAccessorDeclaration()
-					if mname, ok := safePropNameText(sa.Name()); ok {
+					if mname, ok := schema.SafePropNameText(sa.Name()); ok {
 						var pTypes []string
-						for _, p := range runtimeParamNodes(sa.Parameters) {
+						for _, p := range schema.RuntimeParamNodes(sa.Parameters) {
 							pd := p.AsParameterDeclaration()
 							pt := "unknown"
 							if pd.Type != nil {
@@ -2947,7 +2814,7 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 							}
 							pTypes = append(pTypes, pt)
 						}
-						methods = append(methods, tsfgHirMethodSlot{
+						methods = append(methods, schema.MethodSlot{
 							Name:       mname,
 							Kind:       "setter",
 							ParamTypes: pTypes,
@@ -2988,7 +2855,7 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 		return c.resolveCheckerType(t, nil, depth+1)
 	case ast.KindTypeReference:
 		tr := node.AsTypeReferenceNode()
-		refName := entityNameText(tr.TypeName)
+		refName := schema.EntityNameText(tr.TypeName)
 		if subst != nil {
 			if mapped, ok := subst[refName]; ok {
 				return mapped
@@ -2997,7 +2864,7 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 		refSym := c.resolveSymbol(c.check.GetSymbolAtLocation(tr.TypeName))
 		isPreludeRef := c.isPreludeSymbol(refSym)
 		if isPreludeRef {
-			if tsfgScalarTypes[refName] {
+			if prelude.ScalarTypes[refName] {
 				return refName
 			}
 			if refName == "StringView" {
@@ -3018,7 +2885,7 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 				return c.makeDeepReadonlyType(inner, 0)
 			}
 			if refName == "NonNullable" && tr.TypeArguments != nil && len(tr.TypeArguments.Nodes) == 1 {
-				return removeNullishUnion(c.resolveTypeNode(tr.TypeArguments.Nodes[0], subst, depth+1))
+				return types.RemoveNullishUnion(c.resolveTypeNode(tr.TypeArguments.Nodes[0], subst, depth+1))
 			}
 		}
 		var typeArgs []string
@@ -3102,9 +2969,9 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 								sortedKeys = append(sortedKeys, k)
 							}
 							sort.Strings(sortedKeys)
-							fields := make([]tsfgHirField, len(sortedKeys))
+							fields := make([]schema.Field, len(sortedKeys))
 							for i, k := range sortedKeys {
-								fields[i] = tsfgHirField{Name: k, Type: typeArgs[1]}
+								fields[i] = schema.Field{Name: k, Type: typeArgs[1]}
 							}
 							return c.internStructLit(fields)
 						}
@@ -3185,8 +3052,8 @@ func (c *hirCompiler) resolveTypeQueryEntity(exprName *ast.Node, subst map[strin
 					if ft, _ := c.resolveMemberField(lt, prop); ft != "" && ft != "unknown" {
 						return ft
 					}
-					baseLT := removeNullishUnion(lt)
-					if ft, _, ok := resolveBuiltinField(baseLT, prop); ok && ft != "" && ft != "unknown" {
+					baseLT := types.RemoveNullishUnion(lt)
+					if ft, _, ok := compat.ResolveBuiltinField(baseLT, prop); ok && ft != "" && ft != "unknown" {
 						return ft
 					}
 					if td := c.typeByID[baseLT]; td != nil {
@@ -3203,12 +3070,12 @@ func (c *hirCompiler) resolveTypeQueryEntity(exprName *ast.Node, subst map[strin
 								mp, mr = m.ParamTypes, m.ReturnType
 							}
 							if mr != "" {
-								return formatFnSigType(mp, mr)
+								return types.FormatFnSigType(mp, mr)
 							}
 						}
 					}
-					if mp, mr, ok := resolveBuiltinMethod(baseLT, prop); ok && mr != "" {
-						return formatFnSigType(mp, mr)
+					if mp, mr, ok := compat.ResolveBuiltinMethod(baseLT, prop); ok && mr != "" {
+						return types.FormatFnSigType(mp, mr)
 					}
 				}
 				return ""
@@ -3243,7 +3110,7 @@ func (c *hirCompiler) resolveTypeQueryEntity(exprName *ast.Node, subst map[strin
 						if pd.Type != nil {
 							pt := c.resolveTypeNode(pd.Type, subst, depth+1)
 							if pd.QuestionToken != nil {
-								pt = addUndefinedUnion(pt)
+								pt = types.AddUndefinedUnion(pt)
 							}
 							if pt != "" && pt != "unknown" {
 								return pt
@@ -3282,7 +3149,7 @@ func (c *hirCompiler) resolveTypeQueryEntity(exprName *ast.Node, subst map[strin
 	}
 	if sym := c.resolveSymbol(c.check.GetSymbolAtLocation(exprName)); sym != nil {
 		if c.activeScope != nil {
-			if b, _ := c.activeScope.lookup(sym, entityNameText(exprName)); b != nil && b.typ != "" && b.typ != "unknown" {
+			if b, _ := c.activeScope.lookup(sym, schema.EntityNameText(exprName)); b != nil && b.typ != "" && b.typ != "unknown" {
 				return b.typ, true
 			}
 		}
@@ -3309,7 +3176,7 @@ func (c *hirCompiler) resolveTypeQueryEntity(exprName *ast.Node, subst map[strin
 				if pd := decl.AsParameterDeclaration(); pd.Type != nil {
 					pt := c.resolveTypeNode(pd.Type, subst, depth+1)
 					if pd.QuestionToken != nil {
-						pt = addUndefinedUnion(pt)
+						pt = types.AddUndefinedUnion(pt)
 					}
 					if pt != "" && pt != "unknown" {
 						return pt, true
@@ -3395,7 +3262,7 @@ func (c *hirCompiler) resolveTypeQueryEntity(exprName *ast.Node, subst map[strin
 				if ps.Type != nil {
 					pt := c.resolveTypeNode(ps.Type, subst, depth+1)
 					if ps.QuestionToken() != nil {
-						pt = addUndefinedUnion(pt)
+						pt = types.AddUndefinedUnion(pt)
 					}
 					if pt != "" && pt != "unknown" {
 						return pt, true
@@ -3527,7 +3394,7 @@ func (c *hirCompiler) extractTupleOptMask(node *ast.Node, subst map[string]strin
 		return mask
 	case ast.KindTypeReference:
 		tr := node.AsTypeReferenceNode()
-		refName := entityNameText(tr.TypeName)
+		refName := schema.EntityNameText(tr.TypeName)
 		if (tr.TypeArguments == nil || len(tr.TypeArguments.Nodes) == 0) && optSubst != nil {
 			if m, ok := optSubst[refName]; ok {
 				return m
@@ -3539,7 +3406,7 @@ func (c *hirCompiler) extractTupleOptMask(node *ast.Node, subst map[string]strin
 				return c.extractTupleOptMask(tr.TypeArguments.Nodes[0], subst, optSubst, depth+1)
 			case "Partial":
 				inner := c.resolveTypeNode(tr.TypeArguments.Nodes[0], subst, depth+1)
-				if elems, _, isTup := parseTupleOrEmpty(inner); isTup {
+				if elems, _, isTup := types.ParseTupleOrEmpty(inner); isTup {
 					mask := make([]bool, len(elems))
 					for i := range mask {
 						mask[i] = true
@@ -3549,7 +3416,7 @@ func (c *hirCompiler) extractTupleOptMask(node *ast.Node, subst map[string]strin
 				return nil
 			case "Required":
 				inner := c.resolveTypeNode(tr.TypeArguments.Nodes[0], subst, depth+1)
-				if elems, _, isTup := parseTupleOrEmpty(inner); isTup {
+				if elems, _, isTup := types.ParseTupleOrEmpty(inner); isTup {
 					return make([]bool, len(elems))
 				}
 				return nil
@@ -3602,7 +3469,7 @@ func (c *hirCompiler) extractTupleOptMask(node *ast.Node, subst map[string]strin
 				innerNode := constraint.AsTypeOperatorNode().Type
 				if addOpt || removeOpt {
 					innerT := c.resolveTypeNode(innerNode, subst, depth+1)
-					if elems, _, isTup := parseTupleOrEmpty(innerT); isTup {
+					if elems, _, isTup := types.ParseTupleOrEmpty(innerT); isTup {
 						mask := make([]bool, len(elems))
 						if addOpt {
 							for i := range mask {
@@ -3658,7 +3525,7 @@ func (c *hirCompiler) extractTupleOptUnion(node *ast.Node, subst map[string]stri
 		return nil
 	case ast.KindTypeReference:
 		tr := node.AsTypeReferenceNode()
-		refName := entityNameText(tr.TypeName)
+		refName := schema.EntityNameText(tr.TypeName)
 		if (tr.TypeArguments == nil || len(tr.TypeArguments.Nodes) == 0) && unionSubst != nil {
 			if ents, ok := unionSubst[refName]; ok {
 				return ents
@@ -3680,10 +3547,10 @@ func (c *hirCompiler) extractTupleOptUnion(node *ast.Node, subst map[string]stri
 				sub := c.extractTupleOptUnion(tr.TypeArguments.Nodes[0], subst, optSubst, unionSubst, depth+1)
 				if len(sub) == 0 {
 					innerT := c.resolveTypeNode(tr.TypeArguments.Nodes[0], subst, depth+1)
-					if arms := splitUnionTopLevel(innerT); len(arms) > 1 {
+					if arms := types.SplitUnionTopLevel(innerT); len(arms) > 1 {
 						hasTup := false
 						for _, arm := range arms {
-							if elems, _, isTup := parseTupleOrEmpty(arm); isTup && len(elems) > 0 {
+							if elems, _, isTup := types.ParseTupleOrEmpty(arm); isTup && len(elems) > 0 {
 								hasTup = true
 								sub = append(sub, tupleOptEntry{armType: arm, mask: make([]bool, len(elems))})
 							} else {
@@ -3698,12 +3565,12 @@ func (c *hirCompiler) extractTupleOptUnion(node *ast.Node, subst map[string]stri
 				if len(sub) > 0 {
 					out := make([]tupleOptEntry, 0, len(sub))
 					for _, ent := range sub {
-						if elems, isRO, isTup := parseTupleOrEmpty(ent.armType); isTup && len(elems) > 0 {
+						if elems, isRO, isTup := types.ParseTupleOrEmpty(ent.armType); isTup && len(elems) > 0 {
 							mapped := make([]string, len(elems))
 							newMask := make([]bool, len(elems))
 							for i, el := range elems {
 								if isP {
-									mapped[i] = addUndefinedUnion(el)
+									mapped[i] = types.AddUndefinedUnion(el)
 									newMask[i] = true
 								} else if i < len(ent.mask) && ent.mask[i] {
 									mapped[i] = removeUndefinedUnion(el)
@@ -3790,10 +3657,10 @@ func (c *hirCompiler) extractTupleOptUnion(node *ast.Node, subst map[string]stri
 				sub := c.extractTupleOptUnion(innerNode, subst, optSubst, unionSubst, depth+1)
 				if len(sub) == 0 && (addOpt || removeOpt || addRO || removeRO) {
 					innerT := c.resolveTypeNode(innerNode, subst, depth+1)
-					if arms := splitUnionTopLevel(innerT); len(arms) > 1 {
+					if arms := types.SplitUnionTopLevel(innerT); len(arms) > 1 {
 						hasTup := false
 						for _, arm := range arms {
-							if elems, _, isTup := parseTupleOrEmpty(arm); isTup && len(elems) > 0 {
+							if elems, _, isTup := types.ParseTupleOrEmpty(arm); isTup && len(elems) > 0 {
 								hasTup = true
 								sub = append(sub, tupleOptEntry{armType: arm, mask: make([]bool, len(elems))})
 							} else {
@@ -3814,7 +3681,7 @@ func (c *hirCompiler) extractTupleOptUnion(node *ast.Node, subst map[string]stri
 					if innerNode != nil && innerNode.Kind == ast.KindTypeReference {
 						itr := innerNode.AsTypeReferenceNode()
 						if itr.TypeArguments == nil || len(itr.TypeArguments.Nodes) == 0 {
-							innerParam = entityNameText(itr.TypeName)
+							innerParam = schema.EntityNameText(itr.TypeName)
 						}
 					}
 					isIdentityVal := false
@@ -3836,7 +3703,7 @@ func (c *hirCompiler) extractTupleOptUnion(node *ast.Node, subst map[string]stri
 								otr, itr := obj.AsTypeReferenceNode(), idx.AsTypeReferenceNode()
 								if (otr.TypeArguments == nil || len(otr.TypeArguments.Nodes) == 0) &&
 									(itr.TypeArguments == nil || len(itr.TypeArguments.Nodes) == 0) &&
-									entityNameText(otr.TypeName) == innerParam && entityNameText(itr.TypeName) == kpName {
+									schema.EntityNameText(otr.TypeName) == innerParam && schema.EntityNameText(itr.TypeName) == kpName {
 									isIdentityVal = true
 								}
 							}
@@ -3844,7 +3711,7 @@ func (c *hirCompiler) extractTupleOptUnion(node *ast.Node, subst map[string]stri
 					}
 					out := make([]tupleOptEntry, 0, len(sub))
 					for _, ent := range sub {
-						if elems, isRO, isTup := parseTupleOrEmpty(ent.armType); isTup && len(elems) > 0 {
+						if elems, isRO, isTup := types.ParseTupleOrEmpty(ent.armType); isTup && len(elems) > 0 {
 							newMask := make([]bool, len(elems))
 							if addOpt {
 								for i := range newMask {
@@ -3859,7 +3726,7 @@ func (c *hirCompiler) extractTupleOptUnion(node *ast.Node, subst map[string]stri
 								mapped := make([]string, len(elems))
 								for i, el := range elems {
 									if addOpt {
-										mapped[i] = addUndefinedUnion(el)
+										mapped[i] = types.AddUndefinedUnion(el)
 									} else if removeOpt && i < len(ent.mask) && ent.mask[i] {
 										mapped[i] = removeUndefinedUnion(el)
 									} else {
@@ -3943,11 +3810,11 @@ func (c *hirCompiler) extractTupleOptUnion(node *ast.Node, subst map[string]stri
 }
 
 func (c *hirCompiler) resolvePickOrOmitType(srcType string, keys map[string]bool, isOmit bool) (string, bool) {
-	arms := splitUnionTopLevel(srcType)
+	arms := types.SplitUnionTopLevel(srcType)
 	if len(arms) == 0 {
 		return "", false
 	}
-	tds := make([]*tsfgHirTypeDecl, 0, len(arms))
+	tds := make([]*schema.TypeDecl, 0, len(arms))
 	for _, arm := range arms {
 		td := c.typeByID[arm]
 		if td == nil {
@@ -3956,9 +3823,9 @@ func (c *hirCompiler) resolvePickOrOmitType(srcType string, keys map[string]bool
 		c.ensureTypePopulated(td)
 		tds = append(tds, td)
 	}
-	pickSingle := func(td *tsfgHirTypeDecl, filter map[string]bool, omit bool) string {
-		var fields []tsfgHirField
-		var methods []tsfgHirMethodSlot
+	pickSingle := func(td *schema.TypeDecl, filter map[string]bool, omit bool) string {
+		var fields []schema.Field
+		var methods []schema.MethodSlot
 		fieldLits := map[string][]string{}
 		for _, f := range td.Fields {
 			want := filter[f.Name]
@@ -3966,7 +3833,7 @@ func (c *hirCompiler) resolvePickOrOmitType(srcType string, keys map[string]bool
 				want = !want
 			}
 			if want {
-				fields = append(fields, tsfgHirField{Name: f.Name, Type: f.Type, Readonly: f.Readonly, Optional: f.Optional})
+				fields = append(fields, schema.Field{Name: f.Name, Type: f.Type, Readonly: f.Readonly, Optional: f.Optional})
 				if !c.typeFieldHasNonLit[td.ID][f.Name] {
 					if lset := c.typeFieldLiterals[td.ID][f.Name]; len(lset) > 0 {
 						var tags []string
@@ -3989,7 +3856,7 @@ func (c *hirCompiler) resolvePickOrOmitType(srcType string, keys map[string]bool
 			}
 			if want {
 				ps, rt := c.resolveMethodSlotSig(m)
-				methods = append(methods, tsfgHirMethodSlot{
+				methods = append(methods, schema.MethodSlot{
 					Name:       m.Name,
 					Kind:       m.Kind,
 					Optional:   m.Optional,
@@ -4008,8 +3875,8 @@ func (c *hirCompiler) resolvePickOrOmitType(srcType string, keys map[string]bool
 	if len(tds) == 1 {
 		return pickSingle(tds[0], keys, isOmit), true
 	}
-	hasInstanceMember := func(td *tsfgHirTypeDecl, name string) bool {
-		if findFieldIndex(td, name) >= 0 {
+	hasInstanceMember := func(td *schema.TypeDecl, name string) bool {
+		if schema.FindFieldIndex(td, name) >= 0 {
 			return true
 		}
 		for _, m := range td.Methods {
@@ -4055,8 +3922,8 @@ func (c *hirCompiler) resolvePickOrOmitType(srcType string, keys map[string]bool
 			selectedSet[name] = true
 		}
 	}
-	var fields []tsfgHirField
-	var methods []tsfgHirMethodSlot
+	var fields []schema.Field
+	var methods []schema.MethodSlot
 	fieldLits := map[string][]string{}
 	needDistribute := false
 	for _, name := range selectedNames {
@@ -4080,7 +3947,7 @@ func (c *hirCompiler) resolvePickOrOmitType(srcType string, keys map[string]bool
 		litUnion := map[string]bool{}
 		allHaveLit := true
 		for i, td := range tds {
-			fIdx := findFieldIndex(td, name)
+			fIdx := schema.FindFieldIndex(td, name)
 			mSlot := c.findMethod(td, name, "method")
 			gSlot := c.findMethod(td, name, "getter")
 			sSlot := c.findMethod(td, name, "setter")
@@ -4100,9 +3967,9 @@ func (c *hirCompiler) resolvePickOrOmitType(srcType string, keys map[string]bool
 					anyOpt = true
 				}
 				methodRets = append(methodRets, rt)
-				sigT := formatFnSigType(ps, rt)
+				sigT := types.FormatFnSigType(ps, rt)
 				if mSlot.Optional {
-					sigT = addUndefinedUnion(sigT)
+					sigT = types.AddUndefinedUnion(sigT)
 				}
 				fieldTypes = append(fieldTypes, sigT)
 			} else {
@@ -4165,21 +4032,21 @@ func (c *hirCompiler) resolvePickOrOmitType(srcType string, keys map[string]bool
 			break
 		}
 		if allMethod && sameParams {
-			methods = append(methods, tsfgHirMethodSlot{
+			methods = append(methods, schema.MethodSlot{
 				Name:       name,
 				Kind:       "method",
 				Optional:   anyMethodOpt,
 				ParamTypes: firstParams,
-				ReturnType: canonicalUnion(methodRets),
+				ReturnType: types.CanonicalUnion(methodRets),
 			})
 		} else if allGetterOnly && len(getterRets) == len(tds) {
-			methods = append(methods, tsfgHirMethodSlot{
+			methods = append(methods, schema.MethodSlot{
 				Name:       name,
 				Kind:       "getter",
-				ReturnType: canonicalUnion(getterRets),
+				ReturnType: types.CanonicalUnion(getterRets),
 			})
 			if allSetter && sameSetterParam && setterParam != "" {
-				methods = append(methods, tsfgHirMethodSlot{
+				methods = append(methods, schema.MethodSlot{
 					Name:       name,
 					Kind:       "setter",
 					ParamTypes: []string{setterParam},
@@ -4187,9 +4054,9 @@ func (c *hirCompiler) resolvePickOrOmitType(srcType string, keys map[string]bool
 				})
 			}
 		} else if len(fieldTypes) > 0 {
-			fields = append(fields, tsfgHirField{
+			fields = append(fields, schema.Field{
 				Name:     name,
-				Type:     canonicalUnion(fieldTypes),
+				Type:     types.CanonicalUnion(fieldTypes),
 				Readonly: anyRO,
 				Optional: anyOpt,
 			})
@@ -4208,7 +4075,7 @@ func (c *hirCompiler) resolvePickOrOmitType(srcType string, keys map[string]bool
 		for _, td := range tds {
 			outArms = append(outArms, pickSingle(td, selectedSet, false))
 		}
-		return canonicalUnion(outArms), true
+		return types.CanonicalUnion(outArms), true
 	}
 	if len(fields) > 0 || len(methods) > 0 {
 		id := c.internStructLitWithMethods(fields, methods)
@@ -4231,7 +4098,7 @@ func (c *hirCompiler) extractFnOptParamMask(node *ast.Node, subst map[string]str
 	switch node.Kind {
 	case ast.KindFunctionType:
 		ft := node.AsFunctionTypeNode()
-		ftParams := runtimeParamNodes(ft.Parameters)
+		ftParams := schema.RuntimeParamNodes(ft.Parameters)
 		mask := make([]bool, 0, len(ftParams))
 		for _, p := range ftParams {
 			pd := p.AsParameterDeclaration()
@@ -4243,7 +4110,7 @@ func (c *hirCompiler) extractFnOptParamMask(node *ast.Node, subst map[string]str
 		return mask
 	case ast.KindTypeReference:
 		tr := node.AsTypeReferenceNode()
-		refName := entityNameText(tr.TypeName)
+		refName := schema.EntityNameText(tr.TypeName)
 		if (tr.TypeArguments == nil || len(tr.TypeArguments.Nodes) == 0) && fnOptSubst != nil {
 			if m, ok := fnOptSubst[refName]; ok {
 				return m
@@ -4290,7 +4157,7 @@ func (c *hirCompiler) extractFnOptParamMask(node *ast.Node, subst map[string]str
 	return nil
 }
 
-func (c *hirCompiler) resolveMethodSlotSig(m tsfgHirMethodSlot) ([]string, string) {
+func (c *hirCompiler) resolveMethodSlotSig(m schema.MethodSlot) ([]string, string) {
 	if fn := c.fnByID[m.FunctionID]; fn != nil {
 		var ps []string
 		for i := 1; i < len(fn.Params); i++ {
@@ -4305,7 +4172,7 @@ func (c *hirCompiler) makePartialOrRequiredType(t string, isPartial bool, argNod
 	if t == "" || depth > 16 {
 		return "", false
 	}
-	if parts := splitUnionTopLevel(t); len(parts) > 1 {
+	if parts := types.SplitUnionTopLevel(t); len(parts) > 1 {
 		if argNode != nil {
 			if entries := c.extractTupleOptUnion(argNode, subst, c.activeTupleOptSubst, c.activeTupleOptUnion, 0); len(entries) > 0 {
 				out := make([]string, 0, len(entries))
@@ -4314,7 +4181,7 @@ func (c *hirCompiler) makePartialOrRequiredType(t string, isPartial bool, argNod
 						out = append(out, ent.armType)
 						continue
 					}
-					if elems, isRO, isTup := parseTupleOrEmpty(ent.armType); isTup {
+					if elems, isRO, isTup := types.ParseTupleOrEmpty(ent.armType); isTup {
 						if len(elems) == 0 {
 							out = append(out, ent.armType)
 							continue
@@ -4322,7 +4189,7 @@ func (c *hirCompiler) makePartialOrRequiredType(t string, isPartial bool, argNod
 						mapped := make([]string, len(elems))
 						for i, el := range elems {
 							if isPartial {
-								mapped[i] = addUndefinedUnion(el)
+								mapped[i] = types.AddUndefinedUnion(el)
 							} else if i < len(ent.mask) && ent.mask[i] {
 								mapped[i] = removeUndefinedUnion(el)
 							} else {
@@ -4342,7 +4209,7 @@ func (c *hirCompiler) makePartialOrRequiredType(t string, isPartial bool, argNod
 						out = append(out, ent.armType)
 					}
 				}
-				return canonicalUnion(out), true
+				return types.CanonicalUnion(out), true
 			}
 		}
 		unwrapped := argNode
@@ -4358,7 +4225,7 @@ func (c *hirCompiler) makePartialOrRequiredType(t string, isPartial bool, argNod
 				break
 			}
 			tr := unwrapped.AsTypeReferenceNode()
-			refName := entityNameText(tr.TypeName)
+			refName := schema.EntityNameText(tr.TypeName)
 			if (tr.TypeArguments == nil || len(tr.TypeArguments.Nodes) == 0) && c.activeTupleOptUnion != nil {
 				if entries, ok := c.activeTupleOptUnion[refName]; ok && len(entries) > 0 {
 					out := make([]string, 0, len(entries))
@@ -4398,7 +4265,7 @@ func (c *hirCompiler) makePartialOrRequiredType(t string, isPartial bool, argNod
 						c.activeTupleOptSubst = prevTupleOpt
 						c.activeTupleOptUnion = prevTupleUnion
 					}
-					return canonicalUnion(out), true
+					return types.CanonicalUnion(out), true
 				}
 			}
 			sym := c.resolveSymbol(c.check.GetSymbolAtLocation(tr.TypeName))
@@ -4470,7 +4337,7 @@ func (c *hirCompiler) makePartialOrRequiredType(t string, isPartial bool, argNod
 					out = append(out, armT)
 				}
 			}
-			return canonicalUnion(out), true
+			return types.CanonicalUnion(out), true
 		}
 		out := make([]string, len(parts))
 		for i, p := range parts {
@@ -4482,19 +4349,19 @@ func (c *hirCompiler) makePartialOrRequiredType(t string, isPartial bool, argNod
 				out[i] = p
 			}
 		}
-		return canonicalUnion(out), true
+		return types.CanonicalUnion(out), true
 	}
-	if el, isRO, isArr := parseArrayLikeElem(t); isArr {
+	if el, isRO, isArr := types.ParseArrayLikeElem(t); isArr {
 		mappedEl := removeUndefinedUnion(el)
 		if isPartial {
-			mappedEl = addUndefinedUnion(el)
+			mappedEl = types.AddUndefinedUnion(el)
 		}
 		if isRO {
 			return "ReadonlyArray<" + mappedEl + ">", true
 		}
 		return "Array<" + mappedEl + ">", true
 	}
-	if elems, isRO, isTup := parseTupleOrEmpty(t); isTup {
+	if elems, isRO, isTup := types.ParseTupleOrEmpty(t); isTup {
 		if len(elems) == 0 {
 			return t, true
 		}
@@ -4505,7 +4372,7 @@ func (c *hirCompiler) makePartialOrRequiredType(t string, isPartial bool, argNod
 		mapped := make([]string, len(elems))
 		for i, el := range elems {
 			if isPartial {
-				mapped[i] = addUndefinedUnion(el)
+				mapped[i] = types.AddUndefinedUnion(el)
 			} else if i < len(optMask) && optMask[i] {
 				mapped[i] = removeUndefinedUnion(el)
 			} else {
@@ -4520,19 +4387,19 @@ func (c *hirCompiler) makePartialOrRequiredType(t string, isPartial bool, argNod
 	}
 	if td := c.typeByID[t]; td != nil {
 		c.ensureTypePopulated(td)
-		var fields []tsfgHirField
-		var methods []tsfgHirMethodSlot
+		var fields []schema.Field
+		var methods []schema.MethodSlot
 		seenField := map[string]bool{}
 		for _, f := range td.Fields {
 			seenField[f.Name] = true
 			if isPartial {
-				fields = append(fields, tsfgHirField{Name: f.Name, Type: addUndefinedUnion(f.Type), Readonly: f.Readonly, Optional: true})
+				fields = append(fields, schema.Field{Name: f.Name, Type: types.AddUndefinedUnion(f.Type), Readonly: f.Readonly, Optional: true})
 			} else {
 				ft := f.Type
 				if f.Optional {
 					ft = removeUndefinedUnion(ft)
 				}
-				fields = append(fields, tsfgHirField{Name: f.Name, Type: ft, Readonly: f.Readonly, Optional: false})
+				fields = append(fields, schema.Field{Name: f.Name, Type: ft, Readonly: f.Readonly, Optional: false})
 			}
 		}
 		for _, m := range td.Methods {
@@ -4541,7 +4408,7 @@ func (c *hirCompiler) makePartialOrRequiredType(t string, isPartial bool, argNod
 			}
 			ps, rt := c.resolveMethodSlotSig(m)
 			if m.Kind == "method" {
-				methods = append(methods, tsfgHirMethodSlot{
+				methods = append(methods, schema.MethodSlot{
 					Name:       m.Name,
 					Kind:       "method",
 					Optional:   isPartial,
@@ -4559,9 +4426,9 @@ func (c *hirCompiler) makePartialOrRequiredType(t string, isPartial bool, argNod
 						if gt == "" {
 							gt = "unknown"
 						}
-						fields = append(fields, tsfgHirField{
+						fields = append(fields, schema.Field{
 							Name:     m.Name,
-							Type:     addUndefinedUnion(gt),
+							Type:     types.AddUndefinedUnion(gt),
 							Readonly: c.findMethod(td, m.Name, "setter") == nil,
 							Optional: true,
 						})
@@ -4573,11 +4440,11 @@ func (c *hirCompiler) makePartialOrRequiredType(t string, isPartial bool, argNod
 						if len(ps) > 0 && ps[0] != "" {
 							st = ps[0]
 						}
-						methods = append(methods, tsfgHirMethodSlot{
+						methods = append(methods, schema.MethodSlot{
 							Name:       m.Name,
 							Kind:       "setter",
 							Optional:   true,
-							ParamTypes: []string{addUndefinedUnion(st)},
+							ParamTypes: []string{types.AddUndefinedUnion(st)},
 							ReturnType: "void",
 						})
 					}
@@ -4590,7 +4457,7 @@ func (c *hirCompiler) makePartialOrRequiredType(t string, isPartial bool, argNod
 						reqPs[i] = removeUndefinedUnion(p)
 					}
 				}
-				methods = append(methods, tsfgHirMethodSlot{
+				methods = append(methods, schema.MethodSlot{
 					Name:       m.Name,
 					Kind:       m.Kind,
 					ParamTypes: reqPs,
@@ -4615,7 +4482,7 @@ func (c *hirCompiler) makeReadonlyType(t string, depth int) string {
 	if strings.HasPrefix(t, "ro:") {
 		return t
 	}
-	if parts := splitUnionTopLevel(t); len(parts) > 1 {
+	if parts := types.SplitUnionTopLevel(t); len(parts) > 1 {
 		out := make([]string, len(parts))
 		for i, p := range parts {
 			if p == "null" || p == "undefined" || p == "never" || p == "void" {
@@ -4624,9 +4491,9 @@ func (c *hirCompiler) makeReadonlyType(t string, depth int) string {
 				out[i] = c.makeReadonlyType(p, depth+1)
 			}
 		}
-		return canonicalUnion(out)
+		return types.CanonicalUnion(out)
 	}
-	if el, ok := parseGenericTypeArg(t, "Array"); ok {
+	if el, ok := types.ParseGenericArg(t, "Array"); ok {
 		return "ReadonlyArray<" + el + ">"
 	}
 	if strings.HasPrefix(t, "[") && strings.HasSuffix(t, "]") {
@@ -4645,7 +4512,7 @@ func (c *hirCompiler) makeReadonlyType(t string, depth int) string {
 				}
 				return roID
 			}
-			roTD := &tsfgHirTypeDecl{
+			roTD := &schema.TypeDecl{
 				ID:            roID,
 				Name:          "Readonly<" + td.Name + ">",
 				Kind:          "interface",
@@ -4674,13 +4541,13 @@ func (c *hirCompiler) makeDeepReadonlyType(t string, depth int) string {
 	if strings.HasPrefix(t, "ro:deep:") {
 		return t
 	}
-	if tsfgScalarTypes[t] || t == "string" || t == "void" || t == "null" || t == "undefined" || t == "never" || t == "unknown" || t == "StringView" {
+	if prelude.ScalarTypes[t] || t == "string" || t == "void" || t == "null" || t == "undefined" || t == "never" || t == "unknown" || t == "StringView" {
 		return t
 	}
-	if _, ok := parseGenericTypeArg(t, "Handle"); ok {
+	if _, ok := types.ParseGenericArg(t, "Handle"); ok {
 		return t
 	}
-	if parts := splitUnionTopLevel(t); len(parts) > 1 {
+	if parts := types.SplitUnionTopLevel(t); len(parts) > 1 {
 		out := make([]string, len(parts))
 		for i, p := range parts {
 			if p == "null" || p == "undefined" || p == "never" || p == "void" {
@@ -4689,17 +4556,17 @@ func (c *hirCompiler) makeDeepReadonlyType(t string, depth int) string {
 				out[i] = c.makeDeepReadonlyType(p, depth+1)
 			}
 		}
-		return canonicalUnion(out)
+		return types.CanonicalUnion(out)
 	}
-	if params, ret, ok := parseFnSigType(t); ok {
-		return formatFnSigType(params, c.makeDeepReadonlyType(ret, depth+1))
+	if params, ret, ok := types.ParseFnSigType(t); ok {
+		return types.FormatFnSigType(params, c.makeDeepReadonlyType(ret, depth+1))
 	}
 	if strings.HasPrefix(t, "ro:") {
 		if baseID := c.readonlyViewBase[t]; baseID != "" && baseID != t {
 			return c.makeDeepReadonlyType(baseID, depth+1)
 		}
 		rest := t[3:]
-		if elems, _, isTuple := parseTupleOrEmpty(rest); isTuple {
+		if elems, _, isTuple := types.ParseTupleOrEmpty(rest); isTuple {
 			if len(elems) == 0 {
 				return "ro:[]"
 			}
@@ -4711,37 +4578,37 @@ func (c *hirCompiler) makeDeepReadonlyType(t string, depth int) string {
 		}
 		return t
 	}
-	if el, ok := parseGenericTypeArg(t, "Array"); ok {
+	if el, ok := types.ParseGenericArg(t, "Array"); ok {
 		return "ReadonlyArray<" + c.makeDeepReadonlyType(el, depth+1) + ">"
 	}
-	if el, ok := parseGenericTypeArg(t, "ReadonlyArray"); ok {
+	if el, ok := types.ParseGenericArg(t, "ReadonlyArray"); ok {
 		return "ReadonlyArray<" + c.makeDeepReadonlyType(el, depth+1) + ">"
 	}
-	if el, ok := parseGenericTypeArg(t, "Span"); ok {
+	if el, ok := types.ParseGenericArg(t, "Span"); ok {
 		return "ReadSpan<" + c.makeDeepReadonlyType(el, depth+1) + ">"
 	}
-	if el, ok := parseGenericTypeArg(t, "ReadSpan"); ok {
+	if el, ok := types.ParseGenericArg(t, "ReadSpan"); ok {
 		return "ReadSpan<" + c.makeDeepReadonlyType(el, depth+1) + ">"
 	}
-	if el, ok := parseGenericTypeArg(t, "StorageBuffer"); ok {
+	if el, ok := types.ParseGenericArg(t, "StorageBuffer"); ok {
 		return "StorageReadBuffer<" + c.makeDeepReadonlyType(el, depth+1) + ">"
 	}
-	if el, ok := parseGenericTypeArg(t, "StorageReadBuffer"); ok {
+	if el, ok := types.ParseGenericArg(t, "StorageReadBuffer"); ok {
 		return "StorageReadBuffer<" + c.makeDeepReadonlyType(el, depth+1) + ">"
 	}
-	if k, v, ok := parseTwoGenericTypeArgs(t, "Map"); ok {
+	if k, v, ok := types.ParseTwoGenericArgs(t, "Map"); ok {
 		return "ReadonlyMap<" + c.makeDeepReadonlyType(k, depth+1) + "," + c.makeDeepReadonlyType(v, depth+1) + ">"
 	}
-	if k, v, ok := parseTwoGenericTypeArgs(t, "ReadonlyMap"); ok {
+	if k, v, ok := types.ParseTwoGenericArgs(t, "ReadonlyMap"); ok {
 		return "ReadonlyMap<" + c.makeDeepReadonlyType(k, depth+1) + "," + c.makeDeepReadonlyType(v, depth+1) + ">"
 	}
-	if el, ok := parseGenericTypeArg(t, "Set"); ok {
+	if el, ok := types.ParseGenericArg(t, "Set"); ok {
 		return "ReadonlySet<" + c.makeDeepReadonlyType(el, depth+1) + ">"
 	}
-	if el, ok := parseGenericTypeArg(t, "ReadonlySet"); ok {
+	if el, ok := types.ParseGenericArg(t, "ReadonlySet"); ok {
 		return "ReadonlySet<" + c.makeDeepReadonlyType(el, depth+1) + ">"
 	}
-	if elems, _, isTuple := parseTupleOrEmpty(t); isTuple {
+	if elems, _, isTuple := types.ParseTupleOrEmpty(t); isTuple {
 		if len(elems) == 0 {
 			return "ro:[]"
 		}
@@ -4764,7 +4631,7 @@ func (c *hirCompiler) makeDeepReadonlyType(t string, depth int) string {
 				}
 				return roID
 			}
-			roTD := &tsfgHirTypeDecl{
+			roTD := &schema.TypeDecl{
 				ID:            roID,
 				Name:          "DeepReadonly<" + td.Name + ">",
 				Kind:          "interface",
@@ -4786,7 +4653,7 @@ func (c *hirCompiler) makeDeepReadonlyType(t string, depth int) string {
 	return t
 }
 
-func (c *hirCompiler) makeExprDeepReadonly(e *tsfgHirExpr, depth int) {
+func (c *hirCompiler) makeExprDeepReadonly(e *schema.Expr, depth int) {
 	if e == nil || depth > 16 {
 		return
 	}
@@ -4800,7 +4667,7 @@ func (c *hirCompiler) makeExprDeepReadonly(e *tsfgHirExpr, depth int) {
 			}
 		}
 		if td := c.typeByID[e.Type]; td != nil && td.Kind == "struct_lit" && (len(td.Fields) > 0 || len(td.Methods) > 0) {
-			roFields := make([]tsfgHirField, len(td.Fields))
+			roFields := make([]schema.Field, len(td.Fields))
 			for i, f := range td.Fields {
 				f.Readonly = true
 				if pt, ok := propTypes[f.Name]; ok && pt != "" {
@@ -4823,7 +4690,7 @@ func (c *hirCompiler) makeExprDeepReadonly(e *tsfgHirExpr, depth int) {
 			var ts []string
 			for _, a := range e.Args {
 				if a.Kind == "spread" {
-					if tupElems, _, isTup := parseTupleOrEmpty(removeNullishUnion(a.Type)); isTup {
+					if tupElems, _, isTup := types.ParseTupleOrEmpty(types.RemoveNullishUnion(a.Type)); isTup {
 						ts = append(ts, tupElems...)
 						continue
 					}
@@ -4831,11 +4698,11 @@ func (c *hirCompiler) makeExprDeepReadonly(e *tsfgHirExpr, depth int) {
 				ts = append(ts, a.Type)
 			}
 			e.Type = "ro:[" + strings.Join(ts, ",") + "]"
-		} else if el, ok := parseGenericTypeArg(e.Type, "Array"); ok {
+		} else if el, ok := types.ParseGenericArg(e.Type, "Array"); ok {
 			var elemTypes []string
 			for _, a := range e.Args {
 				if a.Kind == "spread" {
-					if se := extractIndexableElems(removeNullishUnion(a.Type)); len(se) > 0 {
+					if se := types.ExtractIndexableElems(types.RemoveNullishUnion(a.Type)); len(se) > 0 {
 						elemTypes = append(elemTypes, se...)
 						continue
 					}
@@ -4845,18 +4712,18 @@ func (c *hirCompiler) makeExprDeepReadonly(e *tsfgHirExpr, depth int) {
 				}
 			}
 			if len(elemTypes) > 0 {
-				e.Type = "ReadonlyArray<" + canonicalUnion(elemTypes) + ">"
+				e.Type = "ReadonlyArray<" + types.CanonicalUnion(elemTypes) + ">"
 			} else {
 				e.Type = "ReadonlyArray<" + el + ">"
 			}
-		} else if el, ok := parseGenericTypeArg(e.Type, "ReadonlyArray"); ok {
+		} else if el, ok := types.ParseGenericArg(e.Type, "ReadonlyArray"); ok {
 			e.Type = "ReadonlyArray<" + el + ">"
 		}
 	case "ternary":
 		c.makeExprDeepReadonly(e.Then, depth+1)
 		c.makeExprDeepReadonly(e.Else, depth+1)
 		if e.Then != nil && e.Else != nil {
-			e.Type = canonicalUnion([]string{e.Then.Type, e.Else.Type})
+			e.Type = types.CanonicalUnion([]string{e.Then.Type, e.Else.Type})
 		}
 	}
 }
@@ -4875,7 +4742,7 @@ func isAnonObjectLikeTypeNode(tn *ast.Node) bool {
 			}
 		case ast.KindTypeReference:
 			tr := tn.AsTypeReferenceNode()
-			if entityNameText(tr.TypeName) == "Readonly" && tr.TypeArguments != nil && len(tr.TypeArguments.Nodes) == 1 {
+			if schema.EntityNameText(tr.TypeName) == "Readonly" && tr.TypeArguments != nil && len(tr.TypeArguments.Nodes) == 1 {
 				tn = tr.TypeArguments.Nodes[0]
 				continue
 			}
@@ -4889,14 +4756,14 @@ func isAnonObjectLikeTypeNode(tn *ast.Node) bool {
 	return false
 }
 
-func (c *hirCompiler) pruneUnreferencedScratchStructLits(rootTD *tsfgHirTypeDecl, beforeIdx int) {
+func (c *hirCompiler) pruneUnreferencedScratchStructLits(rootTD *schema.TypeDecl, beforeIdx int) {
 	if rootTD == nil || beforeIdx >= len(c.types) {
 		return
 	}
-	isScratch := func(nt *tsfgHirTypeDecl) bool {
+	isScratch := func(nt *schema.TypeDecl) bool {
 		return nt.Kind == "struct_lit" || strings.HasPrefix(nt.ID, "ro:struct_lit:")
 	}
-	candSet := map[string]*tsfgHirTypeDecl{}
+	candSet := map[string]*schema.TypeDecl{}
 	for _, nt := range c.types[beforeIdx:] {
 		if isScratch(nt) {
 			candSet[nt.ID] = nt
@@ -4907,7 +4774,7 @@ func (c *hirCompiler) pruneUnreferencedScratchStructLits(rootTD *tsfgHirTypeDecl
 	}
 	reachable := map[string]bool{}
 	var markFromStr func(s string)
-	var markFromTD func(td *tsfgHirTypeDecl)
+	var markFromTD func(td *schema.TypeDecl)
 	markFromStr = func(s string) {
 		if s == "" || !strings.Contains(s, "struct_lit:") {
 			return
@@ -4919,7 +4786,7 @@ func (c *hirCompiler) pruneUnreferencedScratchStructLits(rootTD *tsfgHirTypeDecl
 			}
 		}
 	}
-	markFromTD = func(td *tsfgHirTypeDecl) {
+	markFromTD = func(td *schema.TypeDecl) {
 		if td == nil {
 			return
 		}
@@ -4979,7 +4846,7 @@ func (c *hirCompiler) aliasBodyIsObjectLike(tn *ast.Node, seen map[*ast.Symbol]b
 			return true
 		case ast.KindTypeReference:
 			tr := tn.AsTypeReferenceNode()
-			if entityNameText(tr.TypeName) == "Readonly" && tr.TypeArguments != nil && len(tr.TypeArguments.Nodes) == 1 {
+			if schema.EntityNameText(tr.TypeName) == "Readonly" && tr.TypeArguments != nil && len(tr.TypeArguments.Nodes) == 1 {
 				tn = tr.TypeArguments.Nodes[0]
 				continue
 			}
@@ -5068,7 +4935,7 @@ func replaceExactTypeToken(s, tok, repl string) string {
 	return b.String()
 }
 
-func computeAliasLayoutHash(td *tsfgHirTypeDecl) {
+func computeAliasLayoutHash(td *schema.TypeDecl) {
 	if td == nil {
 		return
 	}
@@ -5087,11 +4954,11 @@ func computeAliasLayoutHash(td *tsfgHirTypeDecl) {
 	td.LayoutHash = sha256Prefixed("tsfg.layout.v1\x00", strings.Join(lParts, ";"))
 }
 
-func computeStructLitKey(fields []tsfgHirField, methods []tsfgHirMethodSlot, openRecordVal string) string {
-	sorted := make([]tsfgHirField, len(fields))
+func computeStructLitKey(fields []schema.Field, methods []schema.MethodSlot, openRecordVal string) string {
+	sorted := make([]schema.Field, len(fields))
 	copy(sorted, fields)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
-	sortedMethods := make([]tsfgHirMethodSlot, len(methods))
+	sortedMethods := make([]schema.MethodSlot, len(methods))
 	copy(sortedMethods, methods)
 	sort.Slice(sortedMethods, func(i, j int) bool {
 		if sortedMethods[i].Kind != sortedMethods[j].Kind {
@@ -5124,7 +4991,7 @@ func computeStructLitKey(fields []tsfgHirField, methods []tsfgHirMethodSlot, ope
 	return "{" + strings.Join(keyParts, ";") + "}"
 }
 
-func computeStructLitLayoutHash(fields []tsfgHirField, methods []tsfgHirMethodSlot, openRecordVal string) string {
+func computeStructLitLayoutHash(fields []schema.Field, methods []schema.MethodSlot, openRecordVal string) string {
 	return sha256Prefixed("tsfg.layout.v1\x00", computeStructLitKey(fields, methods, openRecordVal))
 }
 
@@ -5161,7 +5028,7 @@ func (c *hirCompiler) resolveNamedTypeSym(sym *ast.Symbol, typeArgs []string, ta
 	if !ok {
 		for _, d := range sym.Declarations {
 			if d != nil && d.Kind == ast.KindTypeAliasDeclaration {
-				if dsf := ast.GetSourceFileOfNode(d); dsf != nil && !isTsfgPreludePath(dsf.FileName()) {
+				if dsf := ast.GetSourceFileOfNode(d); dsf != nil && !prelude.IsPath(dsf.FileName()) {
 					aliasDecl, ok = d, true
 					break
 				}
@@ -5361,12 +5228,12 @@ func (c *hirCompiler) resolveNamedTypeSym(sym *ast.Symbol, typeArgs []string, ta
 			if declSF != nil {
 				fileName = declSF.FileName()
 			}
-			td := &tsfgHirTypeDecl{
+			td := &schema.TypeDecl{
 				ID:         aliasID,
 				Name:       specName,
 				Kind:       "interface",
 				ModulePath: fileName,
-				Span:       nodeHirSpan(declSF, aliasDecl),
+				Span:       schema.NodeSpan(declSF, aliasDecl),
 			}
 			c.typeByID[aliasID] = td
 			c.classDeclByTypeID[aliasID] = aliasDecl
@@ -5381,8 +5248,8 @@ func (c *hirCompiler) resolveNamedTypeSym(sym *ast.Symbol, typeArgs []string, ta
 			delete(c.aliasActiveHit, aliasKey)
 			if bodyTD := c.typeByID[bodyID]; bodyTD != nil && bodyTD.ID != td.ID {
 				c.ensureTypePopulated(bodyTD)
-				td.Fields = append([]tsfgHirField(nil), bodyTD.Fields...)
-				td.Methods = append([]tsfgHirMethodSlot(nil), bodyTD.Methods...)
+				td.Fields = append([]schema.Field(nil), bodyTD.Fields...)
+				td.Methods = append([]schema.MethodSlot(nil), bodyTD.Methods...)
 				if ov := c.structLitOpenVal[bodyTD.ID]; ov != "" {
 					c.structLitOpenVal[td.ID] = ov
 				}
@@ -5433,7 +5300,7 @@ func (c *hirCompiler) resolveNamedTypeSym(sym *ast.Symbol, typeArgs []string, ta
 			}
 			if hasAnonObjArm {
 				type pendingArm struct {
-					td      *tsfgHirTypeDecl
+					td      *schema.TypeDecl
 					armNode *ast.Node
 				}
 				var armParts []string
@@ -5453,12 +5320,12 @@ func (c *hirCompiler) resolveNamedTypeSym(sym *ast.Symbol, typeArgs []string, ta
 						if existing := c.typeByID[armID]; existing != nil {
 							armParts = append(armParts, existing.ID)
 						} else {
-							armTD := &tsfgHirTypeDecl{
+							armTD := &schema.TypeDecl{
 								ID:         armID,
 								Name:       armName,
 								Kind:       "interface",
 								ModulePath: fileName,
-								Span:       nodeHirSpan(declSF, uArm),
+								Span:       schema.NodeSpan(declSF, uArm),
 							}
 							c.typeByID[armID] = armTD
 							c.classDeclByTypeID[armID] = aliasDecl
@@ -5487,15 +5354,15 @@ func (c *hirCompiler) resolveNamedTypeSym(sym *ast.Symbol, typeArgs []string, ta
 					c.aliasCache[aliasKey] = "unknown"
 					return "unknown", true
 				}
-				res := c.checkTypeStringBudget(canonicalUnion(armParts), aliasDecl)
+				res := c.checkTypeStringBudget(types.CanonicalUnion(armParts), aliasDecl)
 				c.aliasCache[aliasKey] = res
 				for _, pa := range pending {
 					beforeBodyTypes := len(c.types)
 					bodyID := c.resolveTypeNode(pa.armNode, childSubst, depth+1)
 					if bodyTD := c.typeByID[bodyID]; bodyTD != nil && bodyTD.ID != pa.td.ID {
 						c.ensureTypePopulated(bodyTD)
-						pa.td.Fields = append([]tsfgHirField(nil), bodyTD.Fields...)
-						pa.td.Methods = append([]tsfgHirMethodSlot(nil), bodyTD.Methods...)
+						pa.td.Fields = append([]schema.Field(nil), bodyTD.Fields...)
+						pa.td.Methods = append([]schema.MethodSlot(nil), bodyTD.Methods...)
 						if ov := c.structLitOpenVal[bodyTD.ID]; ov != "" {
 							c.structLitOpenVal[pa.td.ID] = ov
 						}
@@ -5549,8 +5416,8 @@ func (c *hirCompiler) resolveNamedTypeSym(sym *ast.Symbol, typeArgs []string, ta
 					return t
 				}
 				replaced := replaceExactTypeToken(t, aliasID, res)
-				if parts := splitUnionTopLevel(replaced); len(parts) > 1 {
-					return canonicalUnion(parts)
+				if parts := types.SplitUnionTopLevel(replaced); len(parts) > 1 {
+					return types.CanonicalUnion(parts)
 				}
 				return replaced
 			}
@@ -5741,17 +5608,17 @@ func (c *hirCompiler) resolveNamedTypeSym(sym *ast.Symbol, typeArgs []string, ta
 	return "", false
 }
 
-func (c *hirCompiler) extractHirTypeKeys(t string) (keys []string, fieldInfo map[string]tsfgHirField, methodInfo map[string]tsfgHirMethodSlot, ok bool) {
+func (c *hirCompiler) extractHirTypeKeys(t string) (keys []string, fieldInfo map[string]schema.Field, methodInfo map[string]schema.MethodSlot, ok bool) {
 	if t == "" || t == "unknown" || isSyntheticMtp(t) {
 		return nil, nil, nil, false
 	}
 	if t == "never" {
-		return nil, map[string]tsfgHirField{}, map[string]tsfgHirMethodSlot{}, true
+		return nil, map[string]schema.Field{}, map[string]schema.MethodSlot{}, true
 	}
-	if parts := splitUnionTopLevel(t); len(parts) > 1 {
+	if parts := types.SplitUnionTopLevel(t); len(parts) > 1 {
 		var common []string
-		commonFields := map[string]tsfgHirField{}
-		commonMethods := map[string]tsfgHirMethodSlot{}
+		commonFields := map[string]schema.Field{}
+		commonMethods := map[string]schema.MethodSlot{}
 		for i, p := range parts {
 			pKeys, pFields, pMethods, pOk := c.extractHirTypeKeys(p)
 			if !pOk {
@@ -5773,7 +5640,7 @@ func (c *hirCompiler) extractHirTypeKeys(t string) (keys []string, fieldInfo map
 					next = append(next, k)
 					if f1, ok1 := commonFields[k]; ok1 {
 						if f2, ok2 := pFields[k]; ok2 {
-							f1.Type = canonicalUnion([]string{f1.Type, f2.Type})
+							f1.Type = types.CanonicalUnion([]string{f1.Type, f2.Type})
 							f1.Readonly = f1.Readonly || f2.Readonly
 							f1.Optional = f1.Optional || f2.Optional
 							commonFields[k] = f1
@@ -5794,8 +5661,8 @@ func (c *hirCompiler) extractHirTypeKeys(t string) (keys []string, fieldInfo map
 	}
 	c.ensureTypePopulated(td)
 	isROView := strings.HasPrefix(t, "ro:") || (c.readonlyViewBase[t] != "" && c.readonlyViewBase[t] != t)
-	fieldInfo = map[string]tsfgHirField{}
-	methodInfo = map[string]tsfgHirMethodSlot{}
+	fieldInfo = map[string]schema.Field{}
+	methodInfo = map[string]schema.MethodSlot{}
 	seen := map[string]bool{}
 	for _, f := range td.Fields {
 		if !seen[f.Name] {
@@ -5843,13 +5710,13 @@ func (c *hirCompiler) resolveKeyOfType(targetNode *ast.Node, subst map[string]st
 		}
 		return "string", true
 	}
-	if elems := parseTupleTypes(innerT); len(elems) > 0 {
+	if elems := types.ParseTupleTypes(innerT); len(elems) > 0 {
 		return "string", true
 	}
-	if _, ok := extractIndexableElem(innerT); ok {
+	if _, ok := types.ExtractIndexableElem(innerT); ok {
 		return "string", true
 	}
-	if k, _, ok := parseTwoGenericTypeArgs(innerT, "Record"); ok && k != "" {
+	if k, _, ok := types.ParseTwoGenericArgs(innerT, "Record"); ok && k != "" {
 		return k, true
 	}
 	return "", false
@@ -5863,12 +5730,12 @@ func (c *hirCompiler) hirTypeExtends(sub, sup string) bool {
 		return true
 	}
 	if sub == "null" || sub == "undefined" {
-		return slices.Contains(splitUnionTopLevel(sup), sub)
+		return slices.Contains(types.SplitUnionTopLevel(sup), sub)
 	}
 	if sub == "unknown" {
 		return sup == "unknown"
 	}
-	if subParts := splitUnionTopLevel(sub); len(subParts) > 1 {
+	if subParts := types.SplitUnionTopLevel(sub); len(subParts) > 1 {
 		for _, arm := range subParts {
 			if !c.hirTypeExtends(arm, sup) {
 				return false
@@ -5876,7 +5743,7 @@ func (c *hirCompiler) hirTypeExtends(sub, sup string) bool {
 		}
 		return true
 	}
-	if supParts := splitUnionTopLevel(sup); len(supParts) > 1 {
+	if supParts := types.SplitUnionTopLevel(sup); len(supParts) > 1 {
 		for _, arm := range supParts {
 			if c.hirTypeExtends(sub, arm) {
 				return true
@@ -5887,7 +5754,7 @@ func (c *hirCompiler) hirTypeExtends(sub, sup string) bool {
 	if sup == "null" || sup == "undefined" || sup == "never" {
 		return sub == sup
 	}
-	if tsfgScalarTypes[sub] || tsfgScalarTypes[sup] {
+	if prelude.ScalarTypes[sub] || prelude.ScalarTypes[sup] {
 		return sub == sup
 	}
 	hadErr, _ := c.runSpeculative(func() {
@@ -5939,7 +5806,7 @@ func hasInferTypeNodeInEnv(n *ast.Node, aliasEnv map[string]aliasNodeBinding, de
 		if cur.Kind == ast.KindTypeReference && aliasEnv != nil {
 			tr := cur.AsTypeReferenceNode()
 			if tr.TypeArguments == nil || len(tr.TypeArguments.Nodes) == 0 {
-				if b, ok := aliasEnv[entityNameText(tr.TypeName)]; ok && b.node != nil {
+				if b, ok := aliasEnv[schema.EntityNameText(tr.TypeName)]; ok && b.node != nil {
 					if hasInferTypeNodeInEnv(b.node, b.env, depth+1) {
 						found = true
 						return true
@@ -5970,7 +5837,7 @@ func extractArrayRestInferElemPat(n *ast.Node) (*ast.Node, bool) {
 		}
 	case ast.KindTypeReference:
 		tr := n.AsTypeReferenceNode()
-		nm := entityNameText(tr.TypeName)
+		nm := schema.EntityNameText(tr.TypeName)
 		if (nm == "Array" || nm == "ReadonlyArray") && tr.TypeArguments != nil && len(tr.TypeArguments.Nodes) == 1 {
 			return tr.TypeArguments.Nodes[0], true
 		}
@@ -5999,7 +5866,7 @@ func (c *hirCompiler) matchInferTypePatternWithAlias(pat *ast.Node, actual strin
 		if elemPat, okArr := extractArrayRestInferElemPat(pd.Type); okArr && hasInferTypeNodeInEnv(elemPat, aliasEnv, 0) {
 			elemActual := "never"
 			if i < len(ps) {
-				elemActual = canonicalUnion(ps[i:])
+				elemActual = types.CanonicalUnion(ps[i:])
 			}
 			return c.matchInferTypePatternWithAlias(elemPat, elemActual, subst, aliasEnv, out, !contra, depth+1)
 		}
@@ -6008,7 +5875,7 @@ func (c *hirCompiler) matchInferTypePatternWithAlias(pat *ast.Node, actual strin
 		}
 		restT := c.resolveTypeNode(pd.Type, subst, depth+1)
 		if restT != "" && restT != "unknown" {
-			if el, okEl := extractIndexableElem(restT); okEl {
+			if el, okEl := types.ExtractIndexableElem(restT); okEl {
 				if el != "unknown" {
 					for j := i; j < len(ps); j++ {
 						if !contra {
@@ -6020,7 +5887,7 @@ func (c *hirCompiler) matchInferTypePatternWithAlias(pat *ast.Node, actual strin
 						}
 					}
 				}
-			} else if tElems, _, isTup := parseTupleOrEmpty(restT); isTup {
+			} else if tElems, _, isTup := types.ParseTupleOrEmpty(restT); isTup {
 				if len(ps)-i > len(tElems) {
 					return false
 				}
@@ -6050,7 +5917,7 @@ func (c *hirCompiler) matchInferTypePatternWithAlias(pat *ast.Node, actual strin
 			}
 			name := it.TypeParameter.Name().Text()
 			if prev, ok := out[name]; ok && prev != actual {
-				out[name] = canonicalUnion([]string{prev, actual})
+				out[name] = types.CanonicalUnion([]string{prev, actual})
 			} else {
 				out[name] = actual
 			}
@@ -6058,7 +5925,7 @@ func (c *hirCompiler) matchInferTypePatternWithAlias(pat *ast.Node, actual strin
 		}
 		return false
 	case ast.KindArrayType:
-		if el, ok := parseGenericTypeArg(actual, "Array"); ok {
+		if el, ok := types.ParseGenericArg(actual, "Array"); ok {
 			return c.matchInferTypePatternWithAlias(pat.AsArrayTypeNode().ElementType, el, subst, aliasEnv, out, contra, depth+1)
 		}
 		return false
@@ -6069,7 +5936,7 @@ func (c *hirCompiler) matchInferTypePatternWithAlias(pat *ast.Node, actual strin
 				inner = inner.AsParenthesizedTypeNode().Type
 			}
 			if inner != nil && inner.Kind == ast.KindArrayType {
-				if el, _, ok := parseArrayLikeElem(actual); ok {
+				if el, _, ok := types.ParseArrayLikeElem(actual); ok {
 					return c.matchInferTypePatternWithAlias(inner.AsArrayTypeNode().ElementType, el, subst, aliasEnv, out, contra, depth+1)
 				}
 				return false
@@ -6095,10 +5962,10 @@ func (c *hirCompiler) matchInferTypePatternWithAlias(pat *ast.Node, actual strin
 			var fixedTypes []string
 			for _, fp := range fixedPats {
 				if ft := c.resolveTypeNodeWithAliasEnv(fp, subst, aliasEnv, depth+1); ft != "" {
-					fixedTypes = append(fixedTypes, splitUnionTopLevel(ft)...)
+					fixedTypes = append(fixedTypes, types.SplitUnionTopLevel(ft)...)
 				}
 			}
-			actArms := splitUnionTopLevel(actual)
+			actArms := types.SplitUnionTopLevel(actual)
 			var remArms []string
 			for _, arm := range actArms {
 				matchedFixed := false
@@ -6121,7 +5988,7 @@ func (c *hirCompiler) matchInferTypePatternWithAlias(pat *ast.Node, actual strin
 				return c.matchInferTypePatternWithAlias(inferPats[0], "never", subst, aliasEnv, out, contra, depth+1)
 			}
 			if len(inferPats) == 1 {
-				return c.matchInferTypePatternWithAlias(inferPats[0], canonicalUnion(remArms), subst, aliasEnv, out, contra, depth+1)
+				return c.matchInferTypePatternWithAlias(inferPats[0], types.CanonicalUnion(remArms), subst, aliasEnv, out, contra, depth+1)
 			}
 			for _, arm := range remArms {
 				matchedAny := false
@@ -6145,7 +6012,7 @@ func (c *hirCompiler) matchInferTypePatternWithAlias(pat *ast.Node, actual strin
 			return true
 		}
 	case ast.KindTupleType:
-		tElems, _, isTup := parseTupleOrEmpty(actual)
+		tElems, _, isTup := types.ParseTupleOrEmpty(actual)
 		if !isTup {
 			return false
 		}
@@ -6233,7 +6100,7 @@ func (c *hirCompiler) matchInferTypePatternWithAlias(pat *ast.Node, actual strin
 		if elemPat, okArr := extractArrayRestInferElemPat(restInner); okArr && hasInferTypeNodeInEnv(elemPat, aliasEnv, 0) {
 			elemActual := "never"
 			if len(mid) > 0 {
-				elemActual = canonicalUnion(mid)
+				elemActual = types.CanonicalUnion(mid)
 			}
 			return c.matchInferTypePatternWithAlias(elemPat, elemActual, subst, aliasEnv, out, contra, depth+1)
 		}
@@ -6257,7 +6124,7 @@ func (c *hirCompiler) matchInferTypePatternWithAlias(pat *ast.Node, actual strin
 		if restT == "" || restT == "unknown" {
 			return false
 		}
-		if el, okEl := extractIndexableElem(restT); okEl {
+		if el, okEl := types.ExtractIndexableElem(restT); okEl {
 			for _, m := range mid {
 				if !contra {
 					if !c.hirTypeExtends(m, el) {
@@ -6269,7 +6136,7 @@ func (c *hirCompiler) matchInferTypePatternWithAlias(pat *ast.Node, actual strin
 			}
 			return true
 		}
-		if rtElems, _, isRTup := parseTupleOrEmpty(restT); isRTup {
+		if rtElems, _, isRTup := types.ParseTupleOrEmpty(restT); isRTup {
 			if len(mid) != len(rtElems) {
 				return false
 			}
@@ -6288,7 +6155,7 @@ func (c *hirCompiler) matchInferTypePatternWithAlias(pat *ast.Node, actual strin
 	case ast.KindTypeLiteral:
 		tl := pat.AsTypeLiteralNode()
 		td := c.typeByID[actual]
-		_, _, isFnActual := parseFnSigType(actual)
+		_, _, isFnActual := types.ParseFnSigType(actual)
 		if td == nil && !isFnActual {
 			return false
 		}
@@ -6306,7 +6173,7 @@ func (c *hirCompiler) matchInferTypePatternWithAlias(pat *ast.Node, actual strin
 				var crt string
 				hasSig := false
 				if isFnActual {
-					cps, crt, hasSig = parseFnSigType(actual)
+					cps, crt, hasSig = types.ParseFnSigType(actual)
 				} else if td != nil {
 					if slot := c.findMethod(td, "__call__", "call_sig"); slot != nil {
 						if fn := c.fnByID[slot.FunctionID]; fn != nil {
@@ -6326,7 +6193,7 @@ func (c *hirCompiler) matchInferTypePatternWithAlias(pat *ast.Node, actual strin
 				if cs.Type != nil && !c.matchInferTypePatternWithAlias(cs.Type, crt, subst, aliasEnv, out, contra, depth+1) {
 					return false
 				}
-				if csParams := runtimeParamNodes(cs.Parameters); len(csParams) > 0 {
+				if csParams := schema.RuntimeParamNodes(cs.Parameters); len(csParams) > 0 {
 					hasRest := false
 					patCount := 0
 					for pi, p := range csParams {
@@ -6370,7 +6237,7 @@ func (c *hirCompiler) matchInferTypePatternWithAlias(pat *ast.Node, actual strin
 					return false
 				}
 				ps := m.AsPropertySignatureDeclaration()
-				fname, ok := safePropNameText(ps.Name())
+				fname, ok := schema.SafePropNameText(ps.Name())
 				if !ok {
 					return false
 				}
@@ -6399,7 +6266,7 @@ func (c *hirCompiler) matchInferTypePatternWithAlias(pat *ast.Node, actual strin
 					return false
 				}
 				ms := m.AsMethodSignatureDeclaration()
-				mname, ok := safePropNameText(ms.Name())
+				mname, ok := schema.SafePropNameText(ms.Name())
 				if !ok {
 					return false
 				}
@@ -6416,9 +6283,9 @@ func (c *hirCompiler) matchInferTypePatternWithAlias(pat *ast.Node, actual strin
 					} else {
 						mps, mrt = slot.ParamTypes, slot.ReturnType
 					}
-					mFnSig = formatFnSigType(mps, mrt)
+					mFnSig = types.FormatFnSigType(mps, mrt)
 				} else if ft, fIdx := c.resolveMemberField(actual, mname); fIdx >= 0 {
-					if _, _, okFn := parseFnSigType(ft); okFn {
+					if _, _, okFn := types.ParseFnSigType(ft); okFn {
 						mFnSig = ft
 					}
 				}
@@ -6428,11 +6295,11 @@ func (c *hirCompiler) matchInferTypePatternWithAlias(pat *ast.Node, actual strin
 					}
 					return false
 				}
-				mps, mrt, _ := parseFnSigType(mFnSig)
+				mps, mrt, _ := types.ParseFnSigType(mFnSig)
 				if ms.Type != nil && !c.matchInferTypePatternWithAlias(ms.Type, mrt, subst, aliasEnv, out, contra, depth+1) {
 					return false
 				}
-				if msParams := runtimeParamNodes(ms.Parameters); len(msParams) > 0 {
+				if msParams := schema.RuntimeParamNodes(ms.Parameters); len(msParams) > 0 {
 					hasRest := false
 					patCount := 0
 					for pi, p := range msParams {
@@ -6476,7 +6343,7 @@ func (c *hirCompiler) matchInferTypePatternWithAlias(pat *ast.Node, actual strin
 		return true
 	case ast.KindFunctionType:
 		ft := pat.AsFunctionTypeNode()
-		ps, rt, ok := parseFnSigType(actual)
+		ps, rt, ok := types.ParseFnSigType(actual)
 		if !ok {
 			return false
 		}
@@ -6488,7 +6355,7 @@ func (c *hirCompiler) matchInferTypePatternWithAlias(pat *ast.Node, actual strin
 		}
 		hasRest := false
 		patCount := 0
-		if ftParams := runtimeParamNodes(ft.Parameters); len(ftParams) > 0 {
+		if ftParams := schema.RuntimeParamNodes(ft.Parameters); len(ftParams) > 0 {
 			for i, p := range ftParams {
 				pd := p.AsParameterDeclaration()
 				if pd.DotDotDotToken != nil {
@@ -6534,7 +6401,7 @@ func (c *hirCompiler) matchInferTypePatternWithAlias(pat *ast.Node, actual strin
 		return true
 	case ast.KindTypeReference:
 		tr := pat.AsTypeReferenceNode()
-		nm := entityNameText(tr.TypeName)
+		nm := schema.EntityNameText(tr.TypeName)
 		if (tr.TypeArguments == nil || len(tr.TypeArguments.Nodes) == 0) && aliasEnv != nil {
 			if b, ok := aliasEnv[nm]; ok && b.node != nil {
 				return c.matchInferTypePatternWithAlias(b.node, actual, subst, b.env, out, contra, depth+1)
@@ -6543,15 +6410,15 @@ func (c *hirCompiler) matchInferTypePatternWithAlias(pat *ast.Node, actual strin
 		if tr.TypeArguments != nil && len(tr.TypeArguments.Nodes) == 1 {
 			switch nm {
 			case "Array":
-				if el, ok := parseGenericTypeArg(actual, "Array"); ok {
+				if el, ok := types.ParseGenericArg(actual, "Array"); ok {
 					return c.matchInferTypePatternWithAlias(tr.TypeArguments.Nodes[0], el, subst, aliasEnv, out, contra, depth+1)
 				}
 			case "ReadonlyArray":
-				if el, _, ok := parseArrayLikeElem(actual); ok {
+				if el, _, ok := types.ParseArrayLikeElem(actual); ok {
 					return c.matchInferTypePatternWithAlias(tr.TypeArguments.Nodes[0], el, subst, aliasEnv, out, contra, depth+1)
 				}
 			case "ReadSpan", "Span", "Set", "Handle", "Promise", "PromiseLike", "StorageReadBuffer", "StorageBuffer", "UniformBuffer":
-				if el, ok := parseGenericTypeArg(actual, nm); ok {
+				if el, ok := types.ParseGenericArg(actual, nm); ok {
 					return c.matchInferTypePatternWithAlias(tr.TypeArguments.Nodes[0], el, subst, aliasEnv, out, contra, depth+1)
 				}
 			case "Readonly":
@@ -6564,7 +6431,7 @@ func (c *hirCompiler) matchInferTypePatternWithAlias(pat *ast.Node, actual strin
 			}
 		}
 		if tr.TypeArguments != nil && len(tr.TypeArguments.Nodes) == 2 && (nm == "Map" || nm == "Record") {
-			if k, v, ok := parseTwoGenericTypeArgs(actual, nm); ok {
+			if k, v, ok := types.ParseTwoGenericArgs(actual, nm); ok {
 				return c.matchInferTypePatternWithAlias(tr.TypeArguments.Nodes[0], k, subst, aliasEnv, out, contra, depth+1) &&
 					c.matchInferTypePatternWithAlias(tr.TypeArguments.Nodes[1], v, subst, aliasEnv, out, contra, depth+1)
 			}
@@ -6765,7 +6632,7 @@ func (c *hirCompiler) resolveConditionalType(ct *ast.ConditionalTypeNode, subst 
 			if len(results) == 0 {
 				return "never"
 			}
-			return canonicalUnion(results)
+			return types.CanonicalUnion(results)
 		}
 		// Distribute over mixed AST union arms (e.g. `i8 | 5`, `i8 | 128`, or nested union aliases) before HIR erases literals to `i32`/`f64`.
 		if tb, okTB := c.activeTypeNodeSubst[nakedTP]; okTB && c.typeNodeHasNumericLiteral(tb.node, tb.nodes, 0) {
@@ -6802,10 +6669,10 @@ func (c *hirCompiler) resolveConditionalType(ct *ast.ConditionalTypeNode, subst 
 				if len(results) == 0 {
 					return "never"
 				}
-				return canonicalUnion(results)
+				return types.CanonicalUnion(results)
 			}
 		}
-		if arms := splitUnionTopLevel(checkT); len(arms) > 1 {
+		if arms := types.SplitUnionTopLevel(checkT); len(arms) > 1 {
 			var results []string
 			for _, arm := range arms {
 				armSubst := map[string]string{}
@@ -6827,14 +6694,14 @@ func (c *hirCompiler) resolveConditionalType(ct *ast.ConditionalTypeNode, subst 
 			if len(results) == 0 {
 				return "never"
 			}
-			return canonicalUnion(results)
+			return types.CanonicalUnion(results)
 		}
 	}
 	return evalOne(checkT, checkTags, subst, c.activeLitSubst, c.activeTypeNodeSubst)
 }
 
 func removeUndefinedUnion(t string) string {
-	parts := splitUnionTopLevel(t)
+	parts := types.SplitUnionTopLevel(t)
 	if len(parts) <= 1 {
 		if t == "undefined" {
 			return "never"
@@ -6850,7 +6717,7 @@ func removeUndefinedUnion(t string) string {
 	if len(kept) == 0 {
 		return "never"
 	}
-	return canonicalUnion(kept)
+	return types.CanonicalUnion(kept)
 }
 
 func (c *hirCompiler) resolveMappedType(mt *ast.MappedTypeNode, subst map[string]string, depth int) string {
@@ -6876,8 +6743,8 @@ func (c *hirCompiler) resolveMappedType(mt *ast.MappedTypeNode, subst map[string
 	removeOpt := mt.QuestionToken != nil && mt.QuestionToken.Kind == ast.KindMinusToken
 
 	var keys []string
-	var origFields map[string]tsfgHirField
-	var origMethods map[string]tsfgHirMethodSlot
+	var origFields map[string]schema.Field
+	var origMethods map[string]schema.MethodSlot
 	isHomomorphic := false
 	sourceWasRO := false
 	var sourceGuardedMembers map[string]bool
@@ -6891,7 +6758,7 @@ func (c *hirCompiler) resolveMappedType(mt *ast.MappedTypeNode, subst map[string
 		if targetNode != nil && targetNode.Kind == ast.KindTypeReference {
 			tr := targetNode.AsTypeReferenceNode()
 			if tr.TypeArguments == nil || len(tr.TypeArguments.Nodes) == 0 {
-				nm := entityNameText(tr.TypeName)
+				nm := schema.EntityNameText(tr.TypeName)
 				if _, ok := subst[nm]; ok {
 					targetParamName = nm
 				}
@@ -6941,9 +6808,9 @@ func (c *hirCompiler) resolveMappedType(mt *ast.MappedTypeNode, subst map[string
 				if len(outArms) == 0 {
 					return "never"
 				}
-				return canonicalUnion(outArms)
+				return types.CanonicalUnion(outArms)
 			}
-			if arms := splitUnionTopLevel(targetT); len(arms) > 1 {
+			if arms := types.SplitUnionTopLevel(targetT); len(arms) > 1 {
 				var outArms []string
 				for _, arm := range arms {
 					armSubst := map[string]string{}
@@ -6958,20 +6825,20 @@ func (c *hirCompiler) resolveMappedType(mt *ast.MappedTypeNode, subst map[string
 				if len(outArms) == 0 {
 					return "never"
 				}
-				return canonicalUnion(outArms)
+				return types.CanonicalUnion(outArms)
 			}
 		}
 		// Homomorphic mapped types over primitives/fixed-width scalars/functions pass through unchanged,
 		// and over arrays/tuples preserve array/tuple structure with mapped fixed-width element types.
 		if mt.NameType == nil {
-			if tsfgScalarTypes[targetT] || targetT == "bool" || targetT == "string" || targetT == "void" ||
+			if prelude.ScalarTypes[targetT] || targetT == "bool" || targetT == "string" || targetT == "void" ||
 				targetT == "null" || targetT == "undefined" || targetT == "never" || targetT == "bigint" || targetT == "StringView" {
 				return targetT
 			}
-			if _, _, isFn := parseFnSigType(targetT); isFn {
+			if _, _, isFn := types.ParseFnSigType(targetT); isFn {
 				return targetT
 			}
-			if _, wasRO, isArr := parseArrayLikeElem(targetT); isArr {
+			if _, wasRO, isArr := types.ParseArrayLikeElem(targetT); isArr {
 				nextSubst := map[string]string{}
 				for sk, sv := range subst {
 					nextSubst[sk] = sv
@@ -6990,7 +6857,7 @@ func (c *hirCompiler) resolveMappedType(mt *ast.MappedTypeNode, subst map[string
 				}
 				c.activeLitSubst = prevLit
 				if addOpt {
-					mappedEl = addUndefinedUnion(mappedEl)
+					mappedEl = types.AddUndefinedUnion(mappedEl)
 				} else if removeOpt {
 					mappedEl = removeUndefinedUnion(mappedEl)
 				}
@@ -7017,7 +6884,7 @@ func (c *hirCompiler) resolveMappedType(mt *ast.MappedTypeNode, subst map[string
 				}
 				return "[]"
 			}
-			if elems := parseTupleTypes(targetT); len(elems) > 0 {
+			if elems := types.ParseTupleTypes(targetT); len(elems) > 0 {
 				var optMask []bool
 				if removeOpt {
 					optMask = c.extractTupleOptMask(constraint.AsTypeOperatorNode().Type, subst, c.activeTupleOptSubst, 0)
@@ -7042,7 +6909,7 @@ func (c *hirCompiler) resolveMappedType(mt *ast.MappedTypeNode, subst map[string
 					}
 					c.activeLitSubst = prevLit
 					if addOpt {
-						ft = addUndefinedUnion(ft)
+						ft = types.AddUndefinedUnion(ft)
 					} else if removeOpt && i < len(optMask) && optMask[i] {
 						ft = removeUndefinedUnion(ft)
 					}
@@ -7068,7 +6935,7 @@ func (c *hirCompiler) resolveMappedType(mt *ast.MappedTypeNode, subst map[string
 			c.anonSeq++
 			mName := fmt.Sprintf("__Mapped_%d", c.anonSeq)
 			mID := fmt.Sprintf("mapped:%d:%s", c.anonSeq, activeBaseID)
-			mtd := &tsfgHirTypeDecl{
+			mtd := &schema.TypeDecl{
 				ID:            mID,
 				Name:          mName,
 				Kind:          "interface",
@@ -7158,7 +7025,7 @@ func (c *hirCompiler) resolveMappedType(mt *ast.MappedTypeNode, subst map[string
 	}
 
 	var homomorphicTargetT string
-	var homomorphicTargetTD *tsfgHirTypeDecl
+	var homomorphicTargetTD *schema.TypeDecl
 	if isHomomorphic && constraint.Kind == ast.KindTypeOperator && constraint.AsTypeOperatorNode().Operator == ast.KindKeyOfKeyword {
 		homomorphicTargetT = c.resolveTypeNode(constraint.AsTypeOperatorNode().Type, subst, depth+1)
 		homomorphicTargetTD = c.typeByID[homomorphicTargetT]
@@ -7182,13 +7049,13 @@ func (c *hirCompiler) resolveMappedType(mt *ast.MappedTypeNode, subst map[string
 			return false
 		}
 		idxTR := idxN.AsTypeReferenceNode()
-		if (idxTR.TypeArguments != nil && len(idxTR.TypeArguments.Nodes) > 0) || entityNameText(idxTR.TypeName) != kpName {
+		if (idxTR.TypeArguments != nil && len(idxTR.TypeArguments.Nodes) > 0) || schema.EntityNameText(idxTR.TypeName) != kpName {
 			return false
 		}
 		return c.resolveTypeNode(iat.ObjectType, curSubst, depth+1) == homomorphicTargetT
 	}
-	var fields []tsfgHirField
-	var methods []tsfgHirMethodSlot
+	var fields []schema.Field
+	var methods []schema.MethodSlot
 	for _, k := range keys {
 		nextSubst := map[string]string{}
 		for sk, sv := range subst {
@@ -7252,7 +7119,7 @@ func (c *hirCompiler) resolveMappedType(mt *ast.MappedTypeNode, subst map[string
 					} else if removeOpt {
 						mOpt = false
 					}
-					methods = append(methods, tsfgHirMethodSlot{
+					methods = append(methods, schema.MethodSlot{
 						Name:       outKey,
 						Kind:       "method",
 						Optional:   mOpt,
@@ -7265,7 +7132,7 @@ func (c *hirCompiler) resolveMappedType(mt *ast.MappedTypeNode, subst map[string
 				if !addOpt {
 					if !(addRO && origM.Kind == "setter") {
 						ps, rt := c.resolveMethodSlotSig(origM)
-						methods = append(methods, tsfgHirMethodSlot{
+						methods = append(methods, schema.MethodSlot{
 							Name:       outKey,
 							Kind:       origM.Kind,
 							ParamTypes: ps,
@@ -7274,7 +7141,7 @@ func (c *hirCompiler) resolveMappedType(mt *ast.MappedTypeNode, subst map[string
 						if origM.Kind == "getter" && !addRO && homomorphicTargetTD != nil {
 							if pairedSet := c.findMethod(homomorphicTargetTD, k, "setter"); pairedSet != nil {
 								sps, srt := c.resolveMethodSlotSig(*pairedSet)
-								methods = append(methods, tsfgHirMethodSlot{
+								methods = append(methods, schema.MethodSlot{
 									Name:       outKey,
 									Kind:       "setter",
 									ParamTypes: sps,
@@ -7295,11 +7162,11 @@ func (c *hirCompiler) resolveMappedType(mt *ast.MappedTypeNode, subst map[string
 		}
 		c.activeLitSubst = prevLit
 		if isOpt {
-			ft = addUndefinedUnion(ft)
+			ft = types.AddUndefinedUnion(ft)
 		} else if removeOpt && wasOpt {
 			ft = removeUndefinedUnion(ft)
 		}
-		fields = append(fields, tsfgHirField{
+		fields = append(fields, schema.Field{
 			Name:     outKey,
 			Type:     ft,
 			Index:    len(fields),
@@ -7329,7 +7196,7 @@ func (c *hirCompiler) resolveMappedType(mt *ast.MappedTypeNode, subst map[string
 	return id
 }
 
-func (c *hirCompiler) populateMappedTypeDecl(mtd *tsfgHirTypeDecl, targetT string, mt *ast.MappedTypeNode, subst map[string]string, litSubst map[string][]string, tupleOptSubst map[string][]bool, tupleOptUnion map[string][]tupleOptEntry, depth int) {
+func (c *hirCompiler) populateMappedTypeDecl(mtd *schema.TypeDecl, targetT string, mt *ast.MappedTypeNode, subst map[string]string, litSubst map[string][]string, tupleOptSubst map[string][]bool, tupleOptUnion map[string][]tupleOptEntry, depth int) {
 	if mtd == nil || mt == nil || c.populatedType[mtd.ID] {
 		return
 	}
@@ -7345,8 +7212,8 @@ func (c *hirCompiler) populateMappedTypeDecl(mtd *tsfgHirTypeDecl, targetT strin
 	c.activeTupleOptUnion = prevTupleUnion
 	if rtd := c.typeByID[resolvedID]; rtd != nil && rtd.ID != mtd.ID {
 		c.ensureTypePopulated(rtd)
-		mtd.Fields = append([]tsfgHirField(nil), rtd.Fields...)
-		mtd.Methods = append([]tsfgHirMethodSlot(nil), rtd.Methods...)
+		mtd.Fields = append([]schema.Field(nil), rtd.Fields...)
+		mtd.Methods = append([]schema.MethodSlot(nil), rtd.Methods...)
 		if ov := c.structLitOpenVal[rtd.ID]; ov != "" {
 			c.structLitOpenVal[mtd.ID] = ov
 		}
@@ -7396,16 +7263,16 @@ func (c *hirCompiler) resolveIndexedAccessType(objT string, idxN *ast.Node, subs
 		if ft, _ := c.resolveMemberField(objT, prop); ft != "" && ft != "unknown" {
 			return ft
 		}
-		if ft, _, ok := resolveBuiltinField(objT, prop); ok && ft != "" {
+		if ft, _, ok := compat.ResolveBuiltinField(objT, prop); ok && ft != "" {
 			return ft
 		}
 		if td := c.typeByID[objT]; td != nil {
 			c.ensureTypePopulated(td)
 			if ms := c.findMethod(td, prop, "method"); ms != nil {
 				ps, rt := c.resolveMethodSlotSig(*ms)
-				sig := formatFnSigType(ps, rt)
+				sig := types.FormatFnSigType(ps, rt)
 				if ms.Optional {
-					return addUndefinedUnion(sig)
+					return types.AddUndefinedUnion(sig)
 				}
 				return sig
 			}
@@ -7436,7 +7303,7 @@ func (c *hirCompiler) resolveIndexedAccessType(objT string, idxN *ast.Node, subs
 			parts = append(parts, rp)
 		}
 		if len(parts) > 0 {
-			return canonicalUnion(parts)
+			return types.CanonicalUnion(parts)
 		}
 		return ""
 	}
@@ -7450,7 +7317,7 @@ func (c *hirCompiler) resolveIndexedAccessType(objT string, idxN *ast.Node, subs
 				}
 			}
 			if len(parts) > 0 {
-				return canonicalUnion(parts)
+				return types.CanonicalUnion(parts)
 			}
 		}
 		return ""
@@ -7463,24 +7330,24 @@ func (c *hirCompiler) resolveIndexedAccessType(objT string, idxN *ast.Node, subs
 					if ft := lookupMemberByName(tg[2:]); ft != "" {
 						parts = append(parts, ft)
 					} else if idx, err := strconv.Atoi(tg[2:]); err == nil && idx >= 0 {
-						if elems := parseTupleTypes(objT); idx < len(elems) {
+						if elems := types.ParseTupleTypes(objT); idx < len(elems) {
 							parts = append(parts, elems[idx])
-						} else if el, ok := extractIndexableElem(objT); ok {
+						} else if el, ok := types.ExtractIndexableElem(objT); ok {
 							parts = append(parts, el)
 						}
 					}
 				} else if strings.HasPrefix(tg, "n:") {
 					if idx, err := strconv.Atoi(tg[2:]); err == nil && idx >= 0 {
-						if elems := parseTupleTypes(objT); idx < len(elems) {
+						if elems := types.ParseTupleTypes(objT); idx < len(elems) {
 							parts = append(parts, elems[idx])
-						} else if el, ok := extractIndexableElem(objT); ok {
+						} else if el, ok := types.ExtractIndexableElem(objT); ok {
 							parts = append(parts, el)
 						}
 					}
 				}
 			}
 			if len(parts) > 0 {
-				return canonicalUnion(parts)
+				return types.CanonicalUnion(parts)
 			}
 		}
 		idxT := c.resolveTypeNode(idxN, subst, depth+1)
@@ -7488,7 +7355,7 @@ func (c *hirCompiler) resolveIndexedAccessType(objT string, idxN *ast.Node, subs
 			if ov := c.structLitOpenVal[objT]; ov != "" {
 				return ov
 			}
-			if k, v, ok := parseTwoGenericTypeArgs(objT, "Record"); ok && k == "string" {
+			if k, v, ok := types.ParseTwoGenericArgs(objT, "Record"); ok && k == "string" {
 				return v
 			}
 		}
@@ -7503,10 +7370,10 @@ func (c *hirCompiler) resolveIndexedAccessType(objT string, idxN *ast.Node, subs
 				}
 			case ast.KindNumericLiteral:
 				if idx, err := strconv.Atoi(lit.Text()); err == nil && idx >= 0 {
-					if elems := parseTupleTypes(objT); idx < len(elems) {
+					if elems := types.ParseTupleTypes(objT); idx < len(elems) {
 						return elems[idx]
 					}
-					if el, ok := extractIndexableElem(objT); ok {
+					if el, ok := types.ExtractIndexableElem(objT); ok {
 						return el
 					}
 				}
@@ -7517,16 +7384,16 @@ func (c *hirCompiler) resolveIndexedAccessType(objT string, idxN *ast.Node, subs
 		if ov := c.structLitOpenVal[objT]; ov != "" {
 			return ov
 		}
-		if k, v, ok := parseTwoGenericTypeArgs(objT, "Record"); ok && k == "string" {
+		if k, v, ok := types.ParseTwoGenericArgs(objT, "Record"); ok && k == "string" {
 			return v
 		}
 	}
 	if idxN.Kind == ast.KindNumberKeyword {
-		if el, ok := extractIndexableElem(objT); ok {
+		if el, ok := types.ExtractIndexableElem(objT); ok {
 			return el
 		}
-		if elems := parseTupleTypes(objT); len(elems) > 0 {
-			return canonicalUnion(elems)
+		if elems := types.ParseTupleTypes(objT); len(elems) > 0 {
+			return types.CanonicalUnion(elems)
 		}
 		if objT == "string" {
 			return "string"
@@ -7618,7 +7485,7 @@ func (c *hirCompiler) resolveCheckerType(t *checker.Type, checkerSubst map[*chec
 		aliasSym := c.resolveSymbol(alias.Symbol())
 		name := alias.Symbol().Name
 		if c.isPreludeSymbol(aliasSym) {
-			if tsfgScalarTypes[name] {
+			if prelude.ScalarTypes[name] {
 				return name
 			}
 			if name == "Readonly" {
@@ -7637,7 +7504,7 @@ func (c *hirCompiler) resolveCheckerType(t *checker.Type, checkerSubst map[*chec
 			if !isUserAlias {
 				for _, d := range aliasSym.Declarations {
 					if d != nil && d.Kind == ast.KindTypeAliasDeclaration {
-						if dsf := ast.GetSourceFileOfNode(d); dsf != nil && !isTsfgPreludePath(dsf.FileName()) {
+						if dsf := ast.GetSourceFileOfNode(d); dsf != nil && !prelude.IsPath(dsf.FileName()) {
 							isUserAlias = true
 							break
 						}
@@ -7703,7 +7570,7 @@ func (c *hirCompiler) resolveCheckerType(t *checker.Type, checkerSubst map[*chec
 		seen := map[string]bool{}
 		for _, m := range t.Types() {
 			mt := c.resolveCheckerType(m, checkerSubst, depth+1)
-			for _, sub := range splitUnionTopLevel(mt) {
+			for _, sub := range types.SplitUnionTopLevel(mt) {
 				if !seen[sub] {
 					seen[sub] = true
 					parts = append(parts, sub)
@@ -7848,7 +7715,7 @@ func (c *hirCompiler) resolveCheckerType(t *checker.Type, checkerSubst map[*chec
 			ps = append(ps, c.resolveCheckerType(pt, checkerSubst, depth+1))
 		}
 		rt := c.resolveCheckerType(c.check.GetReturnTypeOfSignature(sig), checkerSubst, depth+1)
-		return formatFnSigType(ps, rt)
+		return types.FormatFnSigType(ps, rt)
 	}
 	// Structural object type -> synthesize canonical closed struct_lit type!
 	props := c.check.GetPropertiesOfType(t)
@@ -7865,20 +7732,20 @@ func (c *hirCompiler) resolveCheckerType(t *checker.Type, checkerSubst map[*chec
 	if s == "{}" || s == "Object" || s == "object" {
 		return c.emptyObjectTypeID()
 	}
-	if tsfgScalarTypes[s] {
+	if prelude.ScalarTypes[s] {
 		return s
 	}
 	return "unknown"
 }
 
 func (c *hirCompiler) ensureStructuralObjectType(t *checker.Type, props []*ast.Symbol, checkerSubst map[*checker.Type]*checker.Type, depth int) string {
-	fields := make([]tsfgHirField, 0, len(props))
+	fields := make([]schema.Field, 0, len(props))
 	for _, p := range props {
 		if p == nil || strings.HasPrefix(p.Name, "__tsfg") {
 			continue
 		}
 		pt := c.check.GetTypeOfSymbol(p)
-		fields = append(fields, tsfgHirField{
+		fields = append(fields, schema.Field{
 			Name:     p.Name,
 			Type:     c.resolveCheckerType(pt, checkerSubst, depth+1),
 			Readonly: c.check.TSFGIsReadonlySymbol(p),
@@ -7897,7 +7764,7 @@ func (c *hirCompiler) enumBackingType(sym *ast.Symbol) string {
 	if ed == nil || ed.Members == nil || len(ed.Members.Nodes) == 0 {
 		return "i32"
 	}
-	var types []string
+	var memberTypes []string
 	for _, m := range ed.Members.Nodes {
 		if m.Kind == ast.KindEnumMember && c.check.GetConstantValue(m) == nil {
 			em := m.AsEnumMember()
@@ -7905,7 +7772,7 @@ func (c *hirCompiler) enumBackingType(sym *ast.Symbol) string {
 				if mSym := c.resolveSymbol(c.check.GetSymbolAtLocation(em.Name())); mSym != nil {
 					if g, ok := c.globalDecls[mSym]; ok {
 						if gt := c.ensureGlobalType(g); gt != "" && gt != "unknown" {
-							types = append(types, gt)
+							memberTypes = append(memberTypes, gt)
 							continue
 						}
 					}
@@ -7913,139 +7780,16 @@ func (c *hirCompiler) enumBackingType(sym *ast.Symbol) string {
 			}
 			if em.Initializer != nil {
 				if it := c.inferStaticInitType(ast.GetSourceFileOfNode(m), em.Initializer, nil); it != "" && it != "unknown" {
-					types = append(types, it)
+					memberTypes = append(memberTypes, it)
 					continue
 				}
 			}
 		}
-		types = append(types, enumMemberBackingType(c, c.check, m))
+		memberTypes = append(memberTypes, enumMemberBackingType(c, c.check, m))
 	}
-	return canonicalUnion(types)
+	return types.CanonicalUnion(memberTypes)
 }
 
-func entityNameText(n *ast.Node) string {
-	if n == nil {
-		return ""
-	}
-	switch n.Kind {
-	case ast.KindIdentifier:
-		return n.Text()
-	case ast.KindQualifiedName:
-		qn := n.AsQualifiedName()
-		return entityNameText(qn.Left) + "." + qn.Right.Text()
-	case ast.KindPropertyAccessExpression:
-		pa := n.AsPropertyAccessExpression()
-		return entityNameText(pa.Expression) + "." + pa.Name().Text()
-	}
-	return ""
-}
-
-func splitUnionTopLevel(t string) []string {
-	var parts []string
-	depth := 0
-	start := 0
-	for i := 0; i < len(t); i++ {
-		switch t[i] {
-		case '<', '(', '[':
-			depth++
-		case '>':
-			if i > 0 && t[i-1] == '-' {
-				continue // skip `->` arrow in `fn(...)->R`
-			}
-			depth--
-		case ')', ']':
-			depth--
-		case '|':
-			if depth == 0 {
-				parts = append(parts, strings.TrimSpace(t[start:i]))
-				start = i + 1
-			}
-		}
-	}
-	parts = append(parts, strings.TrimSpace(t[start:]))
-	return parts
-}
-
-func addUndefinedUnion(t string) string {
-	parts := splitUnionTopLevel(t)
-	if slices.Contains(parts, "undefined") {
-		return t
-	}
-	parts = append(parts, "undefined")
-	sort.Strings(parts)
-	return strings.Join(parts, "|")
-}
-
-func removeNullishUnion(t string) string {
-	var out []string
-	for _, p := range splitUnionTopLevel(t) {
-		if p != "null" && p != "undefined" {
-			out = append(out, p)
-		}
-	}
-	if len(out) == 0 {
-		return "never"
-	}
-	return strings.Join(out, "|")
-}
-
-func isNullishUnion(t string) bool {
-	parts := splitUnionTopLevel(t)
-	return len(parts) > 1 && (slices.Contains(parts, "null") || slices.Contains(parts, "undefined"))
-}
-
-func parseGenericTypeArg(t, wrapper string) (string, bool) {
-	prefix := wrapper + "<"
-	if !strings.HasPrefix(t, prefix) || !strings.HasSuffix(t, ">") {
-		return "", false
-	}
-	inner := t[len(prefix) : len(t)-1]
-	depth := 0
-	for i := 0; i < len(inner); i++ {
-		switch inner[i] {
-		case '<':
-			depth++
-		case '>':
-			if i > 0 && inner[i-1] == '-' {
-				continue // skip `->` arrow in `fn(...)->R`
-			}
-			depth--
-			if depth < 0 {
-				return "", false
-			}
-		}
-	}
-	if depth != 0 {
-		return "", false
-	}
-	return inner, true
-}
-
-func parseTwoGenericTypeArgs(t, wrapper string) (string, string, bool) {
-	inner, ok := parseGenericTypeArg(t, wrapper)
-	if !ok {
-		return "", "", false
-	}
-	depth := 0
-	for i := 0; i < len(inner); i++ {
-		switch inner[i] {
-		case '<', '(', '[':
-			depth++
-		case '>':
-			if i > 0 && inner[i-1] == '-' {
-				continue // skip `->` arrow in `fn(...)->R`
-			}
-			depth--
-		case ')', ']':
-			depth--
-		case ',':
-			if depth == 0 {
-				return strings.TrimSpace(inner[:i]), strings.TrimSpace(inner[i+1:]), true
-			}
-		}
-	}
-	return "", "", false
-}
 
 func (c *hirCompiler) indexAmbientStatements(stmts []*ast.Node, nsPrefix string) {
 	qual := func(name string) string {
@@ -8096,13 +7840,13 @@ func (c *hirCompiler) indexAmbientStatements(stmts []*ast.Node, nsPrefix string)
 					if cd.TypeParameters == nil || len(cd.TypeParameters.Nodes) == 0 {
 						id := fmt.Sprintf("type:%s:%s", sfName, qName)
 						if c.typeByID[id] == nil {
-							td := &tsfgHirTypeDecl{
+							td := &schema.TypeDecl{
 								ID:            id,
 								Name:          qName,
 								Kind:          "class",
 								ModulePath:    sfName,
 								NumericTypeID: c.nextTypeID,
-								Span:          nodeHirSpan(sf, st),
+								Span:          schema.NodeSpan(sf, st),
 							}
 							c.nextTypeID++
 							c.typeByID[id] = td
@@ -8113,7 +7857,7 @@ func (c *hirCompiler) indexAmbientStatements(stmts []*ast.Node, nsPrefix string)
 					} else if cd.Members != nil {
 						// Hoist non-generic static methods, getters, and setters of generic ambient classes (`declare class GenNat<T> { static make(): i8; }`)!
 						for _, m := range cd.Members.Nodes {
-							if !hasStaticModifier(m) || m.Name() == nil {
+							if !schema.HasStaticModifier(m) || m.Name() == nil {
 								continue
 							}
 							if m.Kind == ast.KindMethodDeclaration {
@@ -8124,7 +7868,7 @@ func (c *hirCompiler) indexAmbientStatements(stmts []*ast.Node, nsPrefix string)
 							} else if m.Kind != ast.KindGetAccessor && m.Kind != ast.KindSetAccessor {
 								continue
 							}
-							if mname, ok := safePropNameText(m.Name()); ok {
+							if mname, ok := schema.SafePropNameText(m.Name()); ok {
 								kind := "static_method"
 								externTag := mname
 								if m.Kind == ast.KindGetAccessor {
@@ -8135,13 +7879,13 @@ func (c *hirCompiler) indexAmbientStatements(stmts []*ast.Node, nsPrefix string)
 									externTag = "set:" + mname
 								}
 								fnID := fmt.Sprintf("extern:%s:%s#%s", sfName, qName, externTag)
-								hf := &tsfgHirFunction{
+								hf := &schema.Function{
 									ID:         fnID,
 									Name:       qName + "#" + mname,
 									Kind:       kind,
 									ModulePath: sfName,
 									Effects:    []string{"host_call"},
-									Span:       nodeHirSpan(sf, m),
+									Span:       schema.NodeSpan(sf, m),
 								}
 								c.fnByID[fnID] = hf
 								if mSym := c.resolveSymbol(c.check.GetSymbolAtLocation(m.Name())); mSym != nil {
@@ -8177,13 +7921,13 @@ func (c *hirCompiler) indexAmbientStatements(stmts []*ast.Node, nsPrefix string)
 						qName := qual(idDecl.Name().Text())
 						id := fmt.Sprintf("iface:%s:%s", sfName, qName)
 						if c.typeByID[id] == nil {
-							td := &tsfgHirTypeDecl{
+							td := &schema.TypeDecl{
 								ID:            id,
 								Name:          qName,
 								Kind:          "interface",
 								ModulePath:    sfName,
 								NumericTypeID: c.nextTypeID,
-								Span:          nodeHirSpan(sf, st),
+								Span:          schema.NodeSpan(sf, st),
 							}
 							c.nextTypeID++
 							c.typeByID[id] = td
@@ -8208,14 +7952,14 @@ func (c *hirCompiler) indexAmbientStatements(stmts []*ast.Node, nsPrefix string)
 					if sym := c.resolveSymbol(c.check.GetSymbolAtLocation(vd.Name())); sym != nil {
 						qName := qual(vd.Name().Text())
 						gID := fmt.Sprintf("extern:%s:%s", sfName, qName)
-						g := &tsfgHirGlobal{
+						g := &schema.Global{
 							ID:         gID,
 							Name:       qName,
 							ModulePath: sfName,
 							SlotIndex:  len(c.globals),
 							Mutable:    isMut,
 							Exported:   hasExportModifier(st),
-							Span:       nodeHirSpan(sf, d),
+							Span:       schema.NodeSpan(sf, d),
 						}
 						c.globalDecls[sym] = g
 						c.globalByID[gID] = g
@@ -8241,7 +7985,7 @@ func (c *hirCompiler) indexUserDeclarations() {
 		}
 	}
 	for _, sf := range c.userFiles {
-		mod := &tsfgHirModule{
+		mod := &schema.Module{
 			Path:     sf.FileName(),
 			Exports:  map[string]string{},
 			InitFnID: fmt.Sprintf("init:%s", sf.FileName()),
@@ -8271,7 +8015,7 @@ func (c *hirCompiler) validateMergedInterfaceOverloads() {
 						continue
 					}
 					if dsf := ast.GetSourceFileOfNode(d); dsf != nil {
-						if isTsfgPreludePath(dsf.FileName()) {
+						if prelude.IsPath(dsf.FileName()) {
 							hasPrelude = true
 						} else {
 							hasUser = true
@@ -8326,7 +8070,7 @@ func (c *hirCompiler) validateMergedInterfaceOverloads() {
 			for _, member := range idDecl.Members.Nodes {
 				switch member.Kind {
 				case ast.KindMethodSignature:
-					if mname, ok := safePropNameText(member.AsMethodSignatureDeclaration().Name()); ok {
+					if mname, ok := schema.SafePropNameText(member.AsMethodSignatureDeclaration().Name()); ok {
 						if seenMethods[mname] {
 							c.addError("r01-unsupported-overload", "r01-functions", "types",
 								fmt.Sprintf("overloaded method signature '%s' on merged interface '%s' is unsupported in tsfg", mname, ifaceName), curSF, member)
@@ -8365,7 +8109,7 @@ func (c *hirCompiler) indexStatements(sf *ast.SourceFile, stmts []*ast.Node, nsP
 				c.enumDecls[sym] = stmt
 			}
 			// Pre-register any computed (non-constant) enum members as module globals so forward reads resolve exact types!
-			if !isAmbientNode(stmt) {
+			if !schema.IsAmbientNode(stmt) {
 				ed := stmt.AsEnumDeclaration()
 				if ed.Members != nil && ed.Name() != nil {
 					enumName := ed.Name().Text()
@@ -8380,7 +8124,7 @@ func (c *hirCompiler) indexStatements(sf *ast.SourceFile, stmts []*ast.Node, nsP
 						if em.Initializer == nil || em.Name() == nil || c.check.GetConstantValue(m) != nil {
 							continue
 						}
-						mName, ok := safePropNameText(em.Name())
+						mName, ok := schema.SafePropNameText(em.Name())
 						if !ok {
 							continue
 						}
@@ -8391,7 +8135,7 @@ func (c *hirCompiler) indexStatements(sf *ast.SourceFile, stmts []*ast.Node, nsP
 						gName := "$enum_" + enumName + "_" + mName
 						gID := fmt.Sprintf("global:%s:%s", sf.FileName(), gName)
 						if _, exists := c.globalByID[gID]; !exists {
-							g := &tsfgHirGlobal{
+							g := &schema.Global{
 								ID:         gID,
 								Name:       gName,
 								ModulePath: sf.FileName(),
@@ -8399,7 +8143,7 @@ func (c *hirCompiler) indexStatements(sf *ast.SourceFile, stmts []*ast.Node, nsP
 								Type:       "",
 								Mutable:    false,
 								Exported:   false,
-								Span:       nodeHirSpan(sf, m),
+								Span:       schema.NodeSpan(sf, m),
 							}
 							c.globalByID[gID] = g
 							c.globalDeclByID[gID] = m
@@ -8412,14 +8156,14 @@ func (c *hirCompiler) indexStatements(sf *ast.SourceFile, stmts []*ast.Node, nsP
 		case ast.KindModuleDeclaration:
 			md := stmt.AsModuleDeclaration()
 			if bodyStmts, subPrefix := unwrapModuleBody(md, nsPrefix); bodyStmts != nil {
-				if isAmbientNode(stmt) {
+				if schema.IsAmbientNode(stmt) {
 					c.indexAmbientStatements(bodyStmts, subPrefix)
 				} else {
 					c.indexStatements(sf, bodyStmts, subPrefix)
 				}
 			}
 		case ast.KindClassDeclaration:
-			if isAmbientNode(stmt) {
+			if schema.IsAmbientNode(stmt) {
 				c.indexAmbientStatements([]*ast.Node{stmt}, nsPrefix)
 				continue
 			}
@@ -8429,7 +8173,7 @@ func (c *hirCompiler) indexStatements(sf *ast.SourceFile, stmts []*ast.Node, nsP
 			if cd.Name() != nil {
 				sym = c.resolveSymbol(c.check.GetSymbolAtLocation(cd.Name()))
 				name = cd.Name().Text()
-			} else if hasDefaultModifier(stmt) {
+			} else if schema.HasDefaultModifier(stmt) {
 				sym = c.resolveSymbol(stmt.Symbol())
 				name = "default"
 			} else {
@@ -8452,17 +8196,17 @@ func (c *hirCompiler) indexStatements(sf *ast.SourceFile, stmts []*ast.Node, nsP
 					for _, m := range cd.Members.Nodes {
 						c.validateNodeDecorators(sf, m, "member")
 						// Hoist generic class static fields ONCE as unmangled globals shared across all monomorphizations!
-						if m.Kind == ast.KindPropertyDeclaration && hasStaticModifier(m) {
+						if m.Kind == ast.KindPropertyDeclaration && schema.HasStaticModifier(m) {
 							pd := m.AsPropertyDeclaration()
-							if fname, ok := safePropNameText(pd.Name()); ok {
+							if fname, ok := schema.SafePropNameText(pd.Name()); ok {
 								gID := fmt.Sprintf("global:%s:%s.%s", sf.FileName(), fullName, fname)
-								g := &tsfgHirGlobal{
+								g := &schema.Global{
 									ID:         gID,
 									Name:       fullName + "." + fname,
 									ModulePath: sf.FileName(),
 									SlotIndex:  len(c.globals),
-									Mutable:    !hasReadonlyModifier(m),
-									Span:       nodeHirSpan(sf, m),
+									Mutable:    !schema.HasReadonlyModifier(m),
+									Span:       schema.NodeSpan(sf, m),
 								}
 								if mSym := c.resolveSymbol(c.check.GetSymbolAtLocation(pd.Name())); mSym != nil {
 									c.globalDecls[mSym] = g
@@ -8471,7 +8215,7 @@ func (c *hirCompiler) indexStatements(sf *ast.SourceFile, stmts []*ast.Node, nsP
 								c.globalDeclByID[gID] = m
 								c.globals = append(c.globals, g)
 							}
-						} else if (m.Kind == ast.KindMethodDeclaration || m.Kind == ast.KindGetAccessor || m.Kind == ast.KindSetAccessor) && hasStaticModifier(m) {
+						} else if (m.Kind == ast.KindMethodDeclaration || m.Kind == ast.KindGetAccessor || m.Kind == ast.KindSetAccessor) && schema.HasStaticModifier(m) {
 							// Hoist non-generic static methods, getters, and setters of generic classes ONCE (`GenBox.make()`, `GenBox.s`)!
 							if m.Kind == ast.KindMethodDeclaration {
 								md := m.AsMethodDeclaration()
@@ -8481,7 +8225,7 @@ func (c *hirCompiler) indexStatements(sf *ast.SourceFile, stmts []*ast.Node, nsP
 							} else if m.Body() == nil || m.Name() == nil {
 								continue
 							}
-							if mname, ok := safePropNameText(m.Name()); ok {
+							if mname, ok := schema.SafePropNameText(m.Name()); ok {
 								prefix := "static"
 								kind := "static_method"
 								if m.Kind == ast.KindGetAccessor {
@@ -8492,12 +8236,12 @@ func (c *hirCompiler) indexStatements(sf *ast.SourceFile, stmts []*ast.Node, nsP
 									kind = "static_setter"
 								}
 								fnID := fmt.Sprintf("%s:%s:%s#%s", prefix, sf.FileName(), fullName, mname)
-								hf := &tsfgHirFunction{
+								hf := &schema.Function{
 									ID:         fnID,
 									Name:       fullName + "#" + mname,
 									Kind:       kind,
 									ModulePath: sf.FileName(),
-									Span:       nodeHirSpan(sf, m),
+									Span:       schema.NodeSpan(sf, m),
 								}
 								c.fnByID[fnID] = hf
 								c.methodDeclByID[fnID] = m
@@ -8528,14 +8272,14 @@ func (c *hirCompiler) indexStatements(sf *ast.SourceFile, stmts []*ast.Node, nsP
 				kind = "component"
 			}
 			id := fmt.Sprintf("type:%s:%s", sf.FileName(), name)
-			td := &tsfgHirTypeDecl{
+			td := &schema.TypeDecl{
 				ID:            id,
 				Name:          name,
 				Kind:          kind,
 				ModulePath:    sf.FileName(),
 				NumericTypeID: c.nextTypeID,
 				IsAbi:         hasDecorator(decs, "abi"),
-				Span:          nodeHirSpan(sf, stmt),
+				Span:          schema.NodeSpan(sf, stmt),
 			}
 			c.nextTypeID++
 			c.typeByID[id] = td
@@ -8550,17 +8294,17 @@ func (c *hirCompiler) indexStatements(sf *ast.SourceFile, stmts []*ast.Node, nsP
 			// Pre-index static class fields so forward static field references (`class A { x = B.v; }`) resolve on demand!
 			if cd.Members != nil {
 				for _, m := range cd.Members.Nodes {
-					if m.Kind == ast.KindPropertyDeclaration && hasStaticModifier(m) {
+					if m.Kind == ast.KindPropertyDeclaration && schema.HasStaticModifier(m) {
 						pd := m.AsPropertyDeclaration()
-						if fname, ok := safePropNameText(pd.Name()); ok {
+						if fname, ok := schema.SafePropNameText(pd.Name()); ok {
 							gID := fmt.Sprintf("global:%s:%s.%s", sf.FileName(), td.Name, fname)
-							g := &tsfgHirGlobal{
+							g := &schema.Global{
 								ID:         gID,
 								Name:       td.Name + "." + fname,
 								ModulePath: sf.FileName(),
 								SlotIndex:  len(c.globals),
-								Mutable:    !hasReadonlyModifier(m),
-								Span:       nodeHirSpan(sf, m),
+								Mutable:    !schema.HasReadonlyModifier(m),
+								Span:       schema.NodeSpan(sf, m),
 							}
 							if mSym := c.resolveSymbol(c.check.GetSymbolAtLocation(pd.Name())); mSym != nil {
 								c.globalDecls[mSym] = g
@@ -8594,13 +8338,13 @@ func (c *hirCompiler) indexStatements(sf *ast.SourceFile, stmts []*ast.Node, nsP
 				name = nsPrefix + "." + name
 			}
 			id := fmt.Sprintf("iface:%s:%s", sf.FileName(), name)
-			td := &tsfgHirTypeDecl{
+			td := &schema.TypeDecl{
 				ID:            id,
 				Name:          name,
 				Kind:          "interface",
 				ModulePath:    sf.FileName(),
 				NumericTypeID: c.nextTypeID,
-				Span:          nodeHirSpan(sf, stmt),
+				Span:          schema.NodeSpan(sf, stmt),
 			}
 			c.nextTypeID++
 			c.typeByID[id] = td
@@ -8610,7 +8354,7 @@ func (c *hirCompiler) indexStatements(sf *ast.SourceFile, stmts []*ast.Node, nsP
 		case ast.KindFunctionDeclaration:
 			fd := stmt.AsFunctionDeclaration()
 			if fd.Body == nil {
-				if isAmbientNode(stmt) && fd.Name() != nil {
+				if schema.IsAmbientNode(stmt) && fd.Name() != nil {
 					if sym := c.resolveSymbol(c.check.GetSymbolAtLocation(fd.Name())); sym != nil {
 						if prev, exists := c.ambientFuncDecls[sym]; exists && prev != stmt {
 							c.addError("r01-unsupported-overload", "r01-functions", "types",
@@ -8627,7 +8371,7 @@ func (c *hirCompiler) indexStatements(sf *ast.SourceFile, stmts []*ast.Node, nsP
 			if fd.Name() != nil {
 				sym = c.resolveSymbol(c.check.GetSymbolAtLocation(fd.Name()))
 				name = fd.Name().Text()
-			} else if hasDefaultModifier(stmt) {
+			} else if schema.HasDefaultModifier(stmt) {
 				sym = c.resolveSymbol(stmt.Symbol())
 				name = "default"
 			} else {
@@ -8662,14 +8406,14 @@ func (c *hirCompiler) indexStatements(sf *ast.SourceFile, stmts []*ast.Node, nsP
 			} else if hasDecorator(decs, "gpu_kernel") {
 				kind = "gpu_kernel"
 			}
-			hf := &tsfgHirFunction{
+			hf := &schema.Function{
 				ID:         fnID,
 				Name:       name,
 				Kind:       kind,
 				ModulePath: sf.FileName(),
 				Exported:   hasExportModifier(stmt) && nsPrefix == "",
 				IsAbi:      hasDecorator(decs, "abi"),
-				Span:       nodeHirSpan(sf, stmt),
+				Span:       schema.NodeSpan(sf, stmt),
 			}
 			c.fnByID[fnID] = hf
 			c.fnDeclByID[fnID] = stmt
@@ -8685,14 +8429,14 @@ func (c *hirCompiler) indexStatements(sf *ast.SourceFile, stmts []*ast.Node, nsP
 			ea := stmt.AsExportAssignment()
 			if ea.Expression != nil && nsPrefix == "" {
 				gID := fmt.Sprintf("global:%s:default", sf.FileName())
-				g := &tsfgHirGlobal{
+				g := &schema.Global{
 					ID:         gID,
 					Name:       "default",
 					ModulePath: sf.FileName(),
 					SlotIndex:  len(c.globals),
 					Mutable:    false,
 					Exported:   true,
-					Span:       nodeHirSpan(sf, stmt),
+					Span:       schema.NodeSpan(sf, stmt),
 				}
 				if eaSym := c.resolveSymbol(stmt.Symbol()); eaSym != nil {
 					c.globalDecls[eaSym] = g
@@ -8703,7 +8447,7 @@ func (c *hirCompiler) indexStatements(sf *ast.SourceFile, stmts []*ast.Node, nsP
 				c.globals = append(c.globals, g)
 			}
 		case ast.KindVariableStatement:
-			if isAmbientNode(stmt) {
+			if schema.IsAmbientNode(stmt) {
 				c.indexAmbientStatements([]*ast.Node{stmt}, nsPrefix)
 				continue
 			}
@@ -8726,14 +8470,14 @@ func (c *hirCompiler) indexStatements(sf *ast.SourceFile, stmts []*ast.Node, nsP
 						name = nsPrefix + "." + name
 					}
 					gID := fmt.Sprintf("global:%s:%s", sf.FileName(), name)
-					g := &tsfgHirGlobal{
+					g := &schema.Global{
 						ID:         gID,
 						Name:       name,
 						ModulePath: sf.FileName(),
 						SlotIndex:  len(c.globals),
 						Mutable:    isMut,
 						Exported:   isExport,
-						Span:       nodeHirSpan(sf, pat),
+						Span:       schema.NodeSpan(sf, pat),
 					}
 					c.globalDecls[sym] = g
 					c.globalByID[gID] = g
@@ -8838,30 +8582,30 @@ func (c *hirCompiler) prescanAllCaptures() {
 			nextFn = n
 			switch n.Kind {
 			case ast.KindFunctionDeclaration:
-				for _, p := range runtimeParamNodes(n.AsFunctionDeclaration().Parameters) {
+				for _, p := range schema.RuntimeParamNodes(n.AsFunctionDeclaration().Parameters) {
 					registerBinding(p.AsParameterDeclaration().Name(), nextFn, nil)
 				}
 			case ast.KindFunctionExpression:
 				if feName := n.AsFunctionExpression().Name(); feName != nil {
 					registerBinding(feName, nextFn, nil)
 				}
-				for _, p := range runtimeParamNodes(n.AsFunctionExpression().Parameters) {
+				for _, p := range schema.RuntimeParamNodes(n.AsFunctionExpression().Parameters) {
 					registerBinding(p.AsParameterDeclaration().Name(), nextFn, nil)
 				}
 			case ast.KindArrowFunction:
-				for _, p := range runtimeParamNodes(n.AsArrowFunction().Parameters) {
+				for _, p := range schema.RuntimeParamNodes(n.AsArrowFunction().Parameters) {
 					registerBinding(p.AsParameterDeclaration().Name(), nextFn, nil)
 				}
 			case ast.KindMethodDeclaration:
-				for _, p := range runtimeParamNodes(n.AsMethodDeclaration().Parameters) {
+				for _, p := range schema.RuntimeParamNodes(n.AsMethodDeclaration().Parameters) {
 					registerBinding(p.AsParameterDeclaration().Name(), nextFn, nil)
 				}
 			case ast.KindConstructor:
-				for _, p := range runtimeParamNodes(n.AsConstructorDeclaration().Parameters) {
+				for _, p := range schema.RuntimeParamNodes(n.AsConstructorDeclaration().Parameters) {
 					registerBinding(p.AsParameterDeclaration().Name(), nextFn, nil)
 				}
 			case ast.KindSetAccessor:
-				for _, p := range runtimeParamNodes(n.AsSetAccessorDeclaration().Parameters) {
+				for _, p := range schema.RuntimeParamNodes(n.AsSetAccessorDeclaration().Parameters) {
 					registerBinding(p.AsParameterDeclaration().Name(), nextFn, nil)
 				}
 			}
@@ -8910,7 +8654,7 @@ func (c *hirCompiler) prescanAllCaptures() {
 			for i := len(nextStack) - 2; i >= 0; i-- {
 				anc := nextStack[i]
 				if anc.Kind != ast.KindArrowFunction {
-					if (anc.Kind == ast.KindMethodDeclaration || anc.Kind == ast.KindConstructor || anc.Kind == ast.KindGetAccessor || anc.Kind == ast.KindSetAccessor) && !hasStaticModifier(anc) {
+					if (anc.Kind == ast.KindMethodDeclaration || anc.Kind == ast.KindConstructor || anc.Kind == ast.KindGetAccessor || anc.Kind == ast.KindSetAccessor) && !schema.HasStaticModifier(anc) {
 						c.thisCapturedFns[anc] = true
 						c.fnNeedsEnv[anc] = true
 					}
@@ -9105,7 +8849,7 @@ func (c *hirCompiler) lowerAllDeclarations() {
 	}
 }
 
-func nextVtableSlotFor(td *tsfgHirTypeDecl) int {
+func nextVtableSlotFor(td *schema.TypeDecl) int {
 	if td == nil {
 		return 0
 	}
@@ -9121,7 +8865,7 @@ func nextVtableSlotFor(td *tsfgHirTypeDecl) int {
 	return maxSlot + 1
 }
 
-func (c *hirCompiler) ensureVirtualGenericMethodSlot(ownerTD *tsfgHirTypeDecl, specMName, fnID string, hf *tsfgHirFunction, pTypesOverride []string, retOverride string, forcedSlot int, isOptional bool) int {
+func (c *hirCompiler) ensureVirtualGenericMethodSlot(ownerTD *schema.TypeDecl, specMName, fnID string, hf *schema.Function, pTypesOverride []string, retOverride string, forcedSlot int, isOptional bool) int {
 	if ownerTD == nil {
 		return -1
 	}
@@ -9177,7 +8921,7 @@ func (c *hirCompiler) ensureVirtualGenericMethodSlot(ownerTD *tsfgHirTypeDecl, s
 		// Allocate strictly above the max vtable slot across the ENTIRE hierarchy (ownerTD + all descendants & ancestors)
 		// so a lazily monomorphized generic method NEVER collides with subclass non-generic methods!
 		maxSlot := -1
-		considerTD := func(td *tsfgHirTypeDecl) {
+		considerTD := func(td *schema.TypeDecl) {
 			if td == nil {
 				return
 			}
@@ -9202,7 +8946,7 @@ func (c *hirCompiler) ensureVirtualGenericMethodSlot(ownerTD *tsfgHirTypeDecl, s
 		}
 		slot = maxSlot + 1
 	}
-	ownerTD.Methods = append(ownerTD.Methods, tsfgHirMethodSlot{
+	ownerTD.Methods = append(ownerTD.Methods, schema.MethodSlot{
 		Name:       specMName,
 		Kind:       "generic_method_spec",
 		FunctionID: fnID,
@@ -9214,7 +8958,7 @@ func (c *hirCompiler) ensureVirtualGenericMethodSlot(ownerTD *tsfgHirTypeDecl, s
 	return slot
 }
 
-func (c *hirCompiler) classHierarchyDepth(td *tsfgHirTypeDecl) int {
+func (c *hirCompiler) classHierarchyDepth(td *schema.TypeDecl) int {
 	d := 0
 	for cur := td; cur != nil && cur.BaseClass != "" && d < 32; d++ {
 		cur = c.typeByID[cur.BaseClass]
@@ -9240,7 +8984,7 @@ func (c *hirCompiler) syncVirtualGenericOverrides() bool {
 		}
 		// Collect all derived classes in topological inheritance order (parent before child)
 		// so inherited `generic_method_spec` slots propagate cleanly to leaf subclasses!
-		var derived []*tsfgHirTypeDecl
+		var derived []*schema.TypeDecl
 		for ti := 0; ti < len(c.types); ti++ {
 			subTD := c.types[ti]
 			if subTD == nil || subTD.ID == spec.baseTD.ID || subTD.Kind != "class" {
@@ -9262,14 +9006,14 @@ func (c *hirCompiler) syncVirtualGenericOverrides() bool {
 			if clsDecl := c.classDeclByTypeID[subTD.ID]; clsDecl != nil && clsDecl.Kind == ast.KindClassDeclaration {
 				if cd := clsDecl.AsClassDeclaration(); cd.Members != nil {
 					for _, m := range cd.Members.Nodes {
-						if m.Kind != ast.KindMethodDeclaration || hasStaticModifier(m) || m.Name() == nil {
+						if m.Kind != ast.KindMethodDeclaration || schema.HasStaticModifier(m) || m.Name() == nil {
 							continue
 						}
 						md := m.AsMethodDeclaration()
 						if md.TypeParameters == nil || len(md.TypeParameters.Nodes) != len(spec.strArgs) {
 							continue
 						}
-						if mn, ok := safePropNameText(md.Name()); ok && mn == spec.methodName {
+						if mn, ok := schema.SafePropNameText(md.Name()); ok && mn == spec.methodName {
 							overrideDecl = m
 							break
 						}
@@ -9321,7 +9065,7 @@ func (c *hirCompiler) syncVirtualGenericOverrides() bool {
 				}
 			} else {
 				// Non-overriding subclass inherits its parent's specialized vtable entry at `spec.vtableSlot`!
-				var parentSlot *tsfgHirMethodSlot
+				var parentSlot *schema.MethodSlot
 				if subTD.BaseClass != "" {
 					if parentTD := c.typeByID[subTD.BaseClass]; parentTD != nil {
 						parentSlot = c.findMethod(parentTD, spec.specMName, "generic_method_spec")
@@ -9448,7 +9192,7 @@ func (c *hirCompiler) populateClassOrInterfaceHeaders(sf *ast.SourceFile, stmts 
 			if cd.TypeParameters != nil && len(cd.TypeParameters.Nodes) > 0 {
 				continue
 			}
-			var td *tsfgHirTypeDecl
+			var td *schema.TypeDecl
 			if cd.Name() != nil {
 				sym := c.resolveSymbol(c.check.GetSymbolAtLocation(cd.Name()))
 				td = c.typeBySym[sym]
@@ -9477,7 +9221,7 @@ func (c *hirCompiler) populateClassOrInterfaceHeaders(sf *ast.SourceFile, stmts 
 	}
 }
 
-func (c *hirCompiler) populateSingleInterfaceHeader(sf *ast.SourceFile, stmt *ast.Node, td *tsfgHirTypeDecl, typeSubst map[string]string, checkerSubst map[*checker.Type]*checker.Type) {
+func (c *hirCompiler) populateSingleInterfaceHeader(sf *ast.SourceFile, stmt *ast.Node, td *schema.TypeDecl, typeSubst map[string]string, checkerSubst map[*checker.Type]*checker.Type) {
 	if c.populatedType[td.ID] {
 		return
 	}
@@ -9528,7 +9272,7 @@ func (c *hirCompiler) populateSingleInterfaceHeader(sf *ast.SourceFile, stmt *as
 				if sym == nil {
 					continue
 				}
-				var baseTD *tsfgHirTypeDecl
+				var baseTD *schema.TypeDecl
 				if baseDecl, ok := c.ifaceDecls[sym]; ok {
 					baseID := baseDecl.AsInterfaceDeclaration()
 					if baseID.TypeParameters != nil && len(baseID.TypeParameters.Nodes) > 0 {
@@ -9551,7 +9295,7 @@ func (c *hirCompiler) populateSingleInterfaceHeader(sf *ast.SourceFile, stmt *as
 				}
 				if baseTD != nil {
 					for _, bf := range baseTD.Fields {
-						if idx := findFieldIndex(td, bf.Name); idx >= 0 {
+						if idx := schema.FindFieldIndex(td, bf.Name); idx >= 0 {
 							if !td.Fields[idx].Readonly || !bf.Readonly {
 								c.checkMutableSlotInvariant(td.Fields[idx].Type, bf.Type, curSF, tNode, 0)
 							} else {
@@ -9601,34 +9345,34 @@ func (c *hirCompiler) populateSingleInterfaceHeader(sf *ast.SourceFile, stmt *as
 			switch member.Kind {
 			case ast.KindPropertySignature:
 				ps := member.AsPropertySignatureDeclaration()
-				fname, ok := safePropNameText(ps.Name())
+				fname, ok := schema.SafePropNameText(ps.Name())
 				if !ok {
 					continue
 				}
 				ft := c.resolveTypeNode(ps.Type, typeSubst, 0)
 				if ps.QuestionToken() != nil {
-					ft = addUndefinedUnion(ft)
+					ft = types.AddUndefinedUnion(ft)
 				}
-				if idx := findFieldIndex(td, fname); idx >= 0 {
+				if idx := schema.FindFieldIndex(td, fname); idx >= 0 {
 					if !td.Fields[idx].Readonly {
 						c.checkMutableSlotInvariant(td.Fields[idx].Type, ft, curSF, member, 0)
-						if hasReadonlyModifier(member) {
+						if schema.HasReadonlyModifier(member) {
 							c.addError("r01-d-scalar-type", "r01-conversions", "types",
 								fmt.Sprintf("readonly property '%s.%s' cannot override mutable base property", td.Name, fname), curSF, member)
 						}
 					} else {
 						c.checkScalarCompat(td.Fields[idx].Type, ft, curSF, member)
 						td.Fields[idx].Type = ft
-						td.Fields[idx].Readonly = hasReadonlyModifier(member)
+						td.Fields[idx].Readonly = schema.HasReadonlyModifier(member)
 					}
 				} else {
-					td.Fields = append(td.Fields, tsfgHirField{
+					td.Fields = append(td.Fields, schema.Field{
 						Name:     fname,
 						Type:     ft,
 						Index:    len(td.Fields),
-						Readonly: hasReadonlyModifier(member),
+						Readonly: schema.HasReadonlyModifier(member),
 						Optional: ps.QuestionToken() != nil,
-						Span:     nodeHirSpan(curSF, member),
+						Span:     schema.NodeSpan(curSF, member),
 					})
 				}
 				if tags, okLit := c.extractTypeNodeLiteralTags(ps.Type, c.activeLitSubst, 0); okLit && len(tags) > 0 {
@@ -9638,7 +9382,7 @@ func (c *hirCompiler) populateSingleInterfaceHeader(sf *ast.SourceFile, stmt *as
 				}
 			case ast.KindMethodSignature:
 				ms := member.AsMethodSignatureDeclaration()
-				mname, ok := safePropNameText(ms.Name())
+				mname, ok := schema.SafePropNameText(ms.Name())
 				if !ok {
 					continue
 				}
@@ -9654,14 +9398,14 @@ func (c *hirCompiler) populateSingleInterfaceHeader(sf *ast.SourceFile, stmt *as
 					continue
 				}
 				var pTypes []string
-				for _, p := range runtimeParamNodes(ms.Parameters) {
+				for _, p := range schema.RuntimeParamNodes(ms.Parameters) {
 					pd := p.AsParameterDeclaration()
 					pt := "unknown"
 					if pd.Type != nil {
 						pt = c.resolveTypeNode(pd.Type, typeSubst, 0)
 					}
 					if pd.QuestionToken != nil || pd.Initializer != nil {
-						pt = addUndefinedUnion(pt)
+						pt = types.AddUndefinedUnion(pt)
 					}
 					pTypes = append(pTypes, pt)
 				}
@@ -9681,7 +9425,7 @@ func (c *hirCompiler) populateSingleInterfaceHeader(sf *ast.SourceFile, stmt *as
 						c.checkScalarCompat(existing.ReturnType, retT, curSF, member)
 					}
 				} else {
-					td.Methods = append(td.Methods, tsfgHirMethodSlot{
+					td.Methods = append(td.Methods, schema.MethodSlot{
 						Name:       mname,
 						Kind:       "method",
 						VtableSlot: len(td.Methods),
@@ -9692,7 +9436,7 @@ func (c *hirCompiler) populateSingleInterfaceHeader(sf *ast.SourceFile, stmt *as
 				}
 			case ast.KindGetAccessor:
 				ga := member.AsGetAccessorDeclaration()
-				if mname, ok := safePropNameText(ga.Name()); ok {
+				if mname, ok := schema.SafePropNameText(ga.Name()); ok {
 					retT := "unknown"
 					if ga.Type != nil {
 						retT = c.resolveTypeNode(ga.Type, typeSubst, 0)
@@ -9702,7 +9446,7 @@ func (c *hirCompiler) populateSingleInterfaceHeader(sf *ast.SourceFile, stmt *as
 							c.checkScalarCompat(existing.ReturnType, retT, curSF, member)
 						}
 					} else {
-						td.Methods = append(td.Methods, tsfgHirMethodSlot{
+						td.Methods = append(td.Methods, schema.MethodSlot{
 							Name:       mname,
 							Kind:       "getter",
 							VtableSlot: len(td.Methods),
@@ -9724,14 +9468,14 @@ func (c *hirCompiler) populateSingleInterfaceHeader(sf *ast.SourceFile, stmt *as
 					continue
 				}
 				var pTypes []string
-				for _, p := range runtimeParamNodes(cs.Parameters) {
+				for _, p := range schema.RuntimeParamNodes(cs.Parameters) {
 					pd := p.AsParameterDeclaration()
 					pt := "unknown"
 					if pd.Type != nil {
 						pt = c.resolveTypeNode(pd.Type, typeSubst, 0)
 					}
 					if pd.QuestionToken != nil {
-						pt = addUndefinedUnion(pt)
+						pt = types.AddUndefinedUnion(pt)
 					}
 					pTypes = append(pTypes, pt)
 				}
@@ -9751,7 +9495,7 @@ func (c *hirCompiler) populateSingleInterfaceHeader(sf *ast.SourceFile, stmt *as
 						c.checkScalarCompat(existing.ReturnType, retT, curSF, member)
 					}
 				} else {
-					td.Methods = append(td.Methods, tsfgHirMethodSlot{
+					td.Methods = append(td.Methods, schema.MethodSlot{
 						Name:       "__call__",
 						Kind:       "call_sig",
 						VtableSlot: len(td.Methods),
@@ -9767,9 +9511,9 @@ func (c *hirCompiler) populateSingleInterfaceHeader(sf *ast.SourceFile, stmt *as
 				}
 			case ast.KindSetAccessor:
 				sa := member.AsSetAccessorDeclaration()
-				if mname, ok := safePropNameText(sa.Name()); ok {
+				if mname, ok := schema.SafePropNameText(sa.Name()); ok {
 					var pTypes []string
-					for _, p := range runtimeParamNodes(sa.Parameters) {
+					for _, p := range schema.RuntimeParamNodes(sa.Parameters) {
 						pd := p.AsParameterDeclaration()
 						pt := "unknown"
 						if pd.Type != nil {
@@ -9782,7 +9526,7 @@ func (c *hirCompiler) populateSingleInterfaceHeader(sf *ast.SourceFile, stmt *as
 							c.checkScalarCompat(existing.ParamTypes[i], pTypes[i], curSF, member)
 						}
 					} else {
-						td.Methods = append(td.Methods, tsfgHirMethodSlot{
+						td.Methods = append(td.Methods, schema.MethodSlot{
 							Name:       mname,
 							Kind:       "setter",
 							VtableSlot: len(td.Methods),
@@ -9816,7 +9560,7 @@ func (c *hirCompiler) canAssignBaseClass(tdID, baseID string) bool {
 	return true
 }
 
-func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.Node, td *tsfgHirTypeDecl, typeSubst map[string]string, checkerSubst map[*checker.Type]*checker.Type) {
+func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.Node, td *schema.TypeDecl, typeSubst map[string]string, checkerSubst map[*checker.Type]*checker.Type) {
 	if c.populatedType[td.ID] {
 		return
 	}
@@ -9839,7 +9583,7 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 		c.flushPendingMappedTypes(td.ID)
 	}()
 	cd := stmt.AsClassDeclaration()
-	isAmbientClass := isAmbientNode(stmt)
+	isAmbientClass := schema.IsAmbientNode(stmt)
 	// Heritage clauses: extends + implements
 	if cd.HeritageClauses != nil {
 		for _, hcNode := range cd.HeritageClauses.Nodes {
@@ -9865,7 +9609,7 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 						continue
 					}
 					if baseDecl, ok := c.classDecls[sym]; ok {
-						var baseTD *tsfgHirTypeDecl
+						var baseTD *schema.TypeDecl
 						baseCD := baseDecl.AsClassDeclaration()
 						if baseCD.TypeParameters != nil && len(baseCD.TypeParameters.Nodes) > 0 {
 							var strArgs []string
@@ -9995,7 +9739,7 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 							fname := pd.Name().Text()
 							ft := c.resolveParamOrVarType(pd.Type, pd.Initializer, p, typeSubst, checkerSubst)
 							if pd.QuestionToken != nil {
-								ft = addUndefinedUnion(ft)
+								ft = types.AddUndefinedUnion(ft)
 							}
 							if td.Kind == "component" || td.Kind == "value" {
 								if !c.isValuePlaneType(ft) {
@@ -10014,23 +9758,23 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 							if idx := fieldIndex(fname); idx >= 0 {
 								if !td.Fields[idx].Readonly {
 									c.checkMutableSlotInvariant(td.Fields[idx].Type, ft, sf, p, 0)
-									if hasReadonlyModifier(p) {
+									if schema.HasReadonlyModifier(p) {
 										c.addError("r01-d-scalar-type", "r01-conversions", "types",
 											fmt.Sprintf("readonly field '%s.%s' cannot override mutable base field", td.Name, fname), sf, p)
 									}
 								} else {
 									c.checkScalarCompat(td.Fields[idx].Type, ft, sf, p)
 									td.Fields[idx].Type = ft
-									td.Fields[idx].Readonly = hasReadonlyModifier(p)
+									td.Fields[idx].Readonly = schema.HasReadonlyModifier(p)
 								}
 							} else {
-								td.Fields = append(td.Fields, tsfgHirField{
+								td.Fields = append(td.Fields, schema.Field{
 									Name:     fname,
 									Type:     ft,
 									Index:    len(td.Fields),
-									Readonly: hasReadonlyModifier(p),
+									Readonly: schema.HasReadonlyModifier(p),
 									Optional: pd.QuestionToken != nil,
-									Span:     nodeHirSpan(sf, p),
+									Span:     schema.NodeSpan(sf, p),
 								})
 							}
 							if tags, okLit := c.extractTypeNodeLiteralTags(pd.Type, c.activeLitSubst, 0); okLit && len(tags) > 0 {
@@ -10057,16 +9801,16 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 			continue
 		case ast.KindPropertyDeclaration:
 			pd := member.AsPropertyDeclaration()
-			fname, ok := safePropNameText(pd.Name())
+			fname, ok := schema.SafePropNameText(pd.Name())
 			if !ok {
 				continue
 			}
-			fname = classMemberKey(stmt, fname)
+			fname = schema.ClassMemberKey(stmt, fname)
 			ft := c.resolveParamOrVarType(pd.Type, pd.Initializer, member, typeSubst, checkerSubst)
 			if pd.QuestionToken() != nil {
-				ft = addUndefinedUnion(ft)
+				ft = types.AddUndefinedUnion(ft)
 			}
-			if (td.Kind == "component" || td.Kind == "value") && !hasStaticModifier(member) {
+			if (td.Kind == "component" || td.Kind == "value") && !schema.HasStaticModifier(member) {
 				if !c.isValuePlaneType(ft) {
 					code := "r10-component-nonvalue"
 					if td.Kind == "value" {
@@ -10076,13 +9820,13 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 						fmt.Sprintf("@%s %s.%s cannot have managed type '%s'", td.Kind, td.Name, fname, ft), sf, member)
 				}
 			}
-			if td.IsAbi && !hasStaticModifier(member) && !c.isAbiSafeType(ft) {
+			if td.IsAbi && !schema.HasStaticModifier(member) && !c.isAbiSafeType(ft) {
 				c.addError("r04-abi-illegal-type", "r04-abi", "types",
 					fmt.Sprintf("@abi %s.%s cannot have non-ABI-safe type '%s'", td.Name, fname, ft), sf, member)
 			}
-			if hasStaticModifier(member) {
+			if schema.HasStaticModifier(member) {
 				mSym := c.resolveSymbol(c.check.GetSymbolAtLocation(pd.Name()))
-				var g *tsfgHirGlobal
+				var g *schema.Global
 				if mSym != nil {
 					g = c.globalDecls[mSym]
 				}
@@ -10090,13 +9834,13 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 					gID := fmt.Sprintf("global:%s:%s.%s", sf.FileName(), td.Name, fname)
 					g = c.globalByID[gID]
 					if g == nil {
-						g = &tsfgHirGlobal{
+						g = &schema.Global{
 							ID:         gID,
 							Name:       td.Name + "." + fname,
 							ModulePath: sf.FileName(),
 							SlotIndex:  len(c.globals),
-							Mutable:    !hasReadonlyModifier(member),
-							Span:       nodeHirSpan(sf, member),
+							Mutable:    !schema.HasReadonlyModifier(member),
+							Span:       schema.NodeSpan(sf, member),
 						}
 						if mSym != nil {
 							c.globalDecls[mSym] = g
@@ -10109,37 +9853,37 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 				if g.Type == "" {
 					g.Type = ft
 				}
-				td.StaticFields = append(td.StaticFields, tsfgHirField{
+				td.StaticFields = append(td.StaticFields, schema.Field{
 					Name:     fname,
 					Type:     g.Type,
 					Index:    g.SlotIndex,
-					Readonly: hasReadonlyModifier(member),
+					Readonly: schema.HasReadonlyModifier(member),
 					Static:   true,
-					Span:     nodeHirSpan(sf, member),
+					Span:     schema.NodeSpan(sf, member),
 				})
 			} else if idx := fieldIndex(fname); idx >= 0 {
 				if !td.Fields[idx].Readonly {
 					c.checkMutableSlotInvariant(td.Fields[idx].Type, ft, sf, member, 0)
-					if hasReadonlyModifier(member) {
+					if schema.HasReadonlyModifier(member) {
 						c.addError("r01-d-scalar-type", "r01-conversions", "types",
 							fmt.Sprintf("readonly field '%s.%s' cannot override mutable base field", td.Name, fname), sf, member)
 					}
 				} else {
 					c.checkScalarCompat(td.Fields[idx].Type, ft, sf, member)
 					td.Fields[idx].Type = ft
-					td.Fields[idx].Readonly = hasReadonlyModifier(member)
+					td.Fields[idx].Readonly = schema.HasReadonlyModifier(member)
 				}
 			} else {
-				td.Fields = append(td.Fields, tsfgHirField{
+				td.Fields = append(td.Fields, schema.Field{
 					Name:     fname,
 					Type:     ft,
 					Index:    len(td.Fields),
-					Readonly: hasReadonlyModifier(member),
+					Readonly: schema.HasReadonlyModifier(member),
 					Optional: pd.QuestionToken() != nil,
-					Span:     nodeHirSpan(sf, member),
+					Span:     schema.NodeSpan(sf, member),
 				})
 			}
-			if !hasStaticModifier(member) {
+			if !schema.HasStaticModifier(member) {
 				if tags, okLit := c.extractTypeNodeLiteralTags(pd.Type, c.activeLitSubst, 0); okLit && len(tags) > 0 {
 					c.recordSingleFieldLiterals(td.ID, fname, tags)
 				} else {
@@ -10160,7 +9904,7 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 				ctorEffects = []string{"host_call"}
 			}
 			td.ConstructorID = ctorID
-			hf := &tsfgHirFunction{
+			hf := &schema.Function{
 				ID:         ctorID,
 				Name:       td.Name + ".constructor",
 				Kind:       ctorKind,
@@ -10168,10 +9912,10 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 				OwnerClass: td.ID,
 				ReturnType: td.ID,
 				Effects:    ctorEffects,
-				Span:       nodeHirSpan(sf, member),
+				Span:       schema.NodeSpan(sf, member),
 			}
-			hf.Params = append(hf.Params, tsfgHirParam{Name: "this", Type: td.ID, Span: nodeHirSpan(sf, member)})
-			for i, p := range runtimeParamNodes(ctor.Parameters) {
+			hf.Params = append(hf.Params, schema.Param{Name: "this", Type: td.ID, Span: schema.NodeSpan(sf, member)})
+			for i, p := range schema.RuntimeParamNodes(ctor.Parameters) {
 				pd := p.AsParameterDeclaration()
 				if pd.DotDotDotToken != nil && !isAmbientClass {
 					c.addError("r01-unsupported-rest", "r01-parameters", "types",
@@ -10179,13 +9923,13 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 				}
 				pt := c.resolveParamOrVarType(pd.Type, pd.Initializer, p, typeSubst, checkerSubst)
 				if pd.QuestionToken != nil || pd.Initializer != nil {
-					pt = addUndefinedUnion(pt)
+					pt = types.AddUndefinedUnion(pt)
 				}
-				hf.Params = append(hf.Params, tsfgHirParam{
+				hf.Params = append(hf.Params, schema.Param{
 					Name:     paramNameAt(pd, i),
 					Type:     pt,
 					Optional: pd.QuestionToken != nil || pd.Initializer != nil,
-					Span:     nodeHirSpan(sf, p),
+					Span:     schema.NodeSpan(sf, p),
 				})
 			}
 			c.fnByID[ctorID] = hf
@@ -10205,12 +9949,12 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 			if member.Kind == ast.KindMethodDeclaration && member.AsMethodDeclaration().TypeParameters != nil && len(member.AsMethodDeclaration().TypeParameters.Nodes) > 0 {
 				continue
 			}
-			mname, ok := safePropNameText(member.Name())
+			mname, ok := schema.SafePropNameText(member.Name())
 			if !ok {
 				continue
 			}
-			mname = classMemberKey(stmt, mname)
-			isStatic := hasStaticModifier(member)
+			mname = schema.ClassMemberKey(stmt, mname)
+			isStatic := schema.HasStaticModifier(member)
 			kind := "method"
 			prefix := "method"
 			if member.Kind == ast.KindGetAccessor {
@@ -10238,14 +9982,14 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 			switch member.Kind {
 			case ast.KindMethodDeclaration:
 				md := member.AsMethodDeclaration()
-				params = runtimeParamNodes(md.Parameters)
+				params = schema.RuntimeParamNodes(md.Parameters)
 				retTypeNode = md.Type
 			case ast.KindGetAccessor:
 				ga := member.AsGetAccessorDeclaration()
 				retTypeNode = ga.Type
 			case ast.KindSetAccessor:
 				sa := member.AsSetAccessorDeclaration()
-				params = runtimeParamNodes(sa.Parameters)
+				params = schema.RuntimeParamNodes(sa.Parameters)
 			}
 			if isAbstract {
 				var pTypes []string
@@ -10253,7 +9997,7 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 					pd := p.AsParameterDeclaration()
 					pt := c.resolveParamOrVarType(pd.Type, pd.Initializer, p, typeSubst, checkerSubst)
 					if pd.QuestionToken != nil || pd.Initializer != nil {
-						pt = addUndefinedUnion(pt)
+						pt = types.AddUndefinedUnion(pt)
 					}
 					pTypes = append(pTypes, pt)
 				}
@@ -10273,7 +10017,7 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 					}
 				}
 				if !replaced {
-					td.Methods = append(td.Methods, tsfgHirMethodSlot{
+					td.Methods = append(td.Methods, schema.MethodSlot{
 						Name:       mname,
 						Kind:       kind,
 						VtableSlot: nextVtableSlotFor(td),
@@ -10293,31 +10037,31 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 					externTag = "set:" + mname
 				}
 				fnID := fmt.Sprintf("extern:%s:%s#%s", sf.FileName(), td.Name, externTag)
-				hf := &tsfgHirFunction{
+				hf := &schema.Function{
 					ID:         fnID,
 					Name:       td.Name + "#" + mname,
 					Kind:       kind,
 					ModulePath: sf.FileName(),
 					OwnerClass: td.ID,
 					Effects:    []string{"host_call"},
-					Span:       nodeHirSpan(sf, member),
+					Span:       schema.NodeSpan(sf, member),
 				}
 				if kind != "static_method" && kind != "static_getter" && kind != "static_setter" {
-					hf.Params = append(hf.Params, tsfgHirParam{Name: "this", Type: td.ID, Span: nodeHirSpan(sf, member)})
+					hf.Params = append(hf.Params, schema.Param{Name: "this", Type: td.ID, Span: schema.NodeSpan(sf, member)})
 				}
 				var pTypes []string
 				for i, p := range params {
 					pd := p.AsParameterDeclaration()
 					pt := c.resolveParamOrVarType(pd.Type, pd.Initializer, p, typeSubst, checkerSubst)
 					if pd.QuestionToken != nil || pd.Initializer != nil {
-						pt = addUndefinedUnion(pt)
+						pt = types.AddUndefinedUnion(pt)
 					}
 					pTypes = append(pTypes, pt)
-					hf.Params = append(hf.Params, tsfgHirParam{
+					hf.Params = append(hf.Params, schema.Param{
 						Name:     paramNameAt(pd, i),
 						Type:     pt,
 						Optional: pd.QuestionToken != nil || pd.Initializer != nil,
-						Span:     nodeHirSpan(sf, p),
+						Span:     schema.NodeSpan(sf, p),
 					})
 				}
 				retT := "void"
@@ -10349,7 +10093,7 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 					}
 				}
 				if !replaced {
-					td.Methods = append(td.Methods, tsfgHirMethodSlot{
+					td.Methods = append(td.Methods, schema.MethodSlot{
 						Name:       mname,
 						FunctionID: fnID,
 						Kind:       kind,
@@ -10363,7 +10107,7 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 			}
 			if kind == "static_method" || kind == "static_getter" || kind == "static_setter" {
 				if mSym := c.resolveSymbol(c.check.GetSymbolAtLocation(member.Name())); mSym != nil {
-					var existing *tsfgHirFunction
+					var existing *schema.Function
 					switch kind {
 					case "static_getter":
 						existing = c.staticGetterBySym[mSym]
@@ -10374,7 +10118,7 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 					}
 					if existing != nil {
 						// Already hoisted once on the generic class; link slot without duplicating function!
-						td.Methods = append(td.Methods, tsfgHirMethodSlot{
+						td.Methods = append(td.Methods, schema.MethodSlot{
 							Name:       mname,
 							FunctionID: existing.ID,
 							Kind:       kind,
@@ -10385,16 +10129,16 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 				}
 			}
 			fnID := fmt.Sprintf("%s:%s:%s#%s", prefix, sf.FileName(), td.Name, mname)
-			hf := &tsfgHirFunction{
+			hf := &schema.Function{
 				ID:         fnID,
 				Name:       td.Name + "#" + mname,
 				Kind:       kind,
 				ModulePath: sf.FileName(),
 				OwnerClass: td.ID,
-				Span:       nodeHirSpan(sf, member),
+				Span:       schema.NodeSpan(sf, member),
 			}
 			if kind != "static_method" && kind != "static_getter" && kind != "static_setter" {
-				hf.Params = append(hf.Params, tsfgHirParam{Name: "this", Type: td.ID, Span: nodeHirSpan(sf, member)})
+				hf.Params = append(hf.Params, schema.Param{Name: "this", Type: td.ID, Span: schema.NodeSpan(sf, member)})
 			}
 			for i, p := range params {
 				pd := p.AsParameterDeclaration()
@@ -10404,13 +10148,13 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 				}
 				pt := c.resolveParamOrVarType(pd.Type, pd.Initializer, p, typeSubst, checkerSubst)
 				if pd.QuestionToken != nil || pd.Initializer != nil {
-					pt = addUndefinedUnion(pt)
+					pt = types.AddUndefinedUnion(pt)
 				}
-				hf.Params = append(hf.Params, tsfgHirParam{
+				hf.Params = append(hf.Params, schema.Param{
 					Name:     paramNameAt(pd, i),
 					Type:     pt,
 					Optional: pd.QuestionToken != nil || pd.Initializer != nil,
-					Span:     nodeHirSpan(sf, p),
+					Span:     schema.NodeSpan(sf, p),
 				})
 			}
 			if kind == "setter" || kind == "static_setter" {
@@ -10448,7 +10192,7 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 				}
 			}
 			if !replaced {
-				td.Methods = append(td.Methods, tsfgHirMethodSlot{
+				td.Methods = append(td.Methods, schema.MethodSlot{
 					Name:       mname,
 					FunctionID: fnID,
 					Kind:       kind,
@@ -10472,12 +10216,12 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 			ctorEffects = []string{"host_call"}
 		}
 		td.ConstructorID = ctorID
-		ctorParams := []tsfgHirParam{{Name: "this", Type: td.ID, Span: td.Span}}
+		ctorParams := []schema.Param{{Name: "this", Type: td.ID, Span: td.Span}}
 		if td.BaseClass != "" {
 			if baseTD := c.typeByID[td.BaseClass]; baseTD != nil && baseTD.ConstructorID != "" {
 				if baseCtor := c.fnByID[baseTD.ConstructorID]; baseCtor != nil && len(baseCtor.Params) > 1 {
 					for _, bp := range baseCtor.Params[1:] {
-						ctorParams = append(ctorParams, tsfgHirParam{
+						ctorParams = append(ctorParams, schema.Param{
 							Name:     bp.Name,
 							Type:     bp.Type,
 							Optional: bp.Optional,
@@ -10487,7 +10231,7 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 				}
 			}
 		}
-		hf := &tsfgHirFunction{
+		hf := &schema.Function{
 			ID:         ctorID,
 			Name:       td.Name + ".constructor",
 			Kind:       ctorKind,
@@ -10521,14 +10265,14 @@ func (c *hirCompiler) isUniformManagedSpanElem(t string) bool {
 		return false
 	}
 	hasRefArm := false
-	for _, arm := range splitUnionTopLevel(t) {
+	for _, arm := range types.SplitUnionTopLevel(t) {
 		if arm == "null" || arm == "undefined" {
 			continue
 		}
-		if arm == "" || arm == "unknown" || arm == "void" || arm == "never" || arm == "StringView" || arm == "bigint" || tsfgScalarTypes[arm] || c.isValuePlaneType(arm) {
+		if arm == "" || arm == "unknown" || arm == "void" || arm == "never" || arm == "StringView" || arm == "bigint" || prelude.ScalarTypes[arm] || c.isValuePlaneType(arm) {
 			return false
 		}
-		if _, _, isTup := parseTupleOrEmpty(arm); isTup || strings.HasPrefix(arm, "Handle<") || strings.HasPrefix(arm, "ReadSpan<") || strings.HasPrefix(arm, "Span<") {
+		if _, _, isTup := types.ParseTupleOrEmpty(arm); isTup || strings.HasPrefix(arm, "Handle<") || strings.HasPrefix(arm, "ReadSpan<") || strings.HasPrefix(arm, "Span<") {
 			return false
 		}
 		if arm == "string" || strings.HasPrefix(arm, "Array<") || strings.HasPrefix(arm, "ReadonlyArray<") ||
@@ -10555,7 +10299,7 @@ func (c *hirCompiler) isUniformManagedSpanElem(t string) bool {
 }
 
 func (c *hirCompiler) isValuePlaneType(t string) bool {
-	if tsfgScalarTypes[t] {
+	if prelude.ScalarTypes[t] {
 		return true
 	}
 	if baseID := c.readonlyViewBase[t]; baseID != "" && baseID != t {
@@ -10576,7 +10320,7 @@ func (c *hirCompiler) isPreludeSymbol(sym *ast.Symbol) bool {
 			continue
 		}
 		dsf := ast.GetSourceFileOfNode(d)
-		if dsf == nil || !isTsfgPreludePath(dsf.FileName()) {
+		if dsf == nil || !prelude.IsPath(dsf.FileName()) {
 			return false
 		}
 	}
@@ -10590,22 +10334,12 @@ func (c *hirCompiler) isPreludeFunctionSym(sym *ast.Symbol) bool {
 	return c.isPreludeSymbol(sym)
 }
 
-func classMemberKey(declClass *ast.Node, rawName string) string {
-	if !strings.HasPrefix(rawName, "#") || declClass == nil {
-		return rawName
-	}
-	sf := ast.GetSourceFileOfNode(declClass)
-	if sf == nil {
-		return rawName
-	}
-	return fmt.Sprintf("%s@%s:%d", rawName, sf.FileName(), declClass.Pos())
-}
 
 func (c *hirCompiler) propAccessMemberName(nameNode *ast.Node) string {
 	if nameNode == nil {
 		return ""
 	}
-	raw, ok := safePropNameText(nameNode)
+	raw, ok := schema.SafePropNameText(nameNode)
 	if !ok {
 		return nameNode.Text()
 	}
@@ -10621,7 +10355,7 @@ func (c *hirCompiler) propAccessMemberName(nameNode *ast.Node) string {
 		}
 		for cur := decl; cur != nil; cur = cur.Parent {
 			if cur.Kind == ast.KindClassDeclaration || cur.Kind == ast.KindClassExpression {
-				return classMemberKey(cur, raw)
+				return schema.ClassMemberKey(cur, raw)
 			}
 		}
 	}
@@ -10636,7 +10370,7 @@ func (c *hirCompiler) propAccessMemberName(nameNode *ast.Node) string {
 			if members != nil {
 				for _, m := range members.Nodes {
 					if m != nil && m.Name() != nil && m.Name().Kind == ast.KindPrivateIdentifier && m.Name().Text() == raw {
-						return classMemberKey(cur, raw)
+						return schema.ClassMemberKey(cur, raw)
 					}
 				}
 			}
@@ -10652,7 +10386,7 @@ func (c *hirCompiler) intersectResolvedMembers(memberTypes []string, node *ast.N
 	// Distribute union constituents over intersection (`(A | B) & C` -> `(A & C) | (B & C)`).
 	if depth < 8 {
 		for idx, mt := range memberTypes {
-			arms := splitUnionTopLevel(mt)
+			arms := types.SplitUnionTopLevel(mt)
 			if len(arms) > 1 {
 				res := ""
 				for _, arm := range arms {
@@ -10676,8 +10410,8 @@ func (c *hirCompiler) intersectResolvedMembers(memberTypes []string, node *ast.N
 			}
 		}
 	}
-	var fields []tsfgHirField
-	var methods []tsfgHirMethodSlot
+	var fields []schema.Field
+	var methods []schema.MethodSlot
 	seenF := map[string]int{}
 	seenM := map[string]int{}
 	fieldLits := map[string][]string{}
@@ -10811,10 +10545,10 @@ func (c *hirCompiler) intersectResolvedMembers(memberTypes []string, node *ast.N
 			return "never"
 		}
 		if len(fields) > 0 || len(methods) > 0 {
-			stripped := removeNullishUnion(primary)
+			stripped := types.RemoveNullishUnion(primary)
 			allPrimArms := stripped != "" && stripped != "never"
-			for _, arm := range splitUnionTopLevel(stripped) {
-				if !tsfgScalarTypes[arm] && arm != "string" && arm != "bigint" {
+			for _, arm := range types.SplitUnionTopLevel(stripped) {
+				if !prelude.ScalarTypes[arm] && arm != "string" && arm != "bigint" {
 					allPrimArms = false
 					break
 				}
@@ -10832,7 +10566,7 @@ func (c *hirCompiler) intersectResolvedMembers(memberTypes []string, node *ast.N
 			}
 		}
 		if hasEmptyObj || len(fields) > 0 || len(methods) > 0 {
-			stripped := removeNullishUnion(primary)
+			stripped := types.RemoveNullishUnion(primary)
 			if stripped == "" {
 				return "never"
 			}
@@ -10876,11 +10610,11 @@ func (c *hirCompiler) isManagedRefType(t string) bool {
 	if t == "" || t == "unknown" || t == "void" || t == "undefined" || t == "null" || t == "never" {
 		return false
 	}
-	for _, part := range splitUnionTopLevel(t) {
+	for _, part := range types.SplitUnionTopLevel(t) {
 		if part == "" || part == "undefined" || part == "null" || part == "void" || part == "never" || part == "unknown" {
 			continue
 		}
-		if tsfgScalarTypes[part] || part == "StringView" {
+		if prelude.ScalarTypes[part] || part == "StringView" {
 			continue
 		}
 		if part == "string" || part == "Function" || strings.HasPrefix(part, "Array<") || strings.HasPrefix(part, "ReadonlyArray<") ||
@@ -10889,19 +10623,19 @@ func (c *hirCompiler) isManagedRefType(t string) bool {
 			strings.HasPrefix(part, "Record<") || strings.HasPrefix(part, "Promise<") || strings.HasPrefix(part, "PromiseLike<") || strings.HasPrefix(part, "fn(") {
 			return true
 		}
-		if el, ok := parseGenericTypeArg(part, "ReadSpan"); ok {
+		if el, ok := types.ParseGenericArg(part, "ReadSpan"); ok {
 			if c.isManagedRefType(el) {
 				return true
 			}
 			continue
 		}
-		if el, ok := parseGenericTypeArg(part, "Span"); ok {
+		if el, ok := types.ParseGenericArg(part, "Span"); ok {
 			if c.isManagedRefType(el) {
 				return true
 			}
 			continue
 		}
-		if tup := parseTupleTypes(part); len(tup) > 0 {
+		if tup := types.ParseTupleTypes(part); len(tup) > 0 {
 			for _, el := range tup {
 				if c.isManagedRefType(el) {
 					return true
@@ -10925,19 +10659,19 @@ func (c *hirCompiler) isManagedRefType(t string) bool {
 }
 
 func (c *hirCompiler) isAbiSafeType(t string) bool {
-	if tsfgScalarTypes[t] || t == "StringView" {
+	if prelude.ScalarTypes[t] || t == "StringView" {
 		return true
 	}
 	if baseID := c.readonlyViewBase[t]; baseID != "" && baseID != t {
 		return c.isAbiSafeType(baseID)
 	}
-	if elem, ok := parseGenericTypeArg(t, "ReadSpan"); ok {
+	if elem, ok := types.ParseGenericArg(t, "ReadSpan"); ok {
 		return c.isAbiSafeType(elem)
 	}
-	if elem, ok := parseGenericTypeArg(t, "Span"); ok {
+	if elem, ok := types.ParseGenericArg(t, "Span"); ok {
 		return c.isAbiSafeType(elem)
 	}
-	if _, ok := parseGenericTypeArg(t, "Handle"); ok {
+	if _, ok := types.ParseGenericArg(t, "Handle"); ok {
 		return true
 	}
 	if td, ok := c.typeByID[t]; ok && (td.Kind == "value" || td.Kind == "component" || td.IsAbi) {
@@ -10946,7 +10680,7 @@ func (c *hirCompiler) isAbiSafeType(t string) bool {
 	return false
 }
 
-func (c *hirCompiler) ensureGlobalType(g *tsfgHirGlobal) string {
+func (c *hirCompiler) ensureGlobalType(g *schema.Global) string {
 	if g == nil {
 		return "unknown"
 	}
@@ -11027,7 +10761,7 @@ func (c *hirCompiler) findDestructuredBindingType(pat *ast.Node, srcType, target
 			}
 			propKey := ""
 			if be.PropertyName != nil {
-				propKey, _ = safePropNameText(be.PropertyName)
+				propKey, _ = schema.SafePropNameText(be.PropertyName)
 			} else if be.Name().Kind == ast.KindIdentifier {
 				propKey = be.Name().Text()
 			}
@@ -11108,10 +10842,10 @@ func (c *hirCompiler) populateFuncHeadersOnly(sf *ast.SourceFile, stmts []*ast.N
 			}
 		case ast.KindClassDeclaration:
 			cd := stmt.AsClassDeclaration()
-			isAmbCls := isAmbientNode(stmt)
+			isAmbCls := schema.IsAmbientNode(stmt)
 			if cd.TypeParameters != nil && len(cd.TypeParameters.Nodes) > 0 && cd.Members != nil {
 				for _, m := range cd.Members.Nodes {
-					if !hasStaticModifier(m) || m.Name() == nil || (m.Body() == nil && !isAmbCls) {
+					if !schema.HasStaticModifier(m) || m.Name() == nil || (m.Body() == nil && !isAmbCls) {
 						continue
 					}
 					switch m.Kind {
@@ -11122,17 +10856,17 @@ func (c *hirCompiler) populateFuncHeadersOnly(sf *ast.SourceFile, stmts []*ast.N
 						}
 						if mSym := c.resolveSymbol(c.check.GetSymbolAtLocation(md.Name())); mSym != nil {
 							if hf, ok := c.fnBySym[mSym]; ok && hf != nil && len(hf.Params) == 0 && hf.ReturnType == "" {
-								for i, p := range runtimeParamNodes(md.Parameters) {
+								for i, p := range schema.RuntimeParamNodes(md.Parameters) {
 									pd := p.AsParameterDeclaration()
 									pt := c.resolveParamOrVarType(pd.Type, pd.Initializer, p, nil, nil)
 									if pd.QuestionToken != nil || pd.Initializer != nil {
-										pt = addUndefinedUnion(pt)
+										pt = types.AddUndefinedUnion(pt)
 									}
-									hf.Params = append(hf.Params, tsfgHirParam{
+									hf.Params = append(hf.Params, schema.Param{
 										Name:     paramNameAt(pd, i),
 										Type:     pt,
 										Optional: pd.QuestionToken != nil || pd.Initializer != nil,
-										Span:     nodeHirSpan(sf, p),
+										Span:     schema.NodeSpan(sf, p),
 									})
 								}
 								if md.Type != nil {
@@ -11153,17 +10887,17 @@ func (c *hirCompiler) populateFuncHeadersOnly(sf *ast.SourceFile, stmts []*ast.N
 						sa := m.AsSetAccessorDeclaration()
 						if mSym := c.resolveSymbol(c.check.GetSymbolAtLocation(sa.Name())); mSym != nil {
 							if hf := c.staticSetterBySym[mSym]; hf != nil && len(hf.Params) == 0 {
-								for i, p := range runtimeParamNodes(sa.Parameters) {
+								for i, p := range schema.RuntimeParamNodes(sa.Parameters) {
 									pd := p.AsParameterDeclaration()
 									pt := c.resolveParamOrVarType(pd.Type, pd.Initializer, p, nil, nil)
 									if pd.QuestionToken != nil || pd.Initializer != nil {
-										pt = addUndefinedUnion(pt)
+										pt = types.AddUndefinedUnion(pt)
 									}
-									hf.Params = append(hf.Params, tsfgHirParam{
+									hf.Params = append(hf.Params, schema.Param{
 										Name:     paramNameAt(pd, i),
 										Type:     pt,
 										Optional: pd.QuestionToken != nil || pd.Initializer != nil,
-										Span:     nodeHirSpan(sf, p),
+										Span:     schema.NodeSpan(sf, p),
 									})
 								}
 								hf.ReturnType = "void"
@@ -11177,7 +10911,7 @@ func (c *hirCompiler) populateFuncHeadersOnly(sf *ast.SourceFile, stmts []*ast.N
 			if fd.Body == nil || (fd.TypeParameters != nil && len(fd.TypeParameters.Nodes) > 0) {
 				continue
 			}
-			var hf *tsfgHirFunction
+			var hf *schema.Function
 			if fd.Name() != nil {
 				sym := c.resolveSymbol(c.check.GetSymbolAtLocation(fd.Name()))
 				hf = c.fnBySym[sym]
@@ -11237,7 +10971,7 @@ func (c *hirCompiler) populateGlobalHeadersOnly(sf *ast.SourceFile, stmts []*ast
 			cd := stmt.AsClassDeclaration()
 			if cd.Members != nil {
 				for _, m := range cd.Members.Nodes {
-					if m.Kind == ast.KindPropertyDeclaration && hasStaticModifier(m) {
+					if m.Kind == ast.KindPropertyDeclaration && schema.HasStaticModifier(m) {
 						pd := m.AsPropertyDeclaration()
 						if explicitOnly && pd.Type == nil {
 							continue
@@ -11267,13 +11001,13 @@ func (c *hirCompiler) populateGlobalHeadersOnly(sf *ast.SourceFile, stmts []*ast
 	}
 }
 
-func (c *hirCompiler) populateFuncHeader(sf *ast.SourceFile, stmt *ast.Node, hf *tsfgHirFunction, typeSubst map[string]string, checkerSubst map[*checker.Type]*checker.Type) {
+func (c *hirCompiler) populateFuncHeader(sf *ast.SourceFile, stmt *ast.Node, hf *schema.Function, typeSubst map[string]string, checkerSubst map[*checker.Type]*checker.Type) {
 	if c.fnHeaderDone[hf.ID] {
 		return
 	}
 	c.fnHeaderDone[hf.ID] = true
 	fd := stmt.AsFunctionDeclaration()
-	for i, p := range runtimeParamNodes(fd.Parameters) {
+	for i, p := range schema.RuntimeParamNodes(fd.Parameters) {
 		pd := p.AsParameterDeclaration()
 		if pd.DotDotDotToken != nil {
 			c.addError("r01-unsupported-rest", "r01-parameters", "types",
@@ -11281,17 +11015,17 @@ func (c *hirCompiler) populateFuncHeader(sf *ast.SourceFile, stmt *ast.Node, hf 
 		}
 		pt := c.resolveParamOrVarType(pd.Type, pd.Initializer, p, typeSubst, checkerSubst)
 		if pd.QuestionToken != nil || pd.Initializer != nil {
-			pt = addUndefinedUnion(pt)
+			pt = types.AddUndefinedUnion(pt)
 		}
 		if hf.IsAbi && !c.isAbiSafeType(pt) {
 			c.addError("r04-abi-illegal-type", "r04-abi", "types",
 				fmt.Sprintf("@abi function '%s' parameter '%s' cannot have non-ABI-safe type '%s'", hf.Name, paramNameAt(pd, i), pt), sf, p)
 		}
-		hf.Params = append(hf.Params, tsfgHirParam{
+		hf.Params = append(hf.Params, schema.Param{
 			Name:     paramNameAt(pd, i),
 			Type:     pt,
 			Optional: pd.QuestionToken != nil || pd.Initializer != nil,
-			Span:     nodeHirSpan(sf, p),
+			Span:     schema.NodeSpan(sf, p),
 		})
 	}
 	if fd.Type != nil {
@@ -11314,18 +11048,18 @@ func (c *hirCompiler) populateFuncHeader(sf *ast.SourceFile, stmt *ast.Node, hf 
 	}
 }
 
-func (c *hirCompiler) extractEcsSystemMeta(sf *ast.SourceFile, stmt *ast.Node, hf *tsfgHirFunction) {
+func (c *hirCompiler) extractEcsSystemMeta(sf *ast.SourceFile, stmt *ast.Node, hf *schema.Function) {
 	fd := stmt.AsFunctionDeclaration()
-	sys := &tsfgHirEcsSystem{Name: hf.Name}
+	sys := &schema.EcsSystem{Name: hf.Name}
 	seenAccess := map[string]string{}
 	queryCount := 0
-	for idx, p := range runtimeParamNodes(fd.Parameters) {
+	for idx, p := range schema.RuntimeParamNodes(fd.Parameters) {
 		pd := p.AsParameterDeclaration()
 		pType := ""
 		if idx < len(hf.Params) {
 			pType = hf.Params[idx].Type
 		}
-			if queryInner, isQuery := parseGenericTypeArg(pType, "Query"); isQuery {
+			if queryInner, isQuery := types.ParseGenericArg(pType, "Query"); isQuery {
 				queryCount++
 				if queryCount > 1 {
 					c.addError("r10-kernel-illegal-effect", "r01-kernel", "types",
@@ -11333,7 +11067,7 @@ func (c *hirCompiler) extractEcsSystemMeta(sf *ast.SourceFile, stmt *ast.Node, h
 					continue
 				}
 				sys.QueryParam = paramName(pd)
-				elems := parseTupleTypes(queryInner)
+				elems := types.ParseTupleTypes(queryInner)
 				if len(elems) == 0 {
 					c.addError("r10-component-nonvalue", "r01-kernel", "types",
 						fmt.Sprintf("@system %s Query argument '%s' must be a tuple of Read<C>/Write<C> accesses", hf.Name, queryInner), sf, p)
@@ -11342,9 +11076,9 @@ func (c *hirCompiler) extractEcsSystemMeta(sf *ast.SourceFile, stmt *ast.Node, h
 				for ai, elem := range elems {
 					mode := ""
 					compType := ""
-					if ct, ok := parseGenericTypeArg(elem, "Read"); ok {
+					if ct, ok := types.ParseGenericArg(elem, "Read"); ok {
 						mode, compType = "read", ct
-					} else if ct, ok := parseGenericTypeArg(elem, "Write"); ok {
+					} else if ct, ok := types.ParseGenericArg(elem, "Write"); ok {
 						mode, compType = "write", ct
 					} else {
 						c.addError("r10-component-nonvalue", "r01-kernel", "types",
@@ -11369,7 +11103,7 @@ func (c *hirCompiler) extractEcsSystemMeta(sf *ast.SourceFile, stmt *ast.Node, h
 						c.addError("r10-component-nonvalue", "r01-kernel", "types",
 							fmt.Sprintf("@system %s Query component '%s' must be a @component or @value type", hf.Name, canonicalName), sf, p)
 					}
-					sys.Accesses = append(sys.Accesses, tsfgHirEcsQueryParam{
+					sys.Accesses = append(sys.Accesses, schema.EcsQueryParam{
 						ParamIndex:  ai,
 						Component:   canonicalName,
 						ComponentID: compID,
@@ -11411,8 +11145,8 @@ func (c *hirCompiler) intersectHirTypes(a, b string, depth int) string {
 	if a == b {
 		return a
 	}
-	aParts := splitUnionTopLevel(a)
-	bParts := splitUnionTopLevel(b)
+	aParts := types.SplitUnionTopLevel(a)
+	bParts := types.SplitUnionTopLevel(b)
 	if len(aParts) > 1 || len(bParts) > 1 {
 		var kept []string
 		for _, ap := range aParts {
@@ -11426,7 +11160,7 @@ func (c *hirCompiler) intersectHirTypes(a, b string, depth int) string {
 		if len(kept) == 0 {
 			return "never"
 		}
-		return canonicalUnion(kept)
+		return types.CanonicalUnion(kept)
 	}
 	if a == "Function" && c.isCallableTypeString(b) {
 		return b
@@ -11447,7 +11181,7 @@ func (c *hirCompiler) intersectHirTypes(a, b string, depth int) string {
 		return a
 	}
 	isPrim := func(t string) bool {
-		return tsfgScalarTypes[t] || t == "string" || t == "bigint" || t == "null" || t == "undefined" || t == "void"
+		return prelude.ScalarTypes[t] || t == "string" || t == "bigint" || t == "null" || t == "undefined" || t == "void"
 	}
 	if isPrim(a) || isPrim(b) {
 		if a == b {
@@ -11466,7 +11200,7 @@ func (c *hirCompiler) intersectHirTypes(a, b string, depth int) string {
 		c.ensureTypePopulated(tdA)
 		c.ensureTypePopulated(tdB)
 		seen := map[string]int{}
-		var fields []tsfgHirField
+		var fields []schema.Field
 		for _, f := range tdA.Fields {
 			seen[f.Name] = len(fields)
 			fields = append(fields, f)
@@ -11487,7 +11221,7 @@ func (c *hirCompiler) intersectHirTypes(a, b string, depth int) string {
 				fields = append(fields, f)
 			}
 		}
-		var methods []tsfgHirMethodSlot
+		var methods []schema.MethodSlot
 		seenM := map[string]int{}
 		for _, m := range tdA.Methods {
 			if m.Kind == "static_method" || m.Kind == "static_getter" || m.Kind == "static_setter" {
@@ -11532,16 +11266,16 @@ func (c *hirCompiler) checkValuePlaneLayoutCycles() {
 	)
 	state := map[string]int{}
 	reported := map[string]bool{}
-	var collectDeps func(t string, out *[]*tsfgHirTypeDecl)
-	collectDeps = func(t string, out *[]*tsfgHirTypeDecl) {
+	var collectDeps func(t string, out *[]*schema.TypeDecl)
+	collectDeps = func(t string, out *[]*schema.TypeDecl) {
 		if t == "" {
 			return
 		}
-		for _, part := range splitUnionTopLevel(t) {
-			if part == "" || part == "null" || part == "undefined" || tsfgScalarTypes[part] {
+		for _, part := range types.SplitUnionTopLevel(t) {
+			if part == "" || part == "null" || part == "undefined" || prelude.ScalarTypes[part] {
 				continue
 			}
-			if tup := parseTupleTypes(part); len(tup) > 0 {
+			if tup := types.ParseTupleTypes(part); len(tup) > 0 {
 				for _, el := range tup {
 					collectDeps(el, out)
 				}
@@ -11555,8 +11289,8 @@ func (c *hirCompiler) checkValuePlaneLayoutCycles() {
 			}
 		}
 	}
-	var dfs func(td *tsfgHirTypeDecl) bool
-	dfs = func(td *tsfgHirTypeDecl) bool {
+	var dfs func(td *schema.TypeDecl) bool
+	dfs = func(td *schema.TypeDecl) bool {
 		if td == nil {
 			return false
 		}
@@ -11572,7 +11306,7 @@ func (c *hirCompiler) checkValuePlaneLayoutCycles() {
 			if f.Static {
 				continue
 			}
-			var deps []*tsfgHirTypeDecl
+			var deps []*schema.TypeDecl
 			collectDeps(f.Type, &deps)
 			for _, dep := range deps {
 				if state[dep.ID] == visiting || dfs(dep) {
@@ -11591,7 +11325,7 @@ func (c *hirCompiler) checkValuePlaneLayoutCycles() {
 				code = "r04-abi-illegal-type"
 				rule = "r04-abi"
 			}
-			c.appendDiag(tsfgHirDiagnostic{
+			c.appendDiag(schema.Diagnostic{
 				Code:     code,
 				RuleID:   rule,
 				Phase:    "types",
@@ -11609,7 +11343,7 @@ func (c *hirCompiler) checkValuePlaneLayoutCycles() {
 	}
 }
 
-func (c *hirCompiler) extractGpuKernelMeta(sf *ast.SourceFile, stmt *ast.Node, hf *tsfgHirFunction) {
+func (c *hirCompiler) extractGpuKernelMeta(sf *ast.SourceFile, stmt *ast.Node, hf *schema.Function) {
 	wgSize := 64
 	invalidOpt := ""
 	seenGpuDec := false
@@ -11667,7 +11401,7 @@ func (c *hirCompiler) extractGpuKernelMeta(sf *ast.SourceFile, stmt *ast.Node, h
 				break
 			}
 			pa := prop.AsPropertyAssignment()
-			pname, ok := safePropNameText(pa.Name())
+			pname, ok := schema.SafePropNameText(pa.Name())
 			if !ok || pname != "workgroupSize" {
 				invalidOpt = fmt.Sprintf("@gpu_kernel %s unsupported option '%s' (only 'workgroupSize' is allowed)", hf.Name, pname)
 				wgSize = -1
@@ -11690,7 +11424,7 @@ func (c *hirCompiler) extractGpuKernelMeta(sf *ast.SourceFile, stmt *ast.Node, h
 				if initNode.Kind == ast.KindAsExpression {
 					ae := initNode.AsAsExpression()
 					castT := c.resolveTypeNode(ae.Type, nil, 0)
-					if _, isInt := tsfgIntScalars[castT]; !isInt {
+					if _, isInt := prelude.IntScalars[castT]; !isInt {
 						validCast = false
 						break
 					}
@@ -11701,7 +11435,7 @@ func (c *hirCompiler) extractGpuKernelMeta(sf *ast.SourceFile, stmt *ast.Node, h
 				if initNode.Kind == ast.KindTypeAssertionExpression {
 					ta := initNode.AsTypeAssertion()
 					castT := c.resolveTypeNode(ta.Type, nil, 0)
-					if _, isInt := tsfgIntScalars[castT]; !isInt {
+					if _, isInt := prelude.IntScalars[castT]; !isInt {
 						validCast = false
 						break
 					}
@@ -11718,10 +11452,10 @@ func (c *hirCompiler) extractGpuKernelMeta(sf *ast.SourceFile, stmt *ast.Node, h
 							fmt.Sprintf("chained 'as %s' cast cannot launder scalar '%s'; use an explicit conversion call", castTypes[i], castTypes[i+1]), sf, pa.Initializer)
 					}
 				}
-				rawTok := trimmedNodeText(sf, initNode)
-				if v, ok := parseExactIntLiteral(rawTok, false); ok && v.IsInt64() {
+				rawTok := schema.TrimmedNodeText(sf, initNode)
+				if v, ok := compat.ParseExactIntLiteral(rawTok, false); ok && v.IsInt64() {
 					for _, ct := range castTypes {
-						if !checkIntLiteralInRange(v, ct) {
+						if !compat.CheckIntLiteralInRange(v, ct) {
 							c.addError("r01-d-integer-range", "r01-numeric-literals", "types",
 								fmt.Sprintf("integer literal '%s' (negated=false) out of range for %s", rawTok, ct), sf, pa.Initializer)
 						}
@@ -11744,40 +11478,40 @@ func (c *hirCompiler) extractGpuKernelMeta(sf *ast.SourceFile, stmt *ast.Node, h
 		c.addError("r11-gpu-invalid-workgroup", "r01-gpu", "types",
 			fmt.Sprintf("@gpu_kernel %s workgroupSize must be an integer in 1..1024 (got %d)", hf.Name, wgSize), sf, stmt)
 	}
-	gk := &tsfgHirGpuKernel{
+	gk := &schema.GpuKernel{
 		Name:          hf.Name,
 		WorkgroupSize: wgSize,
 	}
 	for i, p := range hf.Params {
-		if elem, ok := parseGenericTypeArg(p.Type, "StorageReadBuffer"); ok {
+		if elem, ok := types.ParseGenericArg(p.Type, "StorageReadBuffer"); ok {
 			if !c.isValuePlaneType(elem) {
 				c.addError("r11-gpu-illegal-effect", "r01-gpu", "types",
 					fmt.Sprintf("@gpu_kernel %s StorageReadBuffer<%s> requires a value-plane element type", hf.Name, elem), sf, stmt)
 			}
-			gk.Bindings = append(gk.Bindings, tsfgHirGpuBinding{
+			gk.Bindings = append(gk.Bindings, schema.GpuBinding{
 				ParamIndex: i, Name: p.Name, Binding: len(gk.Bindings),
 				AddressSpace: "storage_readonly", ElementType: elem,
 			})
-		} else if elem, ok := parseGenericTypeArg(p.Type, "StorageBuffer"); ok {
+		} else if elem, ok := types.ParseGenericArg(p.Type, "StorageBuffer"); ok {
 			if !c.isValuePlaneType(elem) {
 				c.addError("r11-gpu-illegal-effect", "r01-gpu", "types",
 					fmt.Sprintf("@gpu_kernel %s StorageBuffer<%s> requires a value-plane element type", hf.Name, elem), sf, stmt)
 			}
-			gk.Bindings = append(gk.Bindings, tsfgHirGpuBinding{
+			gk.Bindings = append(gk.Bindings, schema.GpuBinding{
 				ParamIndex: i, Name: p.Name, Binding: len(gk.Bindings),
 				AddressSpace: "storage_readwrite", ElementType: elem,
 			})
-		} else if elem, ok := parseGenericTypeArg(p.Type, "UniformBuffer"); ok {
+		} else if elem, ok := types.ParseGenericArg(p.Type, "UniformBuffer"); ok {
 			if !c.isValuePlaneType(elem) {
 				c.addError("r11-gpu-illegal-effect", "r01-gpu", "types",
 					fmt.Sprintf("@gpu_kernel %s UniformBuffer<%s> requires a value-plane element type", hf.Name, elem), sf, stmt)
 			}
-			gk.Bindings = append(gk.Bindings, tsfgHirGpuBinding{
+			gk.Bindings = append(gk.Bindings, schema.GpuBinding{
 				ParamIndex: i, Name: p.Name, Binding: len(gk.Bindings),
 				AddressSpace: "uniform", ElementType: elem,
 			})
 		} else if c.isValuePlaneType(p.Type) {
-			gk.Bindings = append(gk.Bindings, tsfgHirGpuBinding{
+			gk.Bindings = append(gk.Bindings, schema.GpuBinding{
 				ParamIndex: i, Name: p.Name, Binding: len(gk.Bindings),
 				AddressSpace: "uniform", ElementType: p.Type,
 			})
@@ -11908,13 +11642,13 @@ func (c *hirCompiler) monomorphizeInterface(sym *ast.Symbol, decl *ast.Node, typ
 	id := fmt.Sprintf("iface:%s:%s", sf.FileName(), specName)
 	c.monoIfaceCache[key] = id
 
-	td := &tsfgHirTypeDecl{
+	td := &schema.TypeDecl{
 		ID:            id,
 		Name:          specName,
 		Kind:          "interface",
 		ModulePath:    sf.FileName(),
 		NumericTypeID: c.nextTypeID,
-		Span:          nodeHirSpan(sf, decl),
+		Span:          schema.NodeSpan(sf, decl),
 	}
 	c.nextTypeID++
 	c.typeByID[id] = td
@@ -12081,14 +11815,14 @@ func (c *hirCompiler) monomorphizeClass(sym *ast.Symbol, decl *ast.Node, typeArg
 	} else if hasDecorator(decs, "component") {
 		kind = "component"
 	}
-	td := &tsfgHirTypeDecl{
+	td := &schema.TypeDecl{
 		ID:            id,
 		Name:          specName,
 		Kind:          kind,
 		ModulePath:    sf.FileName(),
 		NumericTypeID: c.nextTypeID,
 		IsAbi:         hasDecorator(decs, "abi"),
-		Span:          nodeHirSpan(sf, decl),
+		Span:          schema.NodeSpan(sf, decl),
 	}
 	c.nextTypeID++
 	c.typeByID[id] = td
@@ -12120,7 +11854,7 @@ func (c *hirCompiler) monomorphizeClass(sym *ast.Symbol, decl *ast.Node, typeArg
 	c.activeLitSubst = litSubst
 	defer func() { c.activeLitSubst = prevLit }()
 	c.populateSingleClassHeader(sf, decl, td, subst, chkSubst)
-	if !isAmbientNode(decl) {
+	if !schema.IsAmbientNode(decl) {
 		if c.inferringPreScan {
 			c.pendingMonoClasses = append(c.pendingMonoClasses, pendingMonoClass{
 				sf: sf, decl: decl, td: td, subst: subst, chkSubst: chkSubst,
@@ -12140,23 +11874,23 @@ func (c *hirCompiler) monomorphizeClass(sym *ast.Symbol, decl *ast.Node, typeArg
 }
 
 // monomorphizeFunction specializes a generic function or generic class method for concrete type arguments.
-func (c *hirCompiler) monomorphizeFunction(sym *ast.Symbol, decl *ast.Node, ownerTD *tsfgHirTypeDecl, typeArgs []string, checkerSubst map[*checker.Type]*checker.Type) string {
+func (c *hirCompiler) monomorphizeFunction(sym *ast.Symbol, decl *ast.Node, ownerTD *schema.TypeDecl, typeArgs []string, checkerSubst map[*checker.Type]*checker.Type) string {
 	return c.monomorphizeFunctionWithSlot(sym, decl, ownerTD, typeArgs, checkerSubst, -1)
 }
 
-func (c *hirCompiler) allocateRootVirtualGenericSlot(ownerTD *tsfgHirTypeDecl, baseMName, mname string, typeArgs []string, checkerSubst map[*checker.Type]*checker.Type, forcedVtableSlot int) int {
+func (c *hirCompiler) allocateRootVirtualGenericSlot(ownerTD *schema.TypeDecl, baseMName, mname string, typeArgs []string, checkerSubst map[*checker.Type]*checker.Type, forcedVtableSlot int) int {
 	slotToUse := forcedVtableSlot
 	if slotToUse < 0 && ownerTD != nil && ownerTD.BaseClass != "" {
-		var rootTD *tsfgHirTypeDecl
+		var rootTD *schema.TypeDecl
 		var rootDecl *ast.Node
 		for cur := c.typeByID[ownerTD.BaseClass]; cur != nil; cur = c.typeByID[cur.BaseClass] {
 			if cdNode := c.classDeclByTypeID[cur.ID]; cdNode != nil && cdNode.Kind == ast.KindClassDeclaration {
 				if mlist := cdNode.AsClassDeclaration().Members; mlist != nil {
 					for _, bm := range mlist.Nodes {
-						if bm.Kind == ast.KindMethodDeclaration && !hasStaticModifier(bm) && bm.Name() != nil {
+						if bm.Kind == ast.KindMethodDeclaration && !schema.HasStaticModifier(bm) && bm.Name() != nil {
 							bmd := bm.AsMethodDeclaration()
 							if bmd.TypeParameters != nil && len(bmd.TypeParameters.Nodes) == len(typeArgs) {
-								if bmn, ok := safePropNameText(bmd.Name()); ok && bmn == baseMName {
+								if bmn, ok := schema.SafePropNameText(bmd.Name()); ok && bmn == baseMName {
 									rootTD = cur
 									rootDecl = bm
 								}
@@ -12181,7 +11915,7 @@ func (c *hirCompiler) allocateRootVirtualGenericSlot(ownerTD *tsfgHirTypeDecl, b
 	return slotToUse
 }
 
-func (c *hirCompiler) monomorphizeFunctionWithSlot(sym *ast.Symbol, decl *ast.Node, ownerTD *tsfgHirTypeDecl, typeArgs []string, checkerSubst map[*checker.Type]*checker.Type, forcedVtableSlot int) string {
+func (c *hirCompiler) monomorphizeFunctionWithSlot(sym *ast.Symbol, decl *ast.Node, ownerTD *schema.TypeDecl, typeArgs []string, checkerSubst map[*checker.Type]*checker.Type, forcedVtableSlot int) string {
 	if hasSyntheticMethodTypeParam(typeArgs) {
 		return ""
 	}
@@ -12266,7 +12000,7 @@ func (c *hirCompiler) monomorphizeFunctionWithSlot(sym *ast.Symbol, decl *ast.No
 	}
 	defer func() { c.activeLitSubst = prevLit }()
 
-	isAmbDecl := isAmbientNode(decl)
+	isAmbDecl := schema.IsAmbientNode(decl)
 	if decl.Kind == ast.KindFunctionDeclaration {
 		fd := decl.AsFunctionDeclaration()
 		if fd.TypeParameters != nil {
@@ -12290,12 +12024,12 @@ func (c *hirCompiler) monomorphizeFunctionWithSlot(sym *ast.Symbol, decl *ast.No
 			return fnID
 		}
 		c.monoFnCache[key] = fnID
-		hf := &tsfgHirFunction{
+		hf := &schema.Function{
 			ID:         fnID,
 			Name:       specName,
 			Kind:       "function",
 			ModulePath: sf.FileName(),
-			Span:       nodeHirSpan(sf, decl),
+			Span:       schema.NodeSpan(sf, decl),
 		}
 		if isAmbDecl {
 			hf.Effects = []string{"host_call"}
@@ -12326,7 +12060,7 @@ func (c *hirCompiler) monomorphizeFunctionWithSlot(sym *ast.Symbol, decl *ast.No
 		return fnID
 	}
 
-	if decl.Kind == ast.KindMethodDeclaration && (ownerTD != nil || hasStaticModifier(decl)) {
+	if decl.Kind == ast.KindMethodDeclaration && (ownerTD != nil || schema.HasStaticModifier(decl)) {
 		md := decl.AsMethodDeclaration()
 		if md.TypeParameters != nil {
 			for i, tp := range md.TypeParameters.Nodes {
@@ -12335,11 +12069,11 @@ func (c *hirCompiler) monomorphizeFunctionWithSlot(sym *ast.Symbol, decl *ast.No
 				}
 			}
 		}
-		baseMName, _ := safePropNameText(md.Name())
-		baseMName = classMemberKey(decl.Parent, baseMName)
+		baseMName, _ := schema.SafePropNameText(md.Name())
+		baseMName = schema.ClassMemberKey(decl.Parent, baseMName)
 		mname := baseMName + "__" + suffix
 		prefix := "method"
-		if hasStaticModifier(decl) {
+		if schema.HasStaticModifier(decl) {
 			prefix = "static"
 		}
 		if isAmbDecl {
@@ -12367,23 +12101,23 @@ func (c *hirCompiler) monomorphizeFunctionWithSlot(sym *ast.Symbol, decl *ast.No
 			return fnID
 		}
 		c.monoFnCache[key] = fnID
-		hf := &tsfgHirFunction{
+		hf := &schema.Function{
 			ID:         fnID,
 			Name:       ownerName + "#" + mname,
 			Kind:       "method",
 			ModulePath: sf.FileName(),
 			OwnerClass: ownerID,
-			Span:       nodeHirSpan(sf, decl),
+			Span:       schema.NodeSpan(sf, decl),
 		}
 		if isAmbDecl {
 			hf.Effects = []string{"host_call"}
 		}
-		if !hasStaticModifier(decl) {
-			hf.Params = append(hf.Params, tsfgHirParam{Name: "this", Type: ownerID, Span: nodeHirSpan(sf, decl)})
+		if !schema.HasStaticModifier(decl) {
+			hf.Params = append(hf.Params, schema.Param{Name: "this", Type: ownerID, Span: schema.NodeSpan(sf, decl)})
 		} else {
 			hf.Kind = "static_method"
 		}
-		for i, p := range runtimeParamNodes(md.Parameters) {
+		for i, p := range schema.RuntimeParamNodes(md.Parameters) {
 			pd := p.AsParameterDeclaration()
 			if pd.DotDotDotToken != nil && !isAmbDecl {
 				c.addError("r01-unsupported-rest", "r01-parameters", "types",
@@ -12391,13 +12125,13 @@ func (c *hirCompiler) monomorphizeFunctionWithSlot(sym *ast.Symbol, decl *ast.No
 			}
 			pt := c.resolveParamOrVarType(pd.Type, pd.Initializer, p, subst, mergedCheckSubst)
 			if pd.QuestionToken != nil || pd.Initializer != nil {
-				pt = addUndefinedUnion(pt)
+				pt = types.AddUndefinedUnion(pt)
 			}
-			hf.Params = append(hf.Params, tsfgHirParam{
+			hf.Params = append(hf.Params, schema.Param{
 				Name:     paramNameAt(pd, i),
 				Type:     pt,
 				Optional: pd.QuestionToken != nil || pd.Initializer != nil,
-				Span:     nodeHirSpan(sf, p),
+				Span:     schema.NodeSpan(sf, p),
 			})
 		}
 		if md.Type != nil {
@@ -12412,7 +12146,7 @@ func (c *hirCompiler) monomorphizeFunctionWithSlot(sym *ast.Symbol, decl *ast.No
 		isAbstractMethod := !isAmbDecl && decl.ModifierFlags()&ast.ModifierFlagsAbstract != 0 && md.Body == nil
 		if isAbstractMethod {
 			c.monoFnCache[key] = ""
-			if !hasStaticModifier(decl) && ownerTD != nil && ownerTD.Kind == "class" {
+			if !schema.HasStaticModifier(decl) && ownerTD != nil && ownerTD.Kind == "class" {
 				var pTypes []string
 				for i := 1; i < len(hf.Params); i++ {
 					pTypes = append(pTypes, hf.Params[i].Type)
@@ -12452,7 +12186,7 @@ func (c *hirCompiler) monomorphizeFunctionWithSlot(sym *ast.Symbol, decl *ast.No
 				c.unannotatedFnIDs[fnID] = true
 			}
 			c.functions = append(c.functions, hf)
-			if !hasStaticModifier(decl) && ownerTD != nil && ownerTD.Kind == "class" {
+			if !schema.HasStaticModifier(decl) && ownerTD != nil && ownerTD.Kind == "class" {
 				var pTypes []string
 				for i := 1; i < len(hf.Params); i++ {
 					pTypes = append(pTypes, hf.Params[i].Type)
@@ -12484,7 +12218,7 @@ func (c *hirCompiler) monomorphizeFunctionWithSlot(sym *ast.Symbol, decl *ast.No
 				if md.Body != nil {
 					c.lowerMethodBody(sf, decl, hf, subst, mergedCheckSubst)
 				}
-				if !hasStaticModifier(decl) && ownerTD != nil && ownerTD.Kind == "class" {
+				if !schema.HasStaticModifier(decl) && ownerTD != nil && ownerTD.Kind == "class" {
 					c.ensureVirtualGenericMethodSlot(ownerTD, mname, fnID, hf, nil, hf.ReturnType, forcedVtableSlot, decl.QuestionToken() != nil)
 					c.syncVirtualGenericOverrides()
 				}
@@ -12647,7 +12381,7 @@ func (c *hirCompiler) findUserTypeAliasDecl(sym *ast.Symbol) *ast.Node {
 	}
 	for _, d := range sym.Declarations {
 		if d != nil && d.Kind == ast.KindTypeAliasDeclaration {
-			if dsf := ast.GetSourceFileOfNode(d); dsf != nil && !isTsfgPreludePath(dsf.FileName()) {
+			if dsf := ast.GetSourceFileOfNode(d); dsf != nil && !prelude.IsPath(dsf.FileName()) {
 				return d
 			}
 		}
@@ -12744,7 +12478,7 @@ func (c *hirCompiler) serializeTypeNodeWithSubst(n *ast.Node, subst map[string]s
 	}
 	switch n.Kind {
 	case ast.KindLiteralType:
-		return trimmedNodeText(ast.GetSourceFileOfNode(n), n)
+		return schema.TrimmedNodeText(ast.GetSourceFileOfNode(n), n)
 	case ast.KindUnionType:
 		ut := n.AsUnionTypeNode()
 		if ut.Types == nil {
@@ -12799,7 +12533,7 @@ func (c *hirCompiler) serializeTypeNodeWithSubst(n *ast.Node, subst map[string]s
 			for _, m := range tl.Members.Nodes {
 				if m.Kind == ast.KindPropertySignature {
 					ps := m.AsPropertySignatureDeclaration()
-					nm, _ := safePropNameText(ps.Name())
+					nm, _ := schema.SafePropNameText(ps.Name())
 					ro := ""
 					if m.ModifierFlags()&ast.ModifierFlagsReadonly != 0 {
 						ro = "ro:"
@@ -12810,7 +12544,7 @@ func (c *hirCompiler) serializeTypeNodeWithSubst(n *ast.Node, subst map[string]s
 					}
 					parts = append(parts, ro+nm+q+":"+c.serializeTypeNodeWithSubst(ps.Type, subst, lit, nodes, depth+1))
 				} else {
-					parts = append(parts, trimmedNodeText(ast.GetSourceFileOfNode(m), m))
+					parts = append(parts, schema.TrimmedNodeText(ast.GetSourceFileOfNode(m), m))
 				}
 			}
 		}
@@ -12829,7 +12563,7 @@ func (c *hirCompiler) serializeTypeNodeWithSubst(n *ast.Node, subst map[string]s
 				return st
 			}
 		}
-		nameTxt := trimmedNodeText(ast.GetSourceFileOfNode(n), tr.TypeName)
+		nameTxt := schema.TrimmedNodeText(ast.GetSourceFileOfNode(n), tr.TypeName)
 		if tr.TypeArguments == nil || len(tr.TypeArguments.Nodes) == 0 {
 			return nameTxt
 		}
@@ -12845,7 +12579,7 @@ func (c *hirCompiler) serializeTypeNodeWithSubst(n *ast.Node, subst map[string]s
 			":" + c.serializeTypeNodeWithSubst(ct.TrueType, subst, lit, nodes, depth+1) +
 			":" + c.serializeTypeNodeWithSubst(ct.FalseType, subst, lit, nodes, depth+1) + ")"
 	}
-	return trimmedNodeText(ast.GetSourceFileOfNode(n), n)
+	return schema.TrimmedNodeText(ast.GetSourceFileOfNode(n), n)
 }
 
 func (c *hirCompiler) expandUnionTypeNodeArms(n *ast.Node, subst map[string]string, lit map[string][]string, nodes map[string]typeNodeBinding, depth int) []typeNodeBinding {
@@ -12924,15 +12658,15 @@ func (c *hirCompiler) hirTypeForLitTag(tag, fallbackType string) string {
 	case strings.HasPrefix(tag, "b:"):
 		return "bool"
 	case strings.HasPrefix(tag, "en:"):
-		if fallbackType != "" && len(splitUnionTopLevel(fallbackType)) == 1 && tsfgScalarTypes[fallbackType] {
+		if fallbackType != "" && len(types.SplitUnionTopLevel(fallbackType)) == 1 && prelude.ScalarTypes[fallbackType] {
 			return fallbackType
 		}
 		raw := tag[3:]
 		if bi, ok := new(big.Int).SetString(raw, 10); ok {
-			if checkIntLiteralInRange(bi, "i32") {
+			if compat.CheckIntLiteralInRange(bi, "i32") {
 				return "i32"
 			}
-			if checkIntLiteralInRange(bi, "i64") {
+			if compat.CheckIntLiteralInRange(bi, "i64") {
 				return "i64"
 			}
 		}
@@ -12940,10 +12674,10 @@ func (c *hirCompiler) hirTypeForLitTag(tag, fallbackType string) string {
 	case strings.HasPrefix(tag, "n:"):
 		raw := tag[2:]
 		if bi, ok := new(big.Int).SetString(raw, 10); ok {
-			if checkIntLiteralInRange(bi, "i32") {
+			if compat.CheckIntLiteralInRange(bi, "i32") {
 				return "i32"
 			}
-			if checkIntLiteralInRange(bi, "i64") {
+			if compat.CheckIntLiteralInRange(bi, "i64") {
 				return "i64"
 			}
 		}
@@ -13197,7 +12931,7 @@ func (c *hirCompiler) hirTypeNodeExtends(
 					break
 				}
 				ps := m.AsPropertySignatureDeclaration()
-				nm, okN := safePropNameText(ps.Name())
+				nm, okN := schema.SafePropNameText(ps.Name())
 				if !okN || ps.Type == nil {
 					cOk = false
 					break
@@ -13214,7 +12948,7 @@ func (c *hirCompiler) hirTypeNodeExtends(
 						break
 					}
 					ep := m.AsPropertySignatureDeclaration()
-					nm, okN := safePropNameText(ep.Name())
+					nm, okN := schema.SafePropNameText(ep.Name())
 					if !okN || ep.Type == nil {
 						eOk = false
 						break
@@ -13250,14 +12984,14 @@ func (c *hirCompiler) hirNumericLitTagFitsType(tag string, extT string) bool {
 	}
 	raw := tag[2:]
 	bi, isExactInt := new(big.Int).SetString(raw, 10)
-	for _, arm := range splitUnionTopLevel(extT) {
+	for _, arm := range types.SplitUnionTopLevel(extT) {
 		if arm == "unknown" {
 			return true
 		}
 		if td := c.typeByID[arm]; td != nil && td.Kind == "struct_lit" && len(td.Fields) == 0 && len(td.Methods) == 0 && c.structLitOpenVal[td.ID] == "" {
 			return true
 		}
-		if !tsfgScalarTypes[arm] || arm == "bool" {
+		if !prelude.ScalarTypes[arm] || arm == "bool" {
 			continue
 		}
 		if arm == "f16" || arm == "f32" || arm == "f64" {
@@ -13268,24 +13002,24 @@ func (c *hirCompiler) hirNumericLitTagFitsType(tag string, extT string) bool {
 			} else if strings.HasPrefix(magRaw, "+") {
 				magRaw = magRaw[1:]
 			}
-			if _, _, ok := parseFloatLiteralToTarget(magRaw, neg, arm); ok {
+			if _, _, ok := compat.ParseFloatLiteralToTarget(magRaw, neg, arm); ok {
 				return true
 			}
 			continue
 		}
 		if isExactInt {
-			if _, isIntScalar := tsfgIntScalars[arm]; isIntScalar {
-				if checkIntLiteralInRange(bi, arm) {
+			if _, isIntScalar := prelude.IntScalars[arm]; isIntScalar {
+				if compat.CheckIntLiteralInRange(bi, arm) {
 					return true
 				}
 			}
 			continue
 		}
-		if mag, _, valid := estimateDecimalMag(raw); valid && mag > 30 {
+		if mag, _, valid := compat.EstimateDecimalMag(raw); valid && mag > 30 {
 			continue
 		}
 		if r, okR := new(big.Rat).SetString(raw); okR && r.IsInt() {
-			if checkIntLiteralInRange(r.Num(), arm) {
+			if compat.CheckIntLiteralInRange(r.Num(), arm) {
 				return true
 			}
 		}
@@ -13294,7 +13028,7 @@ func (c *hirCompiler) hirNumericLitTagFitsType(tag string, extT string) bool {
 }
 
 func formatExactNumericLitTag(raw string, neg bool) (string, bool) {
-	if bi, ok := parseExactIntLiteral(raw, neg); ok {
+	if bi, ok := compat.ParseExactIntLiteral(raw, neg); ok {
 		return "n:" + bi.String(), true
 	}
 	cleaned := strings.ReplaceAll(strings.TrimSpace(raw), "_", "")
@@ -13304,7 +13038,7 @@ func formatExactNumericLitTag(raw string, neg bool) (string, bool) {
 	if neg {
 		cleaned = "-" + cleaned
 	}
-	if mag, isZero, valid := estimateDecimalMag(cleaned); valid {
+	if mag, isZero, valid := compat.EstimateDecimalMag(cleaned); valid {
 		if isZero {
 			return "n:0", true
 		}
@@ -13514,7 +13248,7 @@ func (c *hirCompiler) extractTypeNodeLiteralTags(node *ast.Node, litSubst map[st
 			}
 		}
 		if tr.TypeArguments != nil && len(tr.TypeArguments.Nodes) == 2 {
-			nm := entityNameText(tr.TypeName)
+			nm := schema.EntityNameText(tr.TypeName)
 			if nm == "Exclude" || nm == "Extract" {
 				tTags, okT := c.extractTypeNodeLiteralTags(tr.TypeArguments.Nodes[0], litSubst, depth+1)
 				uTags, okU := c.extractTypeNodeLiteralTags(tr.TypeArguments.Nodes[1], litSubst, depth+1)
@@ -13604,7 +13338,7 @@ func (c *hirCompiler) recordSingleFieldLiterals(typeID, fieldName string, tags [
 	}
 }
 
-func (c *hirCompiler) recordTypeFieldLiterals(typeID string, fields []tsfgHirField, fieldLits map[string][]string) {
+func (c *hirCompiler) recordTypeFieldLiterals(typeID string, fields []schema.Field, fieldLits map[string][]string) {
 	for _, f := range fields {
 		c.recordSingleFieldLiterals(typeID, f.Name, fieldLits[f.Name])
 	}
@@ -13647,12 +13381,12 @@ func (c *hirCompiler) copyTypeFieldLiterals(dstID, srcID string) {
 // newLspHirResolver creates a read-only hirCompiler sharing the caller's Program, fileMap, and Checker
 // with diagnostics suppressed, so LSP hover, completion, signatureHelp, and documentSymbol share the
 // exact same canonical HIR type-resolution and expression-inference core as the compiler.
-func newLspHirResolver(ctx context.Context, prog *compiler.Program, fileMap map[string]*ast.SourceFile, check *checker.Checker, files []inputFile, rootPath string, lowerBodies bool) *hirCompiler {
+func newLspHirResolver(ctx context.Context, prog *compiler.Program, fileMap map[string]*ast.SourceFile, check *checker.Checker, files []schema.InputFile, rootPath string, lowerBodies bool) *hirCompiler {
 	if prog == nil || check == nil {
 		return nil
 	}
-	c := newHirCompiler(ctx, prog, fileMap, tsfgHirRequest{RootFile: rootPath, Files: files}, rootPath, true)
-	c.check = check
+	c := newHirCompiler(ctx, prog, fileMap, schema.Request{RootFile: rootPath, Files: files}, rootPath, true)
+	c.setCheck(check)
 	for _, sf := range c.allNonPrelude {
 		if synDs := prog.GetSyntacticDiagnostics(ctx, sf); len(synDs) > 0 {
 			c.synDiagsByFile[sf.FileName()] = synDs
@@ -13726,9 +13460,9 @@ func (c *hirCompiler) lspBuildLexicalScope(sf *ast.SourceFile, anchor *ast.Node)
 			sym := c.resolveSymbol(c.check.GetSymbolAtLocation(nameNode))
 			scope.declare(sym, nameNode.Text(), typ, true)
 		case ast.KindArrayBindingPattern:
-			cleanT := removeNullishUnion(typ)
-			elems, _, _ := parseTupleOrEmpty(cleanT)
-			elemT, _ := extractIndexableElem(cleanT)
+			cleanT := types.RemoveNullishUnion(typ)
+			elems, _, _ := types.ParseTupleOrEmpty(cleanT)
+			elemT, _ := types.ExtractIndexableElem(cleanT)
 			abp := nameNode.AsBindingPattern()
 			if abp.Elements != nil {
 				for idx, el := range abp.Elements.Nodes {
@@ -13753,7 +13487,7 @@ func (c *hirCompiler) lspBuildLexicalScope(sf *ast.SourceFile, anchor *ast.Node)
 				}
 			}
 		case ast.KindObjectBindingPattern:
-			cleanT := removeNullishUnion(typ)
+			cleanT := types.RemoveNullishUnion(typ)
 			obp := nameNode.AsBindingPattern()
 			if obp.Elements != nil {
 				for _, el := range obp.Elements.Nodes {
@@ -13763,7 +13497,7 @@ func (c *hirCompiler) lspBuildLexicalScope(sf *ast.SourceFile, anchor *ast.Node)
 					be := el.AsBindingElement()
 					propName := ""
 					if be.PropertyName != nil {
-						propName, _ = safePropNameText(be.PropertyName)
+						propName, _ = schema.SafePropNameText(be.PropertyName)
 					} else if be.Name() != nil && be.Name().Kind == ast.KindIdentifier {
 						propName = be.Name().Text()
 					}
@@ -13787,7 +13521,7 @@ func (c *hirCompiler) lspBuildLexicalScope(sf *ast.SourceFile, anchor *ast.Node)
 	}
 
 	declareParams := func(params *ast.NodeList) {
-		for _, p := range runtimeParamNodes(params) {
+		for _, p := range schema.RuntimeParamNodes(params) {
 			pd := p.AsParameterDeclaration()
 			pt := ""
 			if pd.Type != nil {
@@ -13796,7 +13530,7 @@ func (c *hirCompiler) lspBuildLexicalScope(sf *ast.SourceFile, anchor *ast.Node)
 				pt = c.inferExprHirType(pd.Initializer, scope)
 			}
 			if pd.QuestionToken != nil && pt != "" {
-				pt = addUndefinedUnion(pt)
+				pt = types.AddUndefinedUnion(pt)
 			}
 			declareBinding(pd.Name(), pt)
 		}
@@ -13857,7 +13591,7 @@ func (c *hirCompiler) lspBuildLexicalScope(sf *ast.SourceFile, anchor *ast.Node)
 			declareParams(fd.Parameters)
 		case ast.KindMethodDeclaration:
 			md := anc.AsMethodDeclaration()
-			if hasStaticModifier(anc) || (anc.Parent != nil && anc.Parent.Kind == ast.KindObjectLiteralExpression) {
+			if schema.HasStaticModifier(anc) || (anc.Parent != nil && anc.Parent.Kind == ast.KindObjectLiteralExpression) {
 				fb.ownerClass = ""
 				delete(scope.byName, "this")
 			}
@@ -13872,18 +13606,18 @@ func (c *hirCompiler) lspBuildLexicalScope(sf *ast.SourceFile, anchor *ast.Node)
 		case ast.KindConstructor:
 			declareParams(anc.AsConstructorDeclaration().Parameters)
 		case ast.KindGetAccessor:
-			if hasStaticModifier(anc) || (anc.Parent != nil && anc.Parent.Kind == ast.KindObjectLiteralExpression) {
+			if schema.HasStaticModifier(anc) || (anc.Parent != nil && anc.Parent.Kind == ast.KindObjectLiteralExpression) {
 				fb.ownerClass = ""
 				delete(scope.byName, "this")
 			}
 		case ast.KindSetAccessor:
-			if hasStaticModifier(anc) || (anc.Parent != nil && anc.Parent.Kind == ast.KindObjectLiteralExpression) {
+			if schema.HasStaticModifier(anc) || (anc.Parent != nil && anc.Parent.Kind == ast.KindObjectLiteralExpression) {
 				fb.ownerClass = ""
 				delete(scope.byName, "this")
 			}
 			declareParams(anc.AsSetAccessorDeclaration().Parameters)
 		case ast.KindPropertyDeclaration:
-			if hasStaticModifier(anc) {
+			if schema.HasStaticModifier(anc) {
 				fb.ownerClass = ""
 				delete(scope.byName, "this")
 			}
@@ -13915,33 +13649,33 @@ func (c *hirCompiler) lspBuildLexicalScope(sf *ast.SourceFile, anchor *ast.Node)
 		case ast.KindForOfStatement:
 			fos := anc.AsForInOrOfStatement()
 			if fos.Initializer != nil && fos.Initializer.Kind == ast.KindVariableDeclarationList && fos.Expression != nil {
-				iterT := removeNullishUnion(c.inferExprHirType(fos.Expression, scope))
+				iterT := types.RemoveNullishUnion(c.inferExprHirType(fos.Expression, scope))
 				elemT := ""
-				if qArg, ok := parseGenericTypeArg(iterT, "Query"); ok {
-					qParts := parseTupleTypes(qArg)
+				if qArg, ok := types.ParseGenericArg(iterT, "Query"); ok {
+					qParts := types.ParseTupleTypes(qArg)
 					if len(qParts) == 0 {
 						qParts = []string{qArg}
 					}
 					rowElems := make([]string, 0, len(qParts))
 					for _, qp := range qParts {
-						if rArg, okR := parseGenericTypeArg(qp, "Read"); okR {
+						if rArg, okR := types.ParseGenericArg(qp, "Read"); okR {
 							rowElems = append(rowElems, c.makeDeepReadonlyType(rArg, 0))
-						} else if wArg, okW := parseGenericTypeArg(qp, "Write"); okW {
+						} else if wArg, okW := types.ParseGenericArg(qp, "Write"); okW {
 							rowElems = append(rowElems, wArg)
 						} else {
 							rowElems = append(rowElems, qp)
 						}
 					}
 					elemT = "[" + strings.Join(rowElems, ",") + "]"
-				} else if el, ok := extractIndexableElem(iterT); ok {
+				} else if el, ok := types.ExtractIndexableElem(iterT); ok {
 					elemT = el
-				} else if k, v, ok := parseTwoGenericTypeArgs(iterT, "Map"); ok {
+				} else if k, v, ok := types.ParseTwoGenericArgs(iterT, "Map"); ok {
 					elemT = "[" + k + "," + v + "]"
-				} else if k, v, ok := parseTwoGenericTypeArgs(iterT, "ReadonlyMap"); ok {
+				} else if k, v, ok := types.ParseTwoGenericArgs(iterT, "ReadonlyMap"); ok {
 					elemT = "[" + k + "," + v + "]"
-				} else if el, ok := parseGenericTypeArg(iterT, "Set"); ok {
+				} else if el, ok := types.ParseGenericArg(iterT, "Set"); ok {
 					elemT = el
-				} else if el, ok := parseGenericTypeArg(iterT, "ReadonlySet"); ok {
+				} else if el, ok := types.ParseGenericArg(iterT, "ReadonlySet"); ok {
 					elemT = el
 				} else if iterT == "string" {
 					elemT = "string"
@@ -13975,7 +13709,7 @@ func (c *hirCompiler) lspBuildLexicalScope(sf *ast.SourceFile, anchor *ast.Node)
 	return scope
 }
 
-func (c *hirCompiler) lspBuildGenericClassTemplate(sf *ast.SourceFile, clsNode *ast.Node, typeSubst map[string]string, scope *hirScope) *tsfgHirTypeDecl {
+func (c *hirCompiler) lspBuildGenericClassTemplate(sf *ast.SourceFile, clsNode *ast.Node, typeSubst map[string]string, scope *hirScope) *schema.TypeDecl {
 	if c == nil || sf == nil || clsNode == nil || clsNode.Kind != ast.KindClassDeclaration {
 		return nil
 	}
@@ -14020,7 +13754,7 @@ func (c *hirCompiler) lspBuildGenericClassTemplate(sf *ast.SourceFile, clsNode *
 	prevQueryActive := c.lspQueryActive
 	c.lspQueryActive = true
 	defer func() { c.lspQueryActive = prevQueryActive }()
-	td := &tsfgHirTypeDecl{
+	td := &schema.TypeDecl{
 		ID:         genID,
 		Name:       displayName,
 		Kind:       "class",
@@ -14124,14 +13858,14 @@ func (c *hirCompiler) lspBuildGenericClassTemplate(sf *ast.SourceFile, clsNode *
 				return
 			}
 		}
-		td.Fields = append(td.Fields, tsfgHirField{
+		td.Fields = append(td.Fields, schema.Field{
 			Name:     name,
 			Type:     ty,
 			Readonly: readonly,
 			Optional: optional,
 		})
 	}
-	addOrReplaceMethod := func(slot tsfgHirMethodSlot) int {
+	addOrReplaceMethod := func(slot schema.MethodSlot) int {
 		for i := range td.Methods {
 			if td.Methods[i].Name == slot.Name && td.Methods[i].Kind == slot.Kind {
 				td.Methods[i] = slot
@@ -14163,30 +13897,30 @@ func (c *hirCompiler) lspBuildGenericClassTemplate(sf *ast.SourceFile, clsNode *
 	if cd.Members != nil {
 		// Pass 1a: Register all explicitly typed fields and constructor parameter properties first.
 		for _, m := range cd.Members.Nodes {
-			if hasStaticModifier(m) {
+			if schema.HasStaticModifier(m) {
 				continue
 			}
 			switch m.Kind {
 			case ast.KindPropertyDeclaration:
 				pd := m.AsPropertyDeclaration()
-				fname, ok := safePropNameText(pd.Name())
+				fname, ok := schema.SafePropNameText(pd.Name())
 				if !ok {
 					continue
 				}
-				fname = classMemberKey(clsNode, fname)
+				fname = schema.ClassMemberKey(clsNode, fname)
 				if pd.Type != nil {
 					ft := c.resolveTypeNode(pd.Type, localSubst, 0)
 					if pd.QuestionToken() != nil {
-						ft = addUndefinedUnion(ft)
+						ft = types.AddUndefinedUnion(ft)
 					}
-					addOrReplaceField(fname, ft, hasReadonlyModifier(m), pd.QuestionToken() != nil)
+					addOrReplaceField(fname, ft, schema.HasReadonlyModifier(m), pd.QuestionToken() != nil)
 				} else if pd.Initializer != nil {
-					addOrReplaceField(fname, prevFieldType(fname), hasReadonlyModifier(m), pd.QuestionToken() != nil)
+					addOrReplaceField(fname, prevFieldType(fname), schema.HasReadonlyModifier(m), pd.QuestionToken() != nil)
 					pendingFields = append(pendingFields, pendingFieldInfer{
-						name: fname, init: pd.Initializer, readonly: hasReadonlyModifier(m), optional: pd.QuestionToken() != nil,
+						name: fname, init: pd.Initializer, readonly: schema.HasReadonlyModifier(m), optional: pd.QuestionToken() != nil,
 					})
 				} else {
-					addOrReplaceField(fname, prevFieldType(fname), hasReadonlyModifier(m), pd.QuestionToken() != nil)
+					addOrReplaceField(fname, prevFieldType(fname), schema.HasReadonlyModifier(m), pd.QuestionToken() != nil)
 				}
 			case ast.KindConstructor:
 				ctor := m.AsConstructorDeclaration()
@@ -14202,16 +13936,16 @@ func (c *hirCompiler) lspBuildGenericClassTemplate(sf *ast.SourceFile, clsNode *
 						if pd.Type != nil {
 							ft := c.resolveTypeNode(pd.Type, localSubst, 0)
 							if pd.QuestionToken != nil {
-								ft = addUndefinedUnion(ft)
+								ft = types.AddUndefinedUnion(ft)
 							}
-							addOrReplaceField(pd.Name().Text(), ft, hasReadonlyModifier(p), pd.QuestionToken != nil)
+							addOrReplaceField(pd.Name().Text(), ft, schema.HasReadonlyModifier(p), pd.QuestionToken != nil)
 						} else if pd.Initializer != nil {
-							addOrReplaceField(pd.Name().Text(), prevFieldType(pd.Name().Text()), hasReadonlyModifier(p), pd.QuestionToken != nil)
+							addOrReplaceField(pd.Name().Text(), prevFieldType(pd.Name().Text()), schema.HasReadonlyModifier(p), pd.QuestionToken != nil)
 							pendingFields = append(pendingFields, pendingFieldInfer{
-								name: pd.Name().Text(), init: pd.Initializer, readonly: hasReadonlyModifier(p), optional: pd.QuestionToken != nil,
+								name: pd.Name().Text(), init: pd.Initializer, readonly: schema.HasReadonlyModifier(p), optional: pd.QuestionToken != nil,
 							})
 						} else {
-							addOrReplaceField(pd.Name().Text(), prevFieldType(pd.Name().Text()), hasReadonlyModifier(p), pd.QuestionToken != nil)
+							addOrReplaceField(pd.Name().Text(), prevFieldType(pd.Name().Text()), schema.HasReadonlyModifier(p), pd.QuestionToken != nil)
 						}
 					}
 				}
@@ -14219,22 +13953,22 @@ func (c *hirCompiler) lspBuildGenericClassTemplate(sf *ast.SourceFile, clsNode *
 		}
 		// Pass 2: Register getters and methods before running the combined field+method fixed-point loop.
 		for _, m := range cd.Members.Nodes {
-			if hasStaticModifier(m) {
+			if schema.HasStaticModifier(m) {
 				continue
 			}
 			switch m.Kind {
 			case ast.KindGetAccessor:
 				ga := m.AsGetAccessorDeclaration()
-				gname, ok := safePropNameText(ga.Name())
+				gname, ok := schema.SafePropNameText(ga.Name())
 				if !ok {
 					continue
 				}
-				gname = classMemberKey(clsNode, gname)
+				gname = schema.ClassMemberKey(clsNode, gname)
 				rt := prevMethodRet(gname, "getter")
 				if ga.Type != nil {
 					rt = c.resolveTypeNode(ga.Type, localSubst, 0)
 				}
-				idx := addOrReplaceMethod(tsfgHirMethodSlot{
+				idx := addOrReplaceMethod(schema.MethodSlot{
 					Name:       gname,
 					Kind:       "getter",
 					ReturnType: rt,
@@ -14244,11 +13978,11 @@ func (c *hirCompiler) lspBuildGenericClassTemplate(sf *ast.SourceFile, clsNode *
 				}
 			case ast.KindMethodDeclaration:
 				md := m.AsMethodDeclaration()
-				mname, ok := safePropNameText(md.Name())
+				mname, ok := schema.SafePropNameText(md.Name())
 				if !ok {
 					continue
 				}
-				mname = classMemberKey(clsNode, mname)
+				mname = schema.ClassMemberKey(clsNode, mname)
 				mSubst := map[string]string{}
 				for k, v := range localSubst {
 					mSubst[k] = v
@@ -14264,7 +13998,7 @@ func (c *hirCompiler) lspBuildGenericClassTemplate(sf *ast.SourceFile, clsNode *
 				mInitScope := newHirScope(nil, mInitFB, false)
 				mInitScope.declare(nil, "this", genID, false)
 				var pTypes []string
-				for _, p := range runtimeParamNodes(md.Parameters) {
+				for _, p := range schema.RuntimeParamNodes(md.Parameters) {
 					pd := p.AsParameterDeclaration()
 					pt := "unknown"
 					if pd.Type != nil {
@@ -14278,7 +14012,7 @@ func (c *hirCompiler) lspBuildGenericClassTemplate(sf *ast.SourceFile, clsNode *
 				if md.Type != nil {
 					rt = c.resolveTypeNode(md.Type, mSubst, 0)
 				}
-				idx := addOrReplaceMethod(tsfgHirMethodSlot{
+				idx := addOrReplaceMethod(schema.MethodSlot{
 					Name:       mname,
 					Kind:       "method",
 					Optional:   m.QuestionToken() != nil,
@@ -14305,7 +14039,7 @@ func (c *hirCompiler) lspBuildGenericClassTemplate(sf *ast.SourceFile, clsNode *
 			for _, pf := range pendingFields {
 				ft := c.inferExprHirType(pf.init, clsScope)
 				if pf.optional && ft != "" {
-					ft = addUndefinedUnion(ft)
+					ft = types.AddUndefinedUnion(ft)
 				}
 				if ft != "" && ft != "unknown" {
 					for i := range td.Fields {
@@ -14337,7 +14071,7 @@ func (c *hirCompiler) lspBuildGenericClassTemplate(sf *ast.SourceFile, clsNode *
 				mFB := &hirFnBuild{file: sf, ownerClass: genID, typeSubst: mSubst, effects: map[string]bool{}}
 				mScope := newHirScope(nil, mFB, false)
 				mScope.declare(nil, "this", genID, false)
-				for pi, p := range runtimeParamNodes(pm.params) {
+				for pi, p := range schema.RuntimeParamNodes(pm.params) {
 					pd := p.AsParameterDeclaration()
 					pt := "unknown"
 					if pd.Type != nil {
@@ -14350,7 +14084,7 @@ func (c *hirCompiler) lspBuildGenericClassTemplate(sf *ast.SourceFile, clsNode *
 						}
 					}
 					if pd.QuestionToken != nil {
-						pt = addUndefinedUnion(pt)
+						pt = types.AddUndefinedUnion(pt)
 					}
 					if pd.Name() != nil && pd.Name().Kind == ast.KindIdentifier {
 						sym := c.resolveSymbol(c.check.GetSymbolAtLocation(pd.Name()))
@@ -14435,12 +14169,12 @@ func (c *hirCompiler) lspInferBodyReturn(sf *ast.SourceFile, declOrBody *ast.Nod
 				var mname, mkind string
 				switch declOrBody.Kind {
 				case ast.KindMethodDeclaration:
-					mname, _ = safePropNameText(declOrBody.AsMethodDeclaration().Name())
-					mname = classMemberKey(declOrBody.Parent, mname)
+					mname, _ = schema.SafePropNameText(declOrBody.AsMethodDeclaration().Name())
+					mname = schema.ClassMemberKey(declOrBody.Parent, mname)
 					mkind = "method"
 				case ast.KindGetAccessor:
-					mname, _ = safePropNameText(declOrBody.AsGetAccessorDeclaration().Name())
-					mname = classMemberKey(declOrBody.Parent, mname)
+					mname, _ = schema.SafePropNameText(declOrBody.AsGetAccessorDeclaration().Name())
+					mname = schema.ClassMemberKey(declOrBody.Parent, mname)
 					mkind = "getter"
 				}
 				if mname != "" && mkind != "" {

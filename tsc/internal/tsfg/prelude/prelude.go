@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Official tsfg Standard Prelude & Fixed-Width Type Classification for Go TypeScript 7.0.2 Frontend.
-package main
+package prelude
 
 import (
 	"fmt"
 	"strings"
 )
 
-const tsfgUnifiedPreludePath = "/stdlib/tsfg.d.ts"
+const Path = "/stdlib/tsfg.d.ts"
 
-var tsfgUnifiedPreludeDts = tsfgUnifiedPreludeBaseDts
+var Dts = tsfgUnifiedPreludeBaseDts
 
 const tsfgUnifiedPreludeBaseDts = `// SPDX-License-Identifier: MIT
 // Official tsfg Core Prelude (TypeScript 7.0.2 Go Frontend).
@@ -382,21 +382,21 @@ declare function gpuGlobalInvocationIdZ(): u32;
 
 // Compile-time Markers (R01 Section 2.4, R04, R10, R11)
 interface ClassDecoratorContext<C = unknown> {
-  readonly kind: "class";
+  readonly Kind: "class";
   readonly name: string | undefined;
   addInitializer(initializer: (this: C) => void): void;
 }
-declare function value<C>(target: C, context?: ClassDecoratorContext<C>): void;
-declare function tsfgValue<C>(target: C, context?: ClassDecoratorContext<C>): void;
-declare function component<C>(target: C, context?: ClassDecoratorContext<C>): void;
-declare function tsfgComponent<C>(target: C, context?: ClassDecoratorContext<C>): void;
-declare function abi(target: unknown, context?: unknown): void;
-declare function system(target: unknown, context?: unknown): void;
+declare function value<C>(Target: C, context?: ClassDecoratorContext<C>): void;
+declare function tsfgValue<C>(Target: C, context?: ClassDecoratorContext<C>): void;
+declare function component<C>(Target: C, context?: ClassDecoratorContext<C>): void;
+declare function tsfgComponent<C>(Target: C, context?: ClassDecoratorContext<C>): void;
+declare function abi(Target: unknown, context?: unknown): void;
+declare function system(Target: unknown, context?: unknown): void;
 declare function gpu_kernel(optionsOrTarget?: unknown, context?: unknown): void;
-declare function gpu_kernel(options: { readonly workgroupSize?: u32 }): (target: unknown, context?: unknown) => void;
+declare function gpu_kernel(options: { readonly workgroupSize?: u32 }): (Target: unknown, context?: unknown) => void;
 `
 
-var tsfgScalarTypes = map[string]bool{
+var ScalarTypes = map[string]bool{
 	"i8": true, "u8": true,
 	"i16": true, "u16": true,
 	"i32": true, "u32": true,
@@ -406,10 +406,12 @@ var tsfgScalarTypes = map[string]bool{
 	"bool": true,
 }
 
-var tsfgIntScalars = map[string]struct {
-	bits   int
-	signed bool
-}{
+type IntScalarInfo struct {
+	Bits   int
+	Signed bool
+}
+
+var IntScalars = map[string]IntScalarInfo{
 	"i8":    {8, true},
 	"u8":    {8, false},
 	"i16":   {16, true},
@@ -422,48 +424,48 @@ var tsfgIntScalars = map[string]struct {
 	"usize": {64, false},
 }
 
-var tsfgFloatScalars = map[string]bool{
+var FloatScalars = map[string]bool{
 	"f16": true,
 	"f32": true,
 	"f64": true,
 }
 
-type tsfgConvSpec struct {
-	kind   string // "checked" | "wrap" | "reinterpret"
-	target string
-	source string // optional exact required source scalar (for *_from_* official R03 forms)
+type ConvSpec struct {
+	Kind   string // "checked" | "wrap" | "reinterpret"
+	Target string
+	Source string // optional exact required source scalar (for *_from_* official R03 forms)
 }
 
-var tsfgConversionFuncs = map[string]tsfgConvSpec{
-	"toI8": {kind: "checked", target: "i8"}, "i8Checked": {kind: "checked", target: "i8"},
-	"toU8": {kind: "checked", target: "u8"}, "u8Checked": {kind: "checked", target: "u8"},
-	"toI16": {kind: "checked", target: "i16"}, "i16Checked": {kind: "checked", target: "i16"},
-	"toU16": {kind: "checked", target: "u16"}, "u16Checked": {kind: "checked", target: "u16"},
-	"toI32": {kind: "checked", target: "i32"}, "i32Checked": {kind: "checked", target: "i32"},
-	"toU32": {kind: "checked", target: "u32"}, "u32Checked": {kind: "checked", target: "u32"},
-	"toI64": {kind: "checked", target: "i64"}, "i64Checked": {kind: "checked", target: "i64"},
-	"toU64": {kind: "checked", target: "u64"}, "u64Checked": {kind: "checked", target: "u64"},
-	"toIsize": {kind: "checked", target: "isize"}, "isizeChecked": {kind: "checked", target: "isize"},
-	"toUsize": {kind: "checked", target: "usize"}, "usizeChecked": {kind: "checked", target: "usize"},
-	"toF16": {kind: "checked", target: "f16"}, "f16Checked": {kind: "checked", target: "f16"},
-	"toF32": {kind: "checked", target: "f32"}, "f32Checked": {kind: "checked", target: "f32"},
-	"toF64": {kind: "checked", target: "f64"}, "f64Checked": {kind: "checked", target: "f64"},
-	"wrapI8":    {kind: "wrap", target: "i8"},
-	"wrapU8":    {kind: "wrap", target: "u8"},
-	"wrapI16":   {kind: "wrap", target: "i16"},
-	"wrapU16":   {kind: "wrap", target: "u16"},
-	"wrapI32":   {kind: "wrap", target: "i32"},
-	"wrapU32":   {kind: "wrap", target: "u32"},
-	"wrapI64":   {kind: "wrap", target: "i64"},
-	"wrapU64":   {kind: "wrap", target: "u64"},
-	"wrapIsize": {kind: "wrap", target: "isize"},
-	"wrapUsize": {kind: "wrap", target: "usize"},
-	"f16ToU16Bits": {kind: "reinterpret", target: "u16", source: "f16"},
-	"u16BitsToF16": {kind: "reinterpret", target: "f16", source: "u16"},
-	"f32ToU32Bits": {kind: "reinterpret", target: "u32", source: "f32"},
-	"u32BitsToF32": {kind: "reinterpret", target: "f32", source: "u32"},
-	"f64ToU64Bits": {kind: "reinterpret", target: "u64", source: "f64"},
-	"u64BitsToF64": {kind: "reinterpret", target: "f64", source: "u64"},
+var ConversionFuncs = map[string]ConvSpec{
+	"toI8": {Kind: "checked", Target: "i8"}, "i8Checked": {Kind: "checked", Target: "i8"},
+	"toU8": {Kind: "checked", Target: "u8"}, "u8Checked": {Kind: "checked", Target: "u8"},
+	"toI16": {Kind: "checked", Target: "i16"}, "i16Checked": {Kind: "checked", Target: "i16"},
+	"toU16": {Kind: "checked", Target: "u16"}, "u16Checked": {Kind: "checked", Target: "u16"},
+	"toI32": {Kind: "checked", Target: "i32"}, "i32Checked": {Kind: "checked", Target: "i32"},
+	"toU32": {Kind: "checked", Target: "u32"}, "u32Checked": {Kind: "checked", Target: "u32"},
+	"toI64": {Kind: "checked", Target: "i64"}, "i64Checked": {Kind: "checked", Target: "i64"},
+	"toU64": {Kind: "checked", Target: "u64"}, "u64Checked": {Kind: "checked", Target: "u64"},
+	"toIsize": {Kind: "checked", Target: "isize"}, "isizeChecked": {Kind: "checked", Target: "isize"},
+	"toUsize": {Kind: "checked", Target: "usize"}, "usizeChecked": {Kind: "checked", Target: "usize"},
+	"toF16": {Kind: "checked", Target: "f16"}, "f16Checked": {Kind: "checked", Target: "f16"},
+	"toF32": {Kind: "checked", Target: "f32"}, "f32Checked": {Kind: "checked", Target: "f32"},
+	"toF64": {Kind: "checked", Target: "f64"}, "f64Checked": {Kind: "checked", Target: "f64"},
+	"wrapI8":    {Kind: "wrap", Target: "i8"},
+	"wrapU8":    {Kind: "wrap", Target: "u8"},
+	"wrapI16":   {Kind: "wrap", Target: "i16"},
+	"wrapU16":   {Kind: "wrap", Target: "u16"},
+	"wrapI32":   {Kind: "wrap", Target: "i32"},
+	"wrapU32":   {Kind: "wrap", Target: "u32"},
+	"wrapI64":   {Kind: "wrap", Target: "i64"},
+	"wrapU64":   {Kind: "wrap", Target: "u64"},
+	"wrapIsize": {Kind: "wrap", Target: "isize"},
+	"wrapUsize": {Kind: "wrap", Target: "usize"},
+	"f16ToU16Bits": {Kind: "reinterpret", Target: "u16", Source: "f16"},
+	"u16BitsToF16": {Kind: "reinterpret", Target: "f16", Source: "u16"},
+	"f32ToU32Bits": {Kind: "reinterpret", Target: "u32", Source: "f32"},
+	"u32BitsToF32": {Kind: "reinterpret", Target: "f32", Source: "u32"},
+	"f64ToU64Bits": {Kind: "reinterpret", Target: "u64", Source: "f64"},
+	"u64BitsToF64": {Kind: "reinterpret", Target: "f64", Source: "u64"},
 }
 
 func init() {
@@ -484,21 +486,34 @@ func init() {
 	for _, dst := range numericTypes {
 		for _, src := range numericTypes {
 			chk := fmt.Sprintf("checked_%s_from_%s", dst.name, src.name)
-			tsfgConversionFuncs[chk] = tsfgConvSpec{kind: "checked", target: dst.name, source: src.name}
+			ConversionFuncs[chk] = ConvSpec{Kind: "checked", Target: dst.name, Source: src.name}
 			sb.WriteString(fmt.Sprintf("declare function %s(value: %s): %s;\n", chk, src.name, dst.name))
 
 			if dst.isInt && src.isInt {
 				wrp := fmt.Sprintf("wrap_%s_from_%s", dst.name, src.name)
-				tsfgConversionFuncs[wrp] = tsfgConvSpec{kind: "wrap", target: dst.name, source: src.name}
+				ConversionFuncs[wrp] = ConvSpec{Kind: "wrap", Target: dst.name, Source: src.name}
 				sb.WriteString(fmt.Sprintf("declare function %s(value: %s): %s;\n", wrp, src.name, dst.name))
 			}
 
 			if dst.bits == src.bits {
 				rei := fmt.Sprintf("reinterpret_%s_from_%s", dst.name, src.name)
-				tsfgConversionFuncs[rei] = tsfgConvSpec{kind: "reinterpret", target: dst.name, source: src.name}
+				ConversionFuncs[rei] = ConvSpec{Kind: "reinterpret", Target: dst.name, Source: src.name}
 				sb.WriteString(fmt.Sprintf("declare function %s(value: %s): %s;\n", rei, src.name, dst.name))
 			}
 		}
 	}
-	tsfgUnifiedPreludeDts = tsfgUnifiedPreludeBaseDts + sb.String()
+	Dts = tsfgUnifiedPreludeBaseDts + sb.String()
+}
+
+// IsWindowsDrivePath reports whether p starts with an ASCII Windows drive prefix (e.g. C:/).
+func IsWindowsDrivePath(p string) bool {
+	return len(p) >= 3 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':' && p[2] == '/'
+}
+
+// IsPath reports whether p refers to the built-in tsfg standard prelude file.
+func IsPath(p string) bool {
+	if p == Path {
+		return true
+	}
+	return IsWindowsDrivePath(p) && strings.EqualFold(p[2:], Path)
 }
