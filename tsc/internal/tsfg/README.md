@@ -2,7 +2,7 @@
 
 # `tsc/internal/tsfg/` — Unified TypeScript 7.0.2 Frontend Architecture
 
-This tree houses the first-party Go frontend implementation backing `tsfg-frontend.exe` (`--tsfg-hir-v1` and `--tsfg-lsp-v1 [--serve]`). The CLI binary entrypoint under `tsc/cmd/tsfg-frontend/` is a thin transport adapter (<100 prod LOC) that dispatches argv/stdin/stdout into these packages.
+This tree houses the first-party Go frontend implementation backing `tsfg-frontend.exe` (`--tsfg-hir-v1` and `--tsfg-lsp-v1 [--serve]`). The CLI binary entrypoint under `tsc/cmd/tsfg-frontend/` is a thin transport adapter (47 prod LOC) that dispatches argv/stdin/stdout into these packages. Every `.go` file across `tsc/cmd/tsfg-frontend/` and `tsc/internal/tsfg/` adheres to the hard cap of `<= 1,500` lines.
 
 ## Package Dependency DAG (Strictly Acyclic)
 
@@ -28,21 +28,22 @@ cmd/tsfg-frontend
       └── internal/tsfg/prelude
 ```
 
-## Package Responsibilities
+## Package & File Layout
 
-| Package | Responsibility | Key Exports |
+| Package | Files | Responsibility |
 | :--- | :--- | :--- |
-| `internal/tsfg/prelude` | Built-in `tsfg.d.ts` standard prelude declarations, fixed-width scalar registries (`i8`..`f64`, `bool`), explicit conversion families (`checked_*`, `wrap_*`, `reinterpret_*`), and prelude path identification. | `Path`, `Dts`, `ScalarTypes`, `IntScalars`, `FloatScalars`, `ConversionFuncs`, `IsPath` |
-| `internal/tsfg/types` | Structured `Type` AST (`Parse`/`Format`), canonical union/generic/tuple/fn-signature/span/container decomposition, and TS/HIR type text normalization. | `Type`, `Kind`, `Parse`, `CanonicalUnion`, `ParseGenericArg`, `ParseTwoGenericArgs`, `ParseFnSigType`, `ParseTupleOrEmpty`, `IsDirectSpanType`, `NormalizeTypeText` |
-| `internal/tsfg/schema` | Canonical `tsfg.hir.v1` JSON DTOs (`Request`, `Response`, `Program`, `TypeDecl`, `Function`, `Stmt`, `Expr`, `Diagnostic`, `Span`) plus pure HIR tree walkers and AST span/modifier/operator helpers. | `Request`, `Response`, `Program`, `TypeDecl`, `Function`, `Stmt`, `Expr`, `WalkStmts`, `WalkExpr`, `NodeSpan` |
-| `internal/tsfg/compat` | Fixed-width numeric width/range/IEEE-f16/f32/f64 literal validation, built-in container member/method typing, and `Checker` enforcing assignability, variance, callable matching, and `as` cast soundness via narrow `Host` interface. | `NumericWidth`, `ParseExactIntLiteral`, `CheckIntLiteralInRange`, `ParseFloatLiteralToTarget`, `BinaryNumericResultType`, `ResolveBuiltinField`, `ResolveBuiltinMethod`, `Checker`, `Host` |
-| `internal/tsfg/borrow` | Static `ReadSpan<T>` / `Span<T>` / `StringView` non-escape and interprocedural active-borrow conflict analysis (ADR-0020) via narrow `Host` interface. | `Checker`, `Host`, `Config` |
-| `internal/tsfg/hir` | Official TypeScript 7.0.2 `Program` construction, prohibited-AST validation, generic monomorphization, class/closure layout, statement/expression lowering, type inference, and `tsfg.hir.v1` emission. | `RunV1`, `CompileV1`, `BuildProgram`, `CompileWithProgram`, `NewLspResolver`, `Compiler`, `FindNodeAtPosition` |
-| `internal/tsfg/lsp` | Persistent (`--serve`) and one-shot `--tsfg-lsp-v1` language service providing merged diagnostics, hover, go-to-definition, completion, document symbols, signature help, references, and hot-reload ABI signature diffing. | `RunV1`, `Request`, `Response` |
+| `internal/tsfg/prelude` | `prelude.go` | Built-in `tsfg.d.ts` standard prelude declarations, fixed-width scalar registries (`i8`..`f64`, `bool`), explicit conversion families (`checked_*`, `wrap_*`, `reinterpret_*`), and prelude path identification. |
+| `internal/tsfg/types` | `type.go`, `helpers.go`, `normalize.go`, `types_test.go` | Structured `Type` AST (`Parse`/`Format`), canonical union/generic/tuple/fn-signature/span/container decomposition, and TS/HIR type text normalization. |
+| `internal/tsfg/schema` | `hir_schema.go`, `walk.go` | Canonical `tsfg.hir.v1` JSON DTOs (`Request`, `Response`, `Program`, `TypeDecl`, `Function`, `Stmt`, `Expr`, `Diagnostic`, `Span`), pure HIR tree walkers, and AST span/modifier/operator helpers. |
+| `internal/tsfg/compat` | `checker.go`, `numeric.go`, `builtins.go`, `assignability.go`, `object_shape.go`, `variance.go`, `subtyping.go`, `cast_check.go`, `compat_test.go` | Fixed-width numeric width/range/IEEE literal engine, built-in container member typing, and `Checker` enforcing assignability, structural shape, generic variance, subtyping, callable matching, and `as`-cast soundness via `Host`. |
+| `internal/tsfg/borrow` | `model.go`, `targets.go`, `escape_check.go`, `dataflow.go`, `liveness.go`, `conflict_check.go` | Static `ReadSpan<T>` / `Span<T>` / `StringView` non-escape analysis, call-target resolution, interprocedural borrow summaries, backward real-last-use-point liveness, and forward active-borrow conflict checking (ADR-0020) via `Host`. |
+| `internal/tsfg/hir` | `session.go`, `diagnostics.go`, `validate.go`, `host_adapters.go`, `module_graph.go`, `monomorphize.go`, `layout_class.go`, `layout_members.go`, `type_{resolve,utility,readonly_layout,named,conditional,mapped,literals}.go`, `infer_{body,expr}.go`, `narrowing_{call,cfa}.go`, `expr_{primary,ops,literals,member,elem_new,call,call_helpers}.go`, `stmt_{scope,fn_body,control}.go`, `field_closure_index.go`, `finalize.go`, `readonly_mut_{setup,pass,check}.go`, `ctor_super_cfg.go`, `lsp_resolver.go` | Official TS 7.0.2 `Program` construction, prohibited-AST validation, generic monomorphization, class/interface/closure layout, CFA narrowing, statement/expression lowering, type inference, readonly-receiver mutation analysis, derived-ctor `super()` CFG verification, and `tsfg.hir.v1` emission. |
+| `internal/tsfg/lsp` | `server.go`, `type_format.go`, `type_display.go`, `hot_reload_diff.go`, `hover_def.go`, `completion.go` | Persistent (`--serve`) and one-shot `--tsfg-lsp-v1` language service providing merged diagnostics, hover, go-to-definition, completion, document symbols, signature help, references, and hot-reload ABI signature diffing. |
 
 ## Invariants
 
-1. **No circular dependencies**: `prelude`, `types`, and `schema` are pure leaf packages; `compat` and `borrow` depend only on leaves + upstream `internal/ast`/`internal/checker` and interact with `hir` strictly through `Host` interfaces.
+1. **No circular dependencies**: `prelude`, `types`, and `schema` are pure leaf packages; `compat` and `borrow` depend only on leaves + upstream `internal/ast`/`internal/checker` and interact with `hir` strictly through narrow `Host` interfaces.
 2. **Single source of truth for type parsing**: All union splitting, generic unwrapping, tuple/fn-signature parsing, span detection, and display normalization flow through `internal/tsfg/types`.
-3. **Thin CLI boundary**: `tsc/cmd/tsfg-frontend/` holds no compiler or LSP logic—only flag dispatch and stdin/stdout wiring.
-4. **Minimal upstream diff**: Upstream `tsc/internal/**` remains untouched outside `tsc/internal/checker/tsfg_instantiation.go` and its narrow hooks in `checker.go`.
+3. **Thin CLI boundary**: `tsc/cmd/tsfg-frontend/` holds no compiler or LSP logic—only flag dispatch (`native.go`, `frontend_command.go`) and integration tests (`hir_core_test.go`, `frontend_command_test.go`, `regressions_*_test.go`).
+4. **File-size cap**: All production and test `.go` files under `tsc/cmd/tsfg-frontend/` and `tsc/internal/tsfg/` remain `<= 1,500` LOC.
+5. **Minimal upstream diff**: Upstream `tsc/internal/**` remains untouched outside `tsc/internal/checker/tsfg_instantiation.go` and its narrow hooks in `checker.go`.
