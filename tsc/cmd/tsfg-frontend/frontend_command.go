@@ -1,7 +1,7 @@
 // Copyright xuelongling. Licensed under the Apache License, Version 2.0.
 // SPDX-License-Identifier: Apache-2.0
 
-// Command selection for tsfg-frontend unified CLI modes (--tsfg-hir-v1 and --tsfg-lsp-v1).
+// Command selection for tsfg-frontend unified CLI modes (--tsfg-hir-v1, --tsfg-lsp-v1, --tsfg-prelude-v1).
 package main
 
 import (
@@ -11,6 +11,7 @@ import (
 
 	"github.com/microsoft/typescript-go/internal/tsfg/hir"
 	"github.com/microsoft/typescript-go/internal/tsfg/lsp"
+	"github.com/microsoft/typescript-go/internal/tsfg/prelude"
 )
 
 func runFrontendCommand(ctx context.Context, args []string, input io.Reader, output io.Writer) error {
@@ -23,5 +24,9 @@ func runFrontendCommand(ctx context.Context, args []string, input io.Reader, out
 	if len(args) == 2 && args[0] == "--tsfg-lsp-v1" && args[1] == "--serve" {
 		return lsp.RunV1(ctx, input, output, true)
 	}
-	return errors.New("tsfg-frontend requires --tsfg-hir-v1 or --tsfg-lsp-v1 [--serve]")
+	if len(args) == 1 && args[0] == "--tsfg-prelude-v1" {
+		_, err := io.WriteString(output, prelude.Source())
+		return err
+	}
+	return errors.New("tsfg-frontend requires --tsfg-hir-v1, --tsfg-lsp-v1 [--serve], or --tsfg-prelude-v1")
 }

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/typescript-go/internal/json"
+	"github.com/microsoft/typescript-go/internal/tsfg/prelude"
 )
 
 type frontendCommandUnusedIO struct {
@@ -60,7 +61,7 @@ func TestFrontendCommandRejectsInvalidAndLegacyArgvBeforeIO(t *testing.T) {
 			cancel()
 			streams := &frontendCommandUnusedIO{}
 			err := runFrontendCommand(ctx, args, streams, streams)
-			if err == nil || err.Error() != "tsfg-frontend requires --tsfg-hir-v1 or --tsfg-lsp-v1 [--serve]" || streams.reads != 0 || streams.writes != 0 {
+			if err == nil || err.Error() != "tsfg-frontend requires --tsfg-hir-v1, --tsfg-lsp-v1 [--serve], or --tsfg-prelude-v1" || streams.reads != 0 || streams.writes != 0 {
 				t.Fatalf("argv must fail before context/input/output: err=%v streams=%+v", err, streams)
 			}
 		})
@@ -141,5 +142,20 @@ func TestFrontendCommandDispatchesTsfgLspV1Serve(t *testing.T) {
 	}
 	if resp.Status != "ok" || len(resp.Diagnostics) != 0 {
 		t.Fatalf("unexpected LSP serve response: %+v", resp)
+	}
+}
+
+func TestFrontendCommandDispatchesTsfgPreludeV1(t *testing.T) {
+	t.Parallel()
+	unusedIn := &frontendCommandUnusedIO{}
+	var output bytes.Buffer
+	if err := runFrontendCommand(t.Context(), []string{"--tsfg-prelude-v1"}, unusedIn, &output); err != nil {
+		t.Fatal(err)
+	}
+	if unusedIn.reads != 0 {
+		t.Fatalf("--tsfg-prelude-v1 must not consume stdin, got %d reads", unusedIn.reads)
+	}
+	if output.String() != prelude.Source() || !strings.Contains(output.String(), "declare function checked_i32_from_f64(") {
+		t.Fatalf("--tsfg-prelude-v1 output mismatch (len=%d)", output.Len())
 	}
 }

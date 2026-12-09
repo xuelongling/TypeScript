@@ -505,6 +505,11 @@ func init() {
 	Dts = tsfgUnifiedPreludeBaseDts + sb.String()
 }
 
+// Source returns the complete built-in tsfg standard prelude declaration text (`tsfg.d.ts`).
+func Source() string {
+	return Dts
+}
+
 // IsWindowsDrivePath reports whether p starts with an ASCII Windows drive prefix (e.g. C:/).
 func IsWindowsDrivePath(p string) bool {
 	return len(p) >= 3 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':' && p[2] == '/'

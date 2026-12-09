@@ -2,7 +2,7 @@
 
 # `tsc/internal/tsfg/` — Unified TypeScript 7.0.2 Frontend Architecture
 
-This tree houses the first-party Go frontend implementation backing `tsfg-frontend.exe` (`--tsfg-hir-v1` and `--tsfg-lsp-v1 [--serve]`). The CLI binary entrypoint under `tsc/cmd/tsfg-frontend/` is a thin transport adapter (47 prod LOC) that dispatches argv/stdin/stdout into these packages. Every `.go` file across `tsc/cmd/tsfg-frontend/` and `tsc/internal/tsfg/` adheres to the hard cap of `<= 1,500` lines.
+This tree houses the first-party Go frontend implementation backing `tsfg-frontend.exe` (`--tsfg-hir-v1`, `--tsfg-lsp-v1 [--serve]`, and `--tsfg-prelude-v1`). The CLI binary entrypoint under `tsc/cmd/tsfg-frontend/` is a thin transport adapter (52 prod LOC) that dispatches argv/stdin/stdout into these packages. Every `.go` file across `tsc/cmd/tsfg-frontend/` and `tsc/internal/tsfg/` adheres to the hard cap of `<= 1,500` lines.
 
 ## Package Dependency DAG (Strictly Acyclic)
 
@@ -32,7 +32,7 @@ cmd/tsfg-frontend
 
 | Package | Files | Responsibility |
 | :--- | :--- | :--- |
-| `internal/tsfg/prelude` | `prelude.go` | Built-in `tsfg.d.ts` standard prelude declarations, fixed-width scalar registries (`i8`..`f64`, `bool`), explicit conversion families (`checked_*`, `wrap_*`, `reinterpret_*`), and prelude path identification. |
+| `internal/tsfg/prelude` | `prelude.go`, `prelude_test.go` | Built-in `tsfg.d.ts` standard prelude declarations (`Source()` / `--tsfg-prelude-v1`), fixed-width scalar registries (`i8`..`f64`, `bool`), explicit conversion families (`checked_*`, `wrap_*`, `reinterpret_*`), and prelude path identification. |
 | `internal/tsfg/types` | `type.go`, `helpers.go`, `normalize.go`, `types_test.go` | Structured `Type` AST (`Parse`/`Format`), canonical union/generic/tuple/fn-signature/span/container decomposition, and TS/HIR type text normalization. |
 | `internal/tsfg/schema` | `hir_schema.go`, `walk.go` | Canonical `tsfg.hir.v1` JSON DTOs (`Request`, `Response`, `Program`, `TypeDecl`, `Function`, `Stmt`, `Expr`, `Diagnostic`, `Span`), pure HIR tree walkers, and AST span/modifier/operator helpers. |
 | `internal/tsfg/compat` | `checker.go`, `numeric.go`, `builtins.go`, `assignability.go`, `object_shape.go`, `variance.go`, `subtyping.go`, `cast_check.go`, `compat_test.go` | Fixed-width numeric width/range/IEEE literal engine, built-in container member typing, and `Checker` enforcing assignability, structural shape, generic variance, subtyping, callable matching, and `as`-cast soundness via `Host`. |
