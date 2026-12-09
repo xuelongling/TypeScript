@@ -2847,8 +2847,7 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 			elemType = "string"
 		}
 		varName := fb.freshTemp("iter")
-		iterCaptured := false
-		iterEnvSlot := -1
+		var iterBind *hirLocalBinding
 		var extraPrologue []tsfgHirStmt
 		if fo.Initializer != nil && fo.Initializer.Kind == ast.KindVariableDeclarationList {
 			decls := fo.Initializer.AsVariableDeclarationList().Declarations.Nodes
@@ -2857,9 +2856,7 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 				if vd.Name().Kind == ast.KindIdentifier {
 					varName = vd.Name().Text()
 					sym := c.resolveSymbol(c.check.GetSymbolAtLocation(vd.Name()))
-					b := c.declareBinding(loopScope, sym, varName, elemType, fo.Initializer.Flags&ast.NodeFlagsConst == 0)
-					iterCaptured = b.captured
-					iterEnvSlot = b.envSlot
+					iterBind = c.declareBinding(loopScope, sym, varName, elemType, fo.Initializer.Flags&ast.NodeFlagsConst == 0)
 				} else {
 					tmpExpr := &tsfgHirExpr{Kind: "local", Type: elemType, Name: varName, Span: sp}
 					extraPrologue = c.lowerDestructuring(vd.Name(), tmpExpr, elemType, fo.Initializer.Flags&ast.NodeFlagsConst == 0, loopScope, sf)
@@ -3073,6 +3070,12 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 			}
 		}
 		body := append(extraPrologue, c.lowerStmt(fo.Statement, loopScope, "")...)
+		iterCaptured := false
+		iterEnvSlot := -1
+		if iterBind != nil {
+			iterCaptured = iterBind.captured
+			iterEnvSlot = iterBind.envSlot
+		}
 		return []tsfgHirStmt{{
 			Kind: "for_of", Label: label, Name: varName, Type: elemType, Expr: iterExpr,
 			Captured: iterCaptured, EnvSlot: iterEnvSlot,
