@@ -632,10 +632,12 @@ func (c *hirCompiler) populateFuncHeadersOnly(sf *ast.SourceFile, stmts []*ast.N
 									if pd.QuestionToken != nil || pd.Initializer != nil {
 										pt = types.AddUndefinedUnion(pt)
 									}
+									pName := paramNameAt(pd, i)
 									hf.Params = append(hf.Params, schema.Param{
-										Name:     paramNameAt(pd, i),
+										Name:     pName,
 										Type:     pt,
 										Optional: pd.QuestionToken != nil || pd.Initializer != nil,
+										NoEscape: hasNoEscapeParamMarker(sf, m, p, pName),
 										Span:     schema.NodeSpan(sf, p),
 									})
 								}
@@ -663,10 +665,12 @@ func (c *hirCompiler) populateFuncHeadersOnly(sf *ast.SourceFile, stmts []*ast.N
 									if pd.QuestionToken != nil || pd.Initializer != nil {
 										pt = types.AddUndefinedUnion(pt)
 									}
+									pName := paramNameAt(pd, i)
 									hf.Params = append(hf.Params, schema.Param{
-										Name:     paramNameAt(pd, i),
+										Name:     pName,
 										Type:     pt,
 										Optional: pd.QuestionToken != nil || pd.Initializer != nil,
+										NoEscape: hasNoEscapeParamMarker(sf, m, p, pName),
 										Span:     schema.NodeSpan(sf, p),
 									})
 								}
@@ -771,6 +775,149 @@ func (c *hirCompiler) populateGlobalHeadersOnly(sf *ast.SourceFile, stmts []*ast
 	}
 }
 
+func isMarkerIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+func leadingTriviaSlice(text string, pos, limit int) string {
+	if pos < 0 {
+		pos = 0
+	}
+	if limit > len(text) {
+		limit = len(text)
+	}
+	if pos >= limit {
+		return ""
+	}
+	i := pos
+	for i < limit {
+		ch := text[i]
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+			i++
+			continue
+		}
+		if ch == '/' && i+1 < limit {
+			if text[i+1] == '/' {
+				i += 2
+				for i < limit && text[i] != '\n' && text[i] != '\r' {
+					i++
+				}
+				continue
+			}
+			if text[i+1] == '*' {
+				i += 2
+				for i+1 < limit && !(text[i] == '*' && text[i+1] == '/') {
+					i++
+				}
+				if i+1 < limit {
+					i += 2
+				} else {
+					i = limit
+				}
+				continue
+			}
+		}
+		break
+	}
+	return text[pos:i]
+}
+
+func triviaHasNoEscapeTag(trivia string, paramName string, requireParamName bool) bool {
+	if !strings.Contains(trivia, "@no_escape") {
+		return false
+	}
+	checkComment := func(body string) bool {
+		search := body
+		for {
+			idx := strings.Index(search, "@no_escape")
+			if idx < 0 {
+				return false
+			}
+			beforeOk := idx == 0 || !isMarkerIdentByte(search[idx-1])
+			afterIdx := idx + len("@no_escape")
+			afterOk := afterIdx >= len(search) || !isMarkerIdentByte(search[afterIdx])
+			if beforeOk && afterOk {
+				if !requireParamName {
+					return true
+				}
+				rest := search[afterIdx:]
+				j := 0
+				for j < len(rest) && (rest[j] == ' ' || rest[j] == '\t') {
+					j++
+				}
+				k := j
+				for k < len(rest) && isMarkerIdentByte(rest[k]) {
+					k++
+				}
+				if k > j && rest[j:k] == paramName {
+					return true
+				}
+			}
+			search = search[afterIdx:]
+		}
+	}
+	i := 0
+	for i < len(trivia) {
+		if trivia[i] == '/' && i+1 < len(trivia) {
+			if trivia[i+1] == '/' {
+				start := i + 2
+				i += 2
+				for i < len(trivia) && trivia[i] != '\n' && trivia[i] != '\r' {
+					i++
+				}
+				if checkComment(trivia[start:i]) {
+					return true
+				}
+				continue
+			}
+			if trivia[i+1] == '*' {
+				start := i + 2
+				i += 2
+				for i+1 < len(trivia) && !(trivia[i] == '*' && trivia[i+1] == '/') {
+					i++
+				}
+				end := i
+				if i+1 < len(trivia) {
+					i += 2
+				} else {
+					i = len(trivia)
+				}
+				if checkComment(trivia[start:end]) {
+					return true
+				}
+				continue
+			}
+		}
+		i++
+	}
+	return false
+}
+
+// hasNoEscapeParamMarker reports whether a parameter carries a `/* @no_escape */` / `/** @no_escape */`
+// comment marker before the parameter or its type annotation, or a `/** @no_escape <paramName> */`
+// JSDoc tag on the enclosing function/method declaration.
+func hasNoEscapeParamMarker(sf *ast.SourceFile, fnNode *ast.Node, paramNode *ast.Node, paramName string) bool {
+	if sf == nil || paramNode == nil {
+		return false
+	}
+	text := sf.Text()
+	if triviaHasNoEscapeTag(leadingTriviaSlice(text, paramNode.Pos(), paramNode.End()), paramName, false) {
+		return true
+	}
+	if paramNode.Kind == ast.KindParameter {
+		pd := paramNode.AsParameterDeclaration()
+		if pd.Type != nil && triviaHasNoEscapeTag(leadingTriviaSlice(text, pd.Type.Pos(), pd.Type.End()), paramName, false) {
+			return true
+		}
+	}
+	if fnNode != nil && paramName != "" {
+		if triviaHasNoEscapeTag(leadingTriviaSlice(text, fnNode.Pos(), fnNode.End()), paramName, true) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *hirCompiler) populateFuncHeader(sf *ast.SourceFile, stmt *ast.Node, hf *schema.Function, typeSubst map[string]string, checkerSubst map[*checker.Type]*checker.Type) {
 	if c.fnHeaderDone[hf.ID] {
 		return
@@ -787,14 +934,16 @@ func (c *hirCompiler) populateFuncHeader(sf *ast.SourceFile, stmt *ast.Node, hf 
 		if pd.QuestionToken != nil || pd.Initializer != nil {
 			pt = types.AddUndefinedUnion(pt)
 		}
+		pName := paramNameAt(pd, i)
 		if hf.IsAbi && !c.isAbiSafeType(pt) {
 			c.addError("r04-abi-illegal-type", "r04-abi", "types",
-				fmt.Sprintf("@abi function '%s' parameter '%s' cannot have non-ABI-safe type '%s'", hf.Name, paramNameAt(pd, i), pt), sf, p)
+				fmt.Sprintf("@abi function '%s' parameter '%s' cannot have non-ABI-safe type '%s'", hf.Name, pName, pt), sf, p)
 		}
 		hf.Params = append(hf.Params, schema.Param{
-			Name:     paramNameAt(pd, i),
+			Name:     pName,
 			Type:     pt,
 			Optional: pd.QuestionToken != nil || pd.Initializer != nil,
+			NoEscape: hasNoEscapeParamMarker(sf, stmt, p, pName),
 			Span:     schema.NodeSpan(sf, p),
 		})
 	}

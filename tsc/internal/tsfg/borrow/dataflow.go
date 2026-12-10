@@ -1273,6 +1273,7 @@ func (c *Checker) computeInterproceduralBorrowSummaries(summaries map[string]*fn
 								markStructMut(e.Receiver)
 							}
 						}
+						isNonEscapingExternScratchCall := e.Kind == "call" && strings.HasPrefix(e.Target, "extern:") && !types.ScratchTypeHasAny(e.Type) && !types.ByteViewTypeHasAny(e.Type)
 						for _, a := range e.Args {
 							if a != nil {
 								markCapEscape(a)
@@ -1291,10 +1292,12 @@ func (c *Checker) computeInterproceduralBorrowSummaries(summaries map[string]*fn
 										}
 									}
 								}
-								for idx := range exprParams(a) {
-									if !sum.storesParam[idx] {
-										sum.storesParam[idx] = true
-										changed = true
+								if !(isNonEscapingExternScratchCall && isDirectScratchSpanArgType(a.Type)) {
+									for idx := range exprParams(a) {
+										if !sum.storesParam[idx] {
+											sum.storesParam[idx] = true
+											changed = true
+										}
 									}
 								}
 							}
@@ -1335,6 +1338,7 @@ func (c *Checker) computeInterproceduralBorrowSummaries(summaries map[string]*fn
 								changed = true
 							}
 						}
+						isNoEscapeIndirectCb := !types.ScratchTypeHasAny(e.Type) && !types.ByteViewTypeHasAny(e.Type) && isNoEscapeParamReceiver(hf, lex, e.Receiver)
 						for _, a := range e.Args {
 							if a != nil {
 								if hasNonParamUnk(e.Receiver) {
@@ -1349,10 +1353,12 @@ func (c *Checker) computeInterproceduralBorrowSummaries(summaries map[string]*fn
 										propagateCalleeSummary(cbTid, summaries[cbTid], nil, nil, 0, 0)
 									}
 								}
-								for idx := range exprParams(a) {
-									if !sum.storesParam[idx] {
-										sum.storesParam[idx] = true
-										changed = true
+								if !(isNoEscapeIndirectCb && isDirectScratchSpanArgType(a.Type)) {
+									for idx := range exprParams(a) {
+										if !sum.storesParam[idx] {
+											sum.storesParam[idx] = true
+											changed = true
+										}
 									}
 								}
 							}

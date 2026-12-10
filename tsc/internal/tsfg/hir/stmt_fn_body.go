@@ -1095,7 +1095,7 @@ func (c *hirCompiler) lowerModuleStatements(sf *ast.SourceFile, stmts []*ast.Nod
 		case ast.KindImportDeclaration:
 			imp := stmt.AsImportDeclaration()
 			if imp.ModuleSpecifier != nil && imp.ModuleSpecifier.Kind == ast.KindStringLiteral {
-				if targetPath := c.resolveImportPath(sf.FileName(), imp.ModuleSpecifier.Text()); targetPath != "" {
+				if targetPath := c.resolveImportModulePath(sf, imp.ModuleSpecifier); targetPath != "" {
 					if !slices.Contains(mod.Imports, targetPath) {
 						mod.Imports = append(mod.Imports, targetPath)
 					}
@@ -1104,7 +1104,7 @@ func (c *hirCompiler) lowerModuleStatements(sf *ast.SourceFile, stmts []*ast.Nod
 		case ast.KindExportDeclaration:
 			exp := stmt.AsExportDeclaration()
 			if exp.ModuleSpecifier != nil && exp.ModuleSpecifier.Kind == ast.KindStringLiteral {
-				if targetPath := c.resolveImportPath(sf.FileName(), exp.ModuleSpecifier.Text()); targetPath != "" {
+				if targetPath := c.resolveImportModulePath(sf, exp.ModuleSpecifier); targetPath != "" {
 					if !slices.Contains(mod.Imports, targetPath) {
 						mod.Imports = append(mod.Imports, targetPath)
 					}
@@ -1125,7 +1125,7 @@ func (c *hirCompiler) lowerModuleStatements(sf *ast.SourceFile, stmts []*ast.Nod
 						SlotIndex:  len(c.globals),
 						Type:       val.Type,
 						Mutable:    false,
-						Exported:   true,
+						Exported:   !isPackageDepModulePath(sf.FileName()),
 						Span:       schema.NodeSpan(sf, stmt),
 					}
 					c.globalByID[gID] = g
@@ -1326,6 +1326,21 @@ func (c *hirCompiler) lowerModuleStatements(sf *ast.SourceFile, stmts []*ast.Nod
 			initFn.Body = append(initFn.Body, c.lowerStmt(stmt, initScope, "")...)
 		}
 	}
+}
+
+func (c *hirCompiler) resolveImportModulePath(sf *ast.SourceFile, modSpec *ast.Node) string {
+	if sf == nil || modSpec == nil {
+		return ""
+	}
+	if c.program != nil {
+		if rm := c.program.GetResolvedModuleFromModuleSpecifier(sf, modSpec); rm != nil && rm.ResolvedFileName != "" {
+			if targetSF := lookupFileMap(c.fileByPath, rm.ResolvedFileName); targetSF != nil {
+				return targetSF.FileName()
+			}
+			return rm.ResolvedFileName
+		}
+	}
+	return c.resolveImportPath(sf.FileName(), modSpec.Text())
 }
 
 func (c *hirCompiler) resolveImportPath(fromPath, spec string) string {

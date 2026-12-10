@@ -592,6 +592,15 @@ func normalizeEmptySlices(p *schema.Program) {
 			p.Modules[i].GlobalIDs = nil
 		}
 	}
+	if len(p.Types) == 0 {
+		p.Types = nil
+	}
+	if len(p.Globals) == 0 {
+		p.Globals = nil
+	}
+	if len(p.Diagnostics) == 0 {
+		p.Diagnostics = nil
+	}
 	for i := range p.Types {
 		if len(p.Types[i].Fields) == 0 {
 			p.Types[i].Fields = nil
@@ -844,5 +853,74 @@ func TestBinHirErrorDiagnosticsEnvelope(t *testing.T) {
 	}
 	if len(decoded.Diagnostics) == 0 || fmt.Sprint(decoded.Diagnostics[0].Code) == "" {
 		t.Fatalf("empty diagnostic code")
+	}
+}
+
+func TestBinHirDeclareFunctionAndGlobalExternMetadata(t *testing.T) {
+	t.Parallel()
+	resp := hir.CompileV1(t.Context(), schema.Request{
+		RootFile: "/src/main.ts",
+		Files: []schema.InputFile{
+			{
+				Path: "/src/main.ts",
+				Content: `
+declare function host_add(a: i32, b: i32): i32;
+declare global {
+  function host_mul(a: i32, b: i32): i32;
+}
+declare namespace host {
+  function log_val(v: i32): void;
+}
+export function main(x: i32): i32 {
+  const s = host_add(x, 2 as i32);
+  const p = host_mul(s, 3 as i32);
+  host.log_val(p);
+  return p;
+}
+`,
+			},
+		},
+	})
+	if resp.Status != "ok" || resp.Program == nil {
+		t.Fatalf("expected ok compile, got %+v", resp.Diagnostics)
+	}
+	bin, err := binhir.EncodeResponse(resp)
+	if err != nil {
+		t.Fatalf("EncodeResponse failed: %v", err)
+	}
+	decoded, _ := verifyAndDecode(t, bin)
+	if decoded.Status != "ok" || decoded.Program == nil {
+		t.Fatalf("unexpected decoded status: %+v", decoded)
+	}
+	normalizeEmptySlices(resp.Program)
+	normalizeEmptySlices(decoded.Program)
+	if !reflect.DeepEqual(resp.Program, decoded.Program) {
+		t.Fatalf("round-trip mismatch for declare function extern calls:\nwant=%+v\ngot =%+v", resp.Program, decoded.Program)
+	}
+	var mainFn *schema.Function
+	for i := range decoded.Program.Functions {
+		if decoded.Program.Functions[i].ID == "fn:/src/main.ts:main" {
+			mainFn = &decoded.Program.Functions[i]
+			break
+		}
+	}
+	if mainFn == nil {
+		t.Fatalf("missing fn:/src/main.ts:main")
+	}
+	gotCalls := map[string]string{}
+	schema.WalkStmts(mainFn.Body, nil, func(e *schema.Expr) {
+		if e.Kind == "call" {
+			gotCalls[e.Name] = e.Target
+		}
+	})
+	wantCalls := map[string]string{
+		"host_add":     "extern:/src/main.ts:host_add",
+		"host_mul":     "extern:/src/main.ts:host_mul",
+		"host.log_val": "extern:/src/main.ts:host.log_val",
+	}
+	for name, target := range wantCalls {
+		if gotCalls[name] != target {
+			t.Fatalf("extern call %q: got target %q, want %q (all=%+v)", name, gotCalls[name], target, gotCalls)
+		}
 	}
 }

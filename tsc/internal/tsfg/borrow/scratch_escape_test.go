@@ -631,3 +631,366 @@ func TestByteViewActiveBorrowConflicts(t *testing.T) {
 		t.Fatalf("expected r01-span-borrow-conflict for buf[0]=v in for-update while ByteWriter is live in loop body, got %+v", diags)
 	}
 }
+
+func TestScratchExternAndNoEscapeCallbacks(t *testing.T) {
+	t.Parallel()
+	// 1. Passing ScratchSpan<u8> and ReadScratchSpan<u8> to non-escaping extern:* host call: VALID
+	externOkFn := &schema.Function{
+		ID:         "fn:/test.ts:externOk",
+		Name:       "externOk",
+		ModulePath: "/test.ts",
+		ReturnType: "u32",
+		Body: []schema.Stmt{
+			{Kind: "var", Name: "__scratch_res_1", Type: "u32", Span: sp(1)},
+			{
+				Kind:  "scratch_scope",
+				Name:  "arena",
+				Label: "__scratch_scope_1",
+				Type:  "u32",
+				Span:  sp(2),
+				Body: []schema.Stmt{
+					{
+						Kind: "var",
+						Name: "s",
+						Type: "ScratchSpan<u8>",
+						Expr: &schema.Expr{
+							Kind:     "scratch_op",
+							Op:       "alloc_span",
+							Type:     "ScratchSpan<u8>",
+							Receiver: &schema.Expr{Kind: "local", Name: "arena", Type: "ScratchArena", Span: sp(3)},
+							Args:     []*schema.Expr{{Kind: "int_lit", Type: "u32", IntVal: "16", Span: sp(3)}},
+							Span:     sp(3),
+						},
+						Span: sp(3),
+					},
+					{
+						Kind: "var",
+						Name: "rs",
+						Type: "ReadScratchSpan<u8>",
+						Expr: &schema.Expr{Kind: "local", Name: "s", Type: "ScratchSpan<u8>", Span: sp(4)},
+						Span: sp(4),
+					},
+					{
+						Kind: "expr",
+						Expr: &schema.Expr{
+							Kind: "assign",
+							Op:   "=",
+							Type: "u32",
+							Left: &schema.Expr{Kind: "local", Name: "__scratch_res_1", Type: "u32", Span: sp(5)},
+							Right: &schema.Expr{
+								Kind:   "call",
+								Name:   "hostFlush",
+								Target: "extern:/test.ts:hostFlush",
+								Type:   "u32",
+								Args: []*schema.Expr{
+									{Kind: "local", Name: "rs", Type: "ReadScratchSpan<u8>", Span: sp(5)},
+									{Kind: "local", Name: "s", Type: "ScratchSpan<u8>", Span: sp(5)},
+									{Kind: "int_lit", Type: "u32", IntVal: "16", Span: sp(5)},
+								},
+								Span: sp(5),
+							},
+							Span: sp(5),
+						},
+						Span: sp(5),
+					},
+					{Kind: "break", Label: "__scratch_scope_1", Span: sp(6)},
+				},
+			},
+			{Kind: "return", Expr: &schema.Expr{Kind: "local", Name: "__scratch_res_1", Type: "u32", Span: sp(7)}, Span: sp(7)},
+		},
+	}
+	if diags := runBorrowCheck([]*schema.Function{externOkFn}, nil, nil); len(diags) != 0 {
+		t.Fatalf("expected 0 diags for passing ScratchSpan/ReadScratchSpan to non-escaping extern host call, got %+v", diags)
+	}
+
+	// 2. Forwarding ScratchSpan<u8> through a helper to a non-escaping extern:* host call: VALID
+	helperFlushFn := &schema.Function{
+		ID:         "fn:/test.ts:helperFlush",
+		Name:       "helperFlush",
+		ModulePath: "/test.ts",
+		ReturnType: "u32",
+		Params:     []schema.Param{{Name: "buf", Type: "ReadScratchSpan<u8>"}},
+		Body: []schema.Stmt{
+			{
+				Kind: "return",
+				Expr: &schema.Expr{
+					Kind:   "call",
+					Name:   "hostFlush",
+					Target: "extern:/test.ts:hostFlush",
+					Type:   "u32",
+					Args:   []*schema.Expr{{Kind: "local", Name: "buf", Type: "ReadScratchSpan<u8>", Span: sp(10)}},
+					Span:   sp(10),
+				},
+				Span: sp(10),
+			},
+		},
+	}
+	callerFlushFn := &schema.Function{
+		ID:         "fn:/test.ts:callerFlush",
+		Name:       "callerFlush",
+		ModulePath: "/test.ts",
+		ReturnType: "u32",
+		Body: []schema.Stmt{
+			{Kind: "var", Name: "__scratch_res_1", Type: "u32", Span: sp(11)},
+			{
+				Kind:  "scratch_scope",
+				Name:  "arena",
+				Label: "__scratch_scope_1",
+				Type:  "u32",
+				Span:  sp(12),
+				Body: []schema.Stmt{
+					{
+						Kind: "var",
+						Name: "s",
+						Type: "ScratchSpan<u8>",
+						Expr: &schema.Expr{
+							Kind:     "scratch_op",
+							Op:       "alloc_span",
+							Type:     "ScratchSpan<u8>",
+							Receiver: &schema.Expr{Kind: "local", Name: "arena", Type: "ScratchArena", Span: sp(13)},
+							Args:     []*schema.Expr{{Kind: "int_lit", Type: "u32", IntVal: "8", Span: sp(13)}},
+							Span:     sp(13),
+						},
+						Span: sp(13),
+					},
+					{
+						Kind: "expr",
+						Expr: &schema.Expr{
+							Kind: "assign",
+							Op:   "=",
+							Type: "u32",
+							Left: &schema.Expr{Kind: "local", Name: "__scratch_res_1", Type: "u32", Span: sp(14)},
+							Right: &schema.Expr{
+								Kind:   "call",
+								Name:   "helperFlush",
+								Target: "fn:/test.ts:helperFlush",
+								Type:   "u32",
+								Args:   []*schema.Expr{{Kind: "local", Name: "s", Type: "ScratchSpan<u8>", Span: sp(14)}},
+								Span:   sp(14),
+							},
+							Span: sp(14),
+						},
+						Span: sp(14),
+					},
+					{Kind: "break", Label: "__scratch_scope_1", Span: sp(15)},
+				},
+			},
+			{Kind: "return", Expr: &schema.Expr{Kind: "local", Name: "__scratch_res_1", Type: "u32", Span: sp(16)}, Span: sp(16)},
+		},
+	}
+	if diags := runBorrowCheck([]*schema.Function{helperFlushFn, callerFlushFn}, nil, nil); len(diags) != 0 {
+		t.Fatalf("expected 0 diags for forwarding ScratchSpan to extern via helper, got %+v", diags)
+	}
+
+	// 3. Passing ScratchSpan<u8> to a @no_escape indirect callback parameter: VALID
+	noEscapeCbFn := &schema.Function{
+		ID:         "fn:/test.ts:withNoEscapeCb",
+		Name:       "withNoEscapeCb",
+		ModulePath: "/test.ts",
+		ReturnType: "u32",
+		Params:     []schema.Param{{Name: "cb", Type: "fn(ReadScratchSpan<u8>)->u32", NoEscape: true}},
+		Body: []schema.Stmt{
+			{Kind: "var", Name: "__scratch_res_1", Type: "u32", Span: sp(20)},
+			{
+				Kind:  "scratch_scope",
+				Name:  "arena",
+				Label: "__scratch_scope_1",
+				Type:  "u32",
+				Span:  sp(21),
+				Body: []schema.Stmt{
+					{
+						Kind: "var",
+						Name: "s",
+						Type: "ScratchSpan<u8>",
+						Expr: &schema.Expr{
+							Kind:     "scratch_op",
+							Op:       "alloc_span",
+							Type:     "ScratchSpan<u8>",
+							Receiver: &schema.Expr{Kind: "local", Name: "arena", Type: "ScratchArena", Span: sp(22)},
+							Args:     []*schema.Expr{{Kind: "int_lit", Type: "u32", IntVal: "8", Span: sp(22)}},
+							Span:     sp(22),
+						},
+						Span: sp(22),
+					},
+					{
+						Kind: "expr",
+						Expr: &schema.Expr{
+							Kind: "assign",
+							Op:   "=",
+							Type: "u32",
+							Left: &schema.Expr{Kind: "local", Name: "__scratch_res_1", Type: "u32", Span: sp(23)},
+							Right: &schema.Expr{
+								Kind:     "call_indirect",
+								Type:     "u32",
+								Receiver: &schema.Expr{Kind: "local", Name: "cb", Type: "fn(ReadScratchSpan<u8>)->u32", Span: sp(23)},
+								Args:     []*schema.Expr{{Kind: "local", Name: "s", Type: "ScratchSpan<u8>", Span: sp(23)}},
+								Span:     sp(23),
+							},
+							Span: sp(23),
+						},
+						Span: sp(23),
+					},
+					{Kind: "break", Label: "__scratch_scope_1", Span: sp(24)},
+				},
+			},
+			{Kind: "return", Expr: &schema.Expr{Kind: "local", Name: "__scratch_res_1", Type: "u32", Span: sp(25)}, Span: sp(25)},
+		},
+	}
+	if diags := runBorrowCheck([]*schema.Function{noEscapeCbFn}, nil, nil); len(diags) != 0 {
+		t.Fatalf("expected 0 diags for @no_escape indirect callback with ScratchSpan, got %+v", diags)
+	}
+
+	// 4. Unmarked indirect callback MUST STILL FAIL with r03-scratch-escape
+	unmarkedCbFn := &schema.Function{
+		ID:         "fn:/test.ts:withUnmarkedCb",
+		Name:       "withUnmarkedCb",
+		ModulePath: "/test.ts",
+		ReturnType: "u32",
+		Params:     []schema.Param{{Name: "cb", Type: "fn(ReadScratchSpan<u8>)->u32", NoEscape: false}},
+		Body:       noEscapeCbFn.Body,
+	}
+	if diags := runBorrowCheck([]*schema.Function{unmarkedCbFn}, nil, nil); !hasDiagCode(diags, "r03-scratch-escape") {
+		t.Fatalf("expected r03-scratch-escape for unmarked indirect callback, got %+v", diags)
+	}
+
+	// 5. Extern call returning ScratchSpan MUST STILL FAIL with r03-scratch-escape
+	externRetScratchFn := &schema.Function{
+		ID:         "fn:/test.ts:externRetScratch",
+		Name:       "externRetScratch",
+		ModulePath: "/test.ts",
+		ReturnType: "void",
+		Body: []schema.Stmt{
+			{
+				Kind:  "scratch_scope",
+				Name:  "arena",
+				Label: "__scratch_scope_1",
+				Type:  "void",
+				Span:  sp(30),
+				Body: []schema.Stmt{
+					{
+						Kind: "var",
+						Name: "s",
+						Type: "ScratchSpan<u8>",
+						Expr: &schema.Expr{
+							Kind:     "scratch_op",
+							Op:       "alloc_span",
+							Type:     "ScratchSpan<u8>",
+							Receiver: &schema.Expr{Kind: "local", Name: "arena", Type: "ScratchArena", Span: sp(31)},
+							Args:     []*schema.Expr{{Kind: "int_lit", Type: "u32", IntVal: "8", Span: sp(31)}},
+							Span:     sp(31),
+						},
+						Span: sp(31),
+					},
+					{
+						Kind: "expr",
+						Expr: &schema.Expr{
+							Kind:   "call",
+							Name:   "hostBadRet",
+							Target: "extern:/test.ts:hostBadRet",
+							Type:   "ReadScratchSpan<u8>",
+							Args:   []*schema.Expr{{Kind: "local", Name: "s", Type: "ScratchSpan<u8>", Span: sp(32)}},
+							Span:   sp(32),
+						},
+						Span: sp(32),
+					},
+				},
+			},
+		},
+	}
+	if diags := runBorrowCheck([]*schema.Function{externRetScratchFn}, nil, nil); !hasDiagCode(diags, "r03-scratch-escape") {
+		t.Fatalf("expected r03-scratch-escape for extern call returning ReadScratchSpan, got %+v", diags)
+	}
+
+	// 6. Passing ScratchArena token to extern call MUST STILL FAIL with r03-scratch-escape
+	externArenaFn := &schema.Function{
+		ID:         "fn:/test.ts:externArena",
+		Name:       "externArena",
+		ModulePath: "/test.ts",
+		ReturnType: "void",
+		Body: []schema.Stmt{
+			{
+				Kind:  "scratch_scope",
+				Name:  "arena",
+				Label: "__scratch_scope_1",
+				Type:  "void",
+				Span:  sp(40),
+				Body: []schema.Stmt{
+					{
+						Kind: "expr",
+						Expr: &schema.Expr{
+							Kind:   "call",
+							Name:   "hostArena",
+							Target: "extern:/test.ts:hostArena",
+							Type:   "void",
+							Args:   []*schema.Expr{{Kind: "local", Name: "arena", Type: "ScratchArena", Span: sp(41)}},
+							Span:   sp(41),
+						},
+						Span: sp(41),
+					},
+				},
+			},
+		},
+	}
+	if diags := runBorrowCheck([]*schema.Function{externArenaFn}, nil, nil); !hasDiagCode(diags, "r03-scratch-escape") {
+		t.Fatalf("expected r03-scratch-escape for passing ScratchArena to extern, got %+v", diags)
+	}
+
+	// 7. Passing closure capturing ScratchSpan to extern call MUST STILL FAIL with r03-scratch-escape
+	capCl := &schema.Function{
+		ID:         "fn:/test.ts:capCl",
+		Name:       "capCl",
+		ModulePath: "/test.ts",
+		Kind:       "closure",
+		ReturnType: "u8",
+		Captures:   []schema.Capture{{Name: "s", Type: "ScratchSpan<u8>"}},
+		Body: []schema.Stmt{
+			{Kind: "return", Expr: &schema.Expr{Kind: "int_lit", Type: "u8", IntVal: "0", Span: sp(50)}, Span: sp(50)},
+		},
+	}
+	externCapClosureFn := &schema.Function{
+		ID:         "fn:/test.ts:externCapClosure",
+		Name:       "externCapClosure",
+		ModulePath: "/test.ts",
+		ReturnType: "void",
+		Body: []schema.Stmt{
+			{
+				Kind:  "scratch_scope",
+				Name:  "arena",
+				Label: "__scratch_scope_1",
+				Type:  "void",
+				Span:  sp(51),
+				Body: []schema.Stmt{
+					{
+						Kind: "var",
+						Name: "s",
+						Type: "ScratchSpan<u8>",
+						Expr: &schema.Expr{
+							Kind:     "scratch_op",
+							Op:       "alloc_span",
+							Type:     "ScratchSpan<u8>",
+							Receiver: &schema.Expr{Kind: "local", Name: "arena", Type: "ScratchArena", Span: sp(52)},
+							Args:     []*schema.Expr{{Kind: "int_lit", Type: "u32", IntVal: "4", Span: sp(52)}},
+							Span:     sp(52),
+						},
+						Span: sp(52),
+					},
+					{
+						Kind: "expr",
+						Expr: &schema.Expr{
+							Kind:   "call",
+							Name:   "hostTakeCb",
+							Target: "extern:/test.ts:hostTakeCb",
+							Type:   "void",
+							Args:   []*schema.Expr{{Kind: "closure", Target: "fn:/test.ts:capCl", Type: "fn()->u8", Span: sp(53)}},
+							Span:   sp(53),
+						},
+						Span: sp(53),
+					},
+				},
+			},
+		},
+	}
+	if diags := runBorrowCheck([]*schema.Function{externCapClosureFn, capCl}, nil, nil); !hasDiagCode(diags, "r03-scratch-escape") {
+		t.Fatalf("expected r03-scratch-escape for passing scratch-capturing closure to extern, got %+v", diags)
+	}
+}

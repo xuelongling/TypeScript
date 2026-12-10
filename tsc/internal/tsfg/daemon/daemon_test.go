@@ -435,3 +435,143 @@ func (zeroReader) Read(p []byte) (int, error) {
 	clear(p)
 	return len(p), nil
 }
+
+func TestUnifiedIntakeTpkgPackageSourcesResolutionAndExportIsolation(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	mainPath := filepath.Join(dir, "main.ts")
+	mainSrc := `
+import { addScaled, VecBox } from "my_math";
+import { Widget, main as uiMain } from "@dong/ui";
+import { combined } from "a_pkg";
+
+export { addScaled } from "my_math";
+
+declare function host_add(a: i32, b: i32): i32;
+
+export function main(x: i32): i32 {
+  const b = new VecBox(x);
+  const w = new Widget(b.value);
+  return host_add(addScaled(w.id, 2 as i32), combined() + uiMain());
+}
+`
+	if err := os.WriteFile(mainPath, []byte(mainSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := daemon.NewIsolatedEngine(256, 32*1024*1024)
+	resp := eng.CompileUnified(t.Context(), daemon.CompileRequest{
+		ProjectRoot: dir,
+		RootFile:    mainPath,
+		Target:      "windows-x86_64-msvc",
+		PackageDts: []daemon.PackageDtsInput{
+			{
+				Path:    "/node_modules/my_math/index.ts",
+				Content: `export { addScaled, VecBox } from "./src/lib";`,
+			},
+			{
+				Path: "/node_modules/my_math/src/lib.ts",
+				Content: `import { scale } from "./ops";
+export class VecBox {
+  value: i32;
+  constructor(v: i32) { this.value = v; }
+}
+export function addScaled(a: i32, b: i32): i32 { return scale(a) + b; }
+export function hiddenDepHelper(): i32 { return 99 as i32; }
+`,
+			},
+			{
+				Path:    "/node_modules/my_math/src/ops.ts",
+				Content: `export function scale(v: i32): i32 { return v * (3 as i32); }`,
+			},
+		},
+		PackageSources: []daemon.PackageDtsInput{
+			{
+				Path: "/node_modules/@dong/ui/index.ts",
+				Content: `export class Widget {
+  id: i32;
+  constructor(id: i32) { this.id = id; }
+}
+export function main(): i32 { return 5 as i32; }
+`,
+			},
+			{
+				Path: "/node_modules/a_pkg/index.ts",
+				Content: `import { BASE } from "z_pkg";
+export const OFFSET: i32 = BASE + (1 as i32);
+export function combined(): i32 { return OFFSET; }
+`,
+			},
+			{
+				Path:    "/node_modules/z_pkg/index.ts",
+				Content: `export const BASE: i32 = 41 as i32;`,
+			},
+		},
+	}, daemon.FlagIncludeModuleGraph)
+	if resp.Status != "ok" || resp.Program == nil {
+		t.Fatalf("expected clean .tpkg multi-package compile, got status=%s diags=%+v", resp.Status, resp.Diagnostics)
+	}
+
+	// 1. Verify consumer exports do NOT get shadowed/polluted by /node_modules/ dep exports,
+	// while explicitly re-exported `addScaled` IS exported.
+	if got := resp.Program.Exports["main"]; got != "fn:/src/main.ts:main" {
+		t.Fatalf("expected root export 'main' -> fn:/src/main.ts:main, got %q (all=%+v)", got, resp.Program.Exports)
+	}
+	if got := resp.Program.Exports["addScaled"]; got != "fn:/node_modules/my_math/src/lib.ts:addScaled" {
+		t.Fatalf("expected re-exported 'addScaled' -> fn:/node_modules/my_math/src/lib.ts:addScaled, got %q", got)
+	}
+	if _, leaked := resp.Program.Exports["hiddenDepHelper"]; leaked {
+		t.Fatalf("unexpected leaked dep export 'hiddenDepHelper' in Program.Exports: %+v", resp.Program.Exports)
+	}
+
+	fnByID := map[string]schema.Function{}
+	for _, fn := range resp.Program.Functions {
+		fnByID[fn.ID] = fn
+	}
+	if depMain, ok := fnByID["fn:/node_modules/@dong/ui/index.ts:main"]; !ok || depMain.Exported {
+		t.Fatalf("expected @dong/ui main to exist with Exported=false, got ok=%v exported=%v", ok, depMain.Exported)
+	}
+	if hidden, ok := fnByID["fn:/node_modules/my_math/src/lib.ts:hiddenDepHelper"]; !ok || hidden.Exported {
+		t.Fatalf("expected my_math hiddenDepHelper to exist with Exported=false, got ok=%v exported=%v", ok, hidden.Exported)
+	}
+	if rootMain, ok := fnByID["fn:/src/main.ts:main"]; !ok || !rootMain.Exported {
+		t.Fatalf("expected consumer /src/main.ts:main to have Exported=true, got ok=%v exported=%v", ok, rootMain.Exported)
+	}
+	if reexp, ok := fnByID["fn:/node_modules/my_math/src/lib.ts:addScaled"]; !ok || !reexp.Exported {
+		t.Fatalf("expected explicitly re-exported addScaled to have Exported=true, got ok=%v exported=%v", ok, reexp.Exported)
+	}
+
+	// 2. Verify host FFI emits extern:* while linked .tpkg calls emit fn:/node_modules/... (zero collision).
+	var sawHostExtern, sawTpkgFn bool
+	schema.WalkStmts(fnByID["fn:/src/main.ts:main"].Body, nil, func(e *schema.Expr) {
+		if e.Kind == "call" && e.Target == "extern:/src/main.ts:host_add" && e.Name == "host_add" {
+			sawHostExtern = true
+		}
+		if e.Kind == "call" && e.Target == "fn:/node_modules/my_math/src/lib.ts:addScaled" {
+			sawTpkgFn = true
+		}
+	})
+	if !sawHostExtern || !sawTpkgFn {
+		t.Fatalf("expected both extern host_add and fn:/node_modules addScaled calls, got sawHostExtern=%v sawTpkgFn=%v", sawHostExtern, sawTpkgFn)
+	}
+
+	// 3. Verify topological InitOrder initializes z_pkg BEFORE a_pkg BEFORE /src/main.ts (reverse-alphabetical dep chain!).
+	initIdx := map[string]int{}
+	for i, id := range resp.Program.InitOrder {
+		initIdx[id] = i
+	}
+	zIdx, okZ := initIdx["init:/node_modules/z_pkg/index.ts"]
+	aIdx, okA := initIdx["init:/node_modules/a_pkg/index.ts"]
+	opsIdx, okOps := initIdx["init:/node_modules/my_math/src/ops.ts"]
+	libIdx, okLib := initIdx["init:/node_modules/my_math/src/lib.ts"]
+	mIdx, okM := initIdx["init:/src/main.ts"]
+	if !okZ || !okA || !okOps || !okLib || !okM || !(zIdx < aIdx && aIdx < mIdx && opsIdx < libIdx && libIdx < mIdx) {
+		t.Fatalf("expected topological InitOrder z_pkg(%d) < a_pkg(%d) < main(%d) and ops(%d) < lib(%d) < main(%d), got InitOrder=%v",
+			zIdx, aIdx, mIdx, opsIdx, libIdx, mIdx, resp.Program.InitOrder)
+	}
+
+	// 4. Verify TSFGHIR2 binary encoding succeeds cleanly.
+	if bin, err := binhir.EncodeResponse(schema.Response{Status: "ok", Program: resp.Program}); err != nil || len(bin) == 0 {
+		t.Fatalf("expected clean TSFGHIR2 encoding for multi-package program, err=%v len=%d", err, len(bin))
+	}
+}

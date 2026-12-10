@@ -36,12 +36,13 @@ type PackageDtsInput struct {
 
 // CompileRequest is the UTF-8 JSON payload for TSFGIPC1 OpCompileHirBin (1) and OpCompileHirJson (2).
 type CompileRequest struct {
-	ProjectRoot string             `json:"projectRoot,omitempty"`
-	RootFile    string             `json:"rootFile"`
-	Target      string             `json:"target,omitempty"`
-	Overlays    []OverlayInput     `json:"overlays,omitempty"`
-	PackageDts  []PackageDtsInput  `json:"packageDts,omitempty"`
-	Files       []schema.InputFile `json:"files,omitempty"`
+	ProjectRoot    string             `json:"projectRoot,omitempty"`
+	RootFile       string             `json:"rootFile"`
+	Target         string             `json:"target,omitempty"`
+	Overlays       []OverlayInput     `json:"overlays,omitempty"`
+	PackageDts     []PackageDtsInput  `json:"packageDts,omitempty"`
+	PackageSources []PackageDtsInput  `json:"packageSources,omitempty"`
+	Files          []schema.InputFile `json:"files,omitempty"`
 }
 
 // TimingsMs captures stage durations in milliseconds when FlagEmitTimings is set.
@@ -177,10 +178,21 @@ func (e *Engine) CompileUnified(ctx context.Context, req CompileRequest, flags u
 
 	if len(req.Files) > 0 && strings.TrimSpace(req.ProjectRoot) == "" && len(req.Overlays) == 0 {
 		// Direct virtual-file mode (preserves compatibility with pure virtual inputs).
-		allFiles := make([]schema.InputFile, 0, len(req.Files)+len(req.PackageDts))
-		allFiles = append(allFiles, req.Files...)
-		for _, dts := range req.PackageDts {
-			allFiles = append(allFiles, schema.InputFile{Path: dts.Path, Content: dts.Content})
+		allFiles := make([]schema.InputFile, 0, len(req.Files)+len(req.PackageDts)+len(req.PackageSources))
+		seenPaths := make(map[string]bool, len(req.Files)+len(req.PackageDts)+len(req.PackageSources))
+		for _, f := range req.Files {
+			allFiles = append(allFiles, f)
+			seenPaths[f.Path] = true
+		}
+		for _, pkg := range [][]PackageDtsInput{req.PackageDts, req.PackageSources} {
+			for _, dts := range pkg {
+				dp := strings.TrimSpace(dts.Path)
+				if dp == "" || seenPaths[dp] {
+					continue
+				}
+				seenPaths[dp] = true
+				allFiles = append(allFiles, schema.InputFile{Path: dp, Content: dts.Content})
+			}
 		}
 		hirReq = schema.Request{
 			RootFile: req.RootFile,
@@ -340,7 +352,7 @@ func (e *Engine) discoverModuleGraph(req CompileRequest, strictCold bool) (schem
 		}
 		slashP := strings.ReplaceAll(ovPath, "\\", "/")
 		vpath := slashP
-		if !strings.HasPrefix(slashP, "/src/") && !strings.HasPrefix(slashP, "/__tpkg__/") {
+		if !strings.HasPrefix(slashP, "/src/") && !strings.HasPrefix(slashP, "/__tpkg__/") && !strings.HasPrefix(slashP, "/node_modules/") {
 			var absOv string
 			if filepath.IsAbs(ovPath) || prelude.IsWindowsDrivePath(slashP) {
 				absOv, _ = filepath.Abs(ovPath)
@@ -484,17 +496,21 @@ func (e *Engine) discoverModuleGraph(req CompileRequest, strictCold bool) (schem
 		return schema.Request{}, "", nil, nil, err
 	}
 
-	// Attach precompiled .tpkg .d.ts declaration files into the virtual program.
-	for _, dts := range req.PackageDts {
-		dp := strings.TrimSpace(dts.Path)
-		if dp == "" {
-			continue
+	// Attach precompiled .tpkg declaration headers and real .ts package modules into the virtual program.
+	seenPkg := make(map[string]bool, len(req.PackageDts)+len(req.PackageSources))
+	for _, pkgList := range [][]PackageDtsInput{req.PackageDts, req.PackageSources} {
+		for _, dts := range pkgList {
+			dp := strings.TrimSpace(dts.Path)
+			if dp == "" || seenPkg[dp] {
+				continue
+			}
+			seenPkg[dp] = true
+			hirFiles = append(hirFiles, schema.InputFile{
+				Path:    dp,
+				Content: dts.Content,
+			})
+			fileList = append(fileList, dp)
 		}
-		hirFiles = append(hirFiles, schema.InputFile{
-			Path:    dp,
-			Content: dts.Content,
-		})
-		fileList = append(fileList, dp)
 	}
 
 	rootVPath, _ := toVirtual(rootAbs)

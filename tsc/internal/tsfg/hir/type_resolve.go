@@ -184,7 +184,7 @@ func unwrapModuleBody(md *ast.ModuleDeclaration, nsPrefix string) ([]*ast.Node, 
 	sub := nsPrefix
 	cur := md
 	for cur != nil {
-		if cur.Name() != nil && cur.Name().Kind == ast.KindIdentifier {
+		if cur.Keyword != ast.KindGlobalKeyword && cur.Name() != nil && cur.Name().Kind == ast.KindIdentifier {
 			if sub != "" {
 				sub = sub + "." + cur.Name().Text()
 			} else {

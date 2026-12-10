@@ -18,6 +18,9 @@ func qualifiedDeclPrefix(decl *ast.Node) string {
 	var parts []string
 	for cur := decl.Parent; cur != nil; cur = cur.Parent {
 		if cur.Kind == ast.KindModuleDeclaration {
+			if ast.IsGlobalScopeAugmentation(cur) {
+				continue
+			}
 			if name := cur.AsModuleDeclaration().Name(); name != nil {
 				parts = append(parts, name.Text())
 			}
@@ -626,10 +629,12 @@ func (c *hirCompiler) monomorphizeFunctionWithSlot(sym *ast.Symbol, decl *ast.No
 			if pd.QuestionToken != nil || pd.Initializer != nil {
 				pt = types.AddUndefinedUnion(pt)
 			}
+			pName := paramNameAt(pd, i)
 			hf.Params = append(hf.Params, schema.Param{
-				Name:     paramNameAt(pd, i),
+				Name:     pName,
 				Type:     pt,
 				Optional: pd.QuestionToken != nil || pd.Initializer != nil,
+				NoEscape: hasNoEscapeParamMarker(sf, decl, p, pName),
 				Span:     schema.NodeSpan(sf, p),
 			})
 		}

@@ -4,8 +4,10 @@ package borrow
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
+	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/tsfg/prelude"
 	"github.com/microsoft/typescript-go/internal/tsfg/schema"
 	"github.com/microsoft/typescript-go/internal/tsfg/types"
@@ -196,6 +198,47 @@ func (c *Checker) checkScratchAndByteViewSafety(
 				checkFnSigScratchEscape(k, ctxDesc, sp, visiting)
 				checkFnSigScratchEscape(v, ctxDesc, sp, visiting)
 				return
+			}
+		}
+	}
+
+	// Check ambient `declare function` declarations in c.ambientFuncDecls (whether called or uncalled)
+	// so scratch-returning host imports and managed scratch span elements are always rejected.
+	type ambScratchEntry struct {
+		key  string
+		decl *ast.Node
+	}
+	var ambEntries []ambScratchEntry
+	for _, ambDecl := range c.ambientFuncDecls {
+		if ambDecl == nil {
+			continue
+		}
+		asf := ast.GetSourceFileOfNode(ambDecl)
+		if asf == nil || prelude.IsPath(asf.FileName()) {
+			continue
+		}
+		ambEntries = append(ambEntries, ambScratchEntry{
+			key:  fmt.Sprintf("%s:%d", asf.FileName(), ambDecl.Pos()),
+			decl: ambDecl,
+		})
+	}
+	sort.Slice(ambEntries, func(i, j int) bool { return ambEntries[i].key < ambEntries[j].key })
+	for _, ent := range ambEntries {
+		sigT, ambName, _ := c.host.AmbientFuncSignature(ent.decl)
+		asf := ast.GetSourceFileOfNode(ent.decl)
+		ambSp := schema.NodeSpan(asf, ent.decl)
+		if pTypes, rType, ok := types.ParseFnSigType(sigT); ok {
+			checkTypeManagedElem(rType, ambSp, map[string]bool{})
+			if hasScratchType(rType) {
+				emitScratchEscape(fmt.Sprintf("ambient function '%s' cannot return non-escaping scratch type '%s'", ambName, rType), ambSp)
+			}
+			checkFnSigScratchEscape(rType, fmt.Sprintf("return type of ambient function '%s'", ambName), ambSp, map[string]bool{})
+			for _, pt := range pTypes {
+				checkTypeManagedElem(pt, ambSp, map[string]bool{})
+				if c.isScratchInHeapContainer(pt, scratchTypeMemo) {
+					emitScratchEscape(fmt.Sprintf("ambient function '%s' cannot embed scratch type inside parameter container '%s'", ambName, pt), ambSp)
+				}
+				checkFnSigScratchEscape(pt, fmt.Sprintf("parameter of ambient function '%s'", ambName), ambSp, map[string]bool{})
 			}
 		}
 	}
@@ -971,16 +1014,36 @@ func (c *Checker) checkFunctionScratchEscapes(
 			if e.Kind == "call" {
 				sum := summaries[e.Target]
 				isExtern := strings.HasPrefix(e.Target, "extern:")
+				externReturnsScratch := isExtern && (hasScratchType(e.Type) || types.ByteViewTypeHasAny(e.Type))
 				for i, a := range e.Args {
-					if exprTaint(a, depth, exprArenas).isScratch && (isExtern || (sum != nil && sum.storesParam[i])) {
+					if !exprTaint(a, depth, exprArenas).isScratch {
+						continue
+					}
+					if isExtern {
+						if externReturnsScratch || !isDirectScratchSpanArgType(a.Type) {
+							emitEscape(fmt.Sprintf("cannot pass scratch value to escaping/extern callee '%s'", e.Target), a.Span)
+						}
+					} else if sum != nil && sum.storesParam[i] {
 						emitEscape(fmt.Sprintf("cannot pass scratch value to escaping/extern callee '%s'", e.Target), a.Span)
 					}
 				}
 			} else if e.Kind == "call_indirect" || e.Kind == "opt_call" {
-				for _, a := range e.Args {
-					if exprTaint(a, depth, exprArenas).isScratch {
-						emitEscape("cannot pass scratch value to indirect callee whose non-escape is not proven", a.Span)
+				retEscapes := hasScratchType(e.Type) || types.ByteViewTypeHasAny(e.Type)
+				isNoEscapeCb := !retEscapes && isNoEscapeParamReceiver(hf, lex, e.Receiver)
+				var directClosureSum *fnBorrowSummary
+				if !retEscapes && e.Receiver != nil && e.Receiver.Kind == "closure" {
+					directClosureSum = summaries[e.Receiver.Target]
+				}
+				for i, a := range e.Args {
+					if !exprTaint(a, depth, exprArenas).isScratch {
+						continue
 					}
+					if isDirectScratchSpanArgType(a.Type) {
+						if isNoEscapeCb || (directClosureSum != nil && !directClosureSum.storesParam[i]) {
+							continue
+						}
+					}
+					emitEscape("cannot pass scratch value to indirect callee whose non-escape is not proven", a.Span)
 				}
 			} else {
 				targets, hasUnk := c.resolveCallTargets(e)
@@ -1077,6 +1140,50 @@ func (c *Checker) checkFunctionScratchEscapes(
 		}
 	}
 	checkStmts(hf.Body, 0)
+}
+
+func isDirectScratchSpanArgType(ty string) bool {
+	if ty == "" {
+		return false
+	}
+	hasSpan := false
+	for _, arm := range types.SplitUnionTopLevel(ty) {
+		if arm == "null" || arm == "undefined" {
+			continue
+		}
+		if _, _, ok := types.IsDirectScratchSpanType(arm); ok {
+			hasSpan = true
+			continue
+		}
+		return false
+	}
+	return hasSpan
+}
+
+func isNoEscapeParamReceiver(hf *schema.Function, lex *hirLexicalMap, recv *schema.Expr) bool {
+	if hf == nil || recv == nil {
+		return false
+	}
+	cur := recv
+	for cur != nil && cur.Kind == "non_null" {
+		cur = cur.Left
+	}
+	if cur == nil {
+		return false
+	}
+	if cur.Kind != "local" && !(cur.Kind == "env_var" && cur.EnvDepth == 0) {
+		return false
+	}
+	key := lex.varKeyOfExpr(cur)
+	if key == "" {
+		return false
+	}
+	for _, p := range hf.Params {
+		if p.NoEscape && p.Name == key {
+			return true
+		}
+	}
+	return false
 }
 
 func copyStringIntMap(src map[string]int) map[string]int {

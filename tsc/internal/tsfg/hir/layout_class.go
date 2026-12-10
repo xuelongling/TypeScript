@@ -1090,10 +1090,12 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 				if pd.QuestionToken != nil || pd.Initializer != nil {
 					pt = types.AddUndefinedUnion(pt)
 				}
+				pName := paramNameAt(pd, i)
 				hf.Params = append(hf.Params, schema.Param{
-					Name:     paramNameAt(pd, i),
+					Name:     pName,
 					Type:     pt,
 					Optional: pd.QuestionToken != nil || pd.Initializer != nil,
+					NoEscape: hasNoEscapeParamMarker(sf, member, p, pName),
 					Span:     schema.NodeSpan(sf, p),
 				})
 			}
@@ -1321,10 +1323,12 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 				if pd.QuestionToken != nil || pd.Initializer != nil {
 					pt = types.AddUndefinedUnion(pt)
 				}
+				pName := paramNameAt(pd, i)
 				hf.Params = append(hf.Params, schema.Param{
-					Name:     paramNameAt(pd, i),
+					Name:     pName,
 					Type:     pt,
 					Optional: pd.QuestionToken != nil || pd.Initializer != nil,
+					NoEscape: hasNoEscapeParamMarker(sf, member, p, pName),
 					Span:     schema.NodeSpan(sf, p),
 				})
 			}

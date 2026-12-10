@@ -556,6 +556,28 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *schema.Program {
 	staticSchemaKey := strings.Join(schemaParts, ";")
 	staticSchemaHash := sha256Prefixed("tsfg.static-schema.v2\x00", staticSchemaKey)
 
+	rootExports := map[string]string{}
+	rootMod := c.moduleByPth[rootPath]
+	if rootMod == nil && prelude.IsWindowsDrivePath(rootPath) {
+		for k, m := range c.moduleByPth {
+			if strings.EqualFold(k, rootPath) {
+				rootMod = m
+				break
+			}
+		}
+	}
+	if rootMod != nil {
+		for k, v := range rootMod.Exports {
+			rootExports[k] = v
+			if hf := c.fnByID[v]; hf != nil {
+				hf.Exported = true
+			}
+			if g := c.globalByID[v]; g != nil {
+				g.Exported = true
+			}
+		}
+	}
+
 	// 5. ABI Hash covering target + exported/ABI function signatures & ABI type layouts
 	var abiParts []string
 	abiParts = append(abiParts, "target:"+c.target)
@@ -571,22 +593,6 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *schema.Program {
 	}
 	sort.Strings(abiParts)
 	abiHash := sha256Prefixed("tsfg.abi.v1\x00", strings.Join(abiParts, ";"))
-
-	rootExports := map[string]string{}
-	rootMod := c.moduleByPth[rootPath]
-	if rootMod == nil && prelude.IsWindowsDrivePath(rootPath) {
-		for k, m := range c.moduleByPth {
-			if strings.EqualFold(k, rootPath) {
-				rootMod = m
-				break
-			}
-		}
-	}
-	if rootMod != nil {
-		for k, v := range rootMod.Exports {
-			rootExports[k] = v
-		}
-	}
 
 	modulesOut := make([]schema.Module, len(c.modules))
 	for i, m := range c.modules {

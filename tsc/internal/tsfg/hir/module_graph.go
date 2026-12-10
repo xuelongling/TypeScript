@@ -11,6 +11,14 @@ import (
 	"github.com/microsoft/typescript-go/internal/tsfg/schema"
 )
 
+func isPackageDepModulePath(p string) bool {
+	lower := strings.ToLower(strings.ReplaceAll(p, "\\", "/"))
+	return strings.HasPrefix(lower, "/node_modules/") ||
+		strings.Contains(lower, ":/node_modules/") ||
+		strings.HasPrefix(lower, "/__tpkg__/") ||
+		strings.Contains(lower, ":/__tpkg__/")
+}
+
 func (c *hirCompiler) indexAmbientStatements(stmts []*ast.Node, nsPrefix string) {
 	qual := func(name string) string {
 		if nsPrefix != "" {
@@ -637,7 +645,7 @@ func (c *hirCompiler) indexStatements(sf *ast.SourceFile, stmts []*ast.Node, nsP
 				Name:       name,
 				Kind:       kind,
 				ModulePath: sf.FileName(),
-				Exported:   hasExportModifier(stmt) && nsPrefix == "",
+				Exported:   hasExportModifier(stmt) && nsPrefix == "" && !isPackageDepModulePath(sf.FileName()),
 				IsAbi:      hasDecorator(decs, "abi"),
 				Markers:    extractFunctionMarkers(decs),
 				Span:       schema.NodeSpan(sf, stmt),
@@ -662,7 +670,7 @@ func (c *hirCompiler) indexStatements(sf *ast.SourceFile, stmts []*ast.Node, nsP
 					ModulePath: sf.FileName(),
 					SlotIndex:  len(c.globals),
 					Mutable:    false,
-					Exported:   true,
+					Exported:   !isPackageDepModulePath(sf.FileName()),
 					Span:       schema.NodeSpan(sf, stmt),
 				}
 				if eaSym := c.resolveSymbol(stmt.Symbol()); eaSym != nil {
@@ -679,7 +687,7 @@ func (c *hirCompiler) indexStatements(sf *ast.SourceFile, stmts []*ast.Node, nsP
 				continue
 			}
 			vs := stmt.AsVariableStatement()
-			isExport := hasExportModifier(stmt) && nsPrefix == ""
+			isExport := hasExportModifier(stmt) && nsPrefix == "" && !isPackageDepModulePath(sf.FileName())
 			isMut := vs.DeclarationList.Flags&ast.NodeFlagsConst == 0
 			var registerGlobalPat func(pat *ast.Node, declNode *ast.Node)
 			registerGlobalPat = func(pat *ast.Node, declNode *ast.Node) {

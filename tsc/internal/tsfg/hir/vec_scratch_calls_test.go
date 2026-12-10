@@ -683,3 +683,174 @@ export function bad(v: Vec2f): Vec2f | null {
 		})
 	}
 }
+
+func TestScratchSpanExternHostAndNoEscapeCallbacks(t *testing.T) {
+	t.Parallel()
+	okSrc := `
+declare function host_flush(buf: ReadScratchSpan<u8>, len: u32): u32;
+declare function host_fill(buf: ScratchSpan<u8>, len: u32): void;
+
+function flushViaHelper(buf: ReadScratchSpan<u8>): u32 {
+  return host_flush(buf, buf.length);
+}
+
+function withNoEscapeLeading(/* @no_escape */ cb: (buf: ReadScratchSpan<u8>) => u32): u32 {
+  return withScratch((arena) => {
+    const s = arena.allocSpan<u8>(8 as u32);
+    s[0] = 7 as u8;
+    return cb(s);
+  });
+}
+
+function withNoEscapeTypeTrivia(cb: /* @no_escape */ (buf: ReadScratchSpan<u8>) => u32): u32 {
+  return withScratch((arena) => {
+    const s = arena.allocSpan<u8>(8 as u32);
+    s[0] = 9 as u8;
+    return cb(s);
+  });
+}
+
+/** @no_escape cb */
+function withNoEscapeJsDoc(cb: (buf: ReadScratchSpan<u8>) => u32): u32 {
+  return withScratch((arena) => {
+    const s = arena.allocSpan<u8>(8 as u32);
+    s[0] = 11 as u8;
+    return cb(s);
+  });
+}
+
+@no_alloc
+@no_gc
+export function runAll(): u32 {
+  return withScratch((arena) => {
+    const s = arena.allocSpan<u8>(16 as u32);
+    host_fill(s, 16 as u32);
+    const rs: ReadScratchSpan<u8> = s;
+    const n1 = host_flush(s, 16 as u32);
+    const n2 = host_flush(rs, 16 as u32);
+    const n3 = flushViaHelper(s);
+    return n1 + n2 + n3;
+  });
+}
+
+export function runCallbacks(): u32 {
+  const b = withNoEscapeLeading((buf: ReadScratchSpan<u8>): u32 => buf.length);
+  const c = withNoEscapeTypeTrivia((buf: ReadScratchSpan<u8>): u32 => buf.length);
+  const d = withNoEscapeJsDoc((buf: ReadScratchSpan<u8>): u32 => buf.length);
+  return b + c + d;
+}
+`
+	resp := compileTestFiles(t, "/main.ts", map[string]string{"/main.ts": okSrc})
+	if resp.Status != "ok" || resp.Program == nil {
+		t.Fatalf("expected valid extern host and @no_escape scratch calls to compile cleanly, got %+v", resp.Diagnostics)
+	}
+	var sawFlush, sawFill bool
+	runFn := findCompiledFn(resp.Program, "runAll")
+	if runFn == nil {
+		t.Fatalf("missing runAll function in HIR")
+	}
+	schema.WalkStmts(runFn.Body, nil, func(e *schema.Expr) {
+		if e.Kind == "call" && e.Target == "extern:/main.ts:host_flush" && e.Name == "host_flush" {
+			sawFlush = true
+		}
+		if e.Kind == "call" && e.Target == "extern:/main.ts:host_fill" && e.Name == "host_fill" {
+			sawFill = true
+		}
+	})
+	if !sawFlush || !sawFill {
+		t.Fatalf("expected extern:/main.ts:host_flush and host_fill calls in HIR, got sawFlush=%v sawFill=%v", sawFlush, sawFill)
+	}
+
+	negCases := []struct {
+		name     string
+		src      string
+		wantCode string
+	}{
+		{
+			name: "extern_returning_scratch_span",
+			src: `declare function bad_host(buf: ReadScratchSpan<u8>): ReadScratchSpan<u8>;
+export function f(): u32 {
+  return withScratch((arena) => {
+    const s = arena.allocSpan<u8>(4 as u32);
+    const out = bad_host(s);
+    return out.length;
+  });
+}`,
+			wantCode: "r03-scratch-escape",
+		},
+		{
+			name: "extern_uncalled_returning_scratch_span",
+			src: `declare function bad_host_uncalled(): ScratchSpan<u8>;
+export function f(): u32 { return 1 as u32; }`,
+			wantCode: "r03-scratch-escape",
+		},
+		{
+			name: "extern_passing_scratch_arena",
+			src: `declare function bad_arena(a: ScratchArena): void;
+export function f(): void {
+  withScratch((arena) => {
+    bad_arena(arena);
+  });
+}`,
+			wantCode: "r03-scratch-escape",
+		},
+		{
+			name: "extern_passing_escaping_closure_capturing_scratch",
+			src: `declare function bad_cb(cb: () => u8): u8;
+export function f(): u8 {
+  return withScratch((arena) => {
+    const s = arena.allocSpan<u8>(4 as u32);
+    return bad_cb(() => s[0]);
+  });
+}`,
+			wantCode: "r03-scratch-escape",
+		},
+		{
+			name: "extern_passing_scratch_byte_reader",
+			src: `declare function bad_reader(r: ByteReader): u8;
+export function f(): u8 {
+  return withScratch((arena) => {
+    const s = arena.allocSpan<u8>(4 as u32);
+    const r = byteReader(s);
+    return bad_reader(r);
+  });
+}`,
+			wantCode: "r03-scratch-escape",
+		},
+		{
+			name: "unmarked_indirect_callback_rejected",
+			src: `export function f(cb: (buf: ReadScratchSpan<u8>) => u32): u32 {
+  return withScratch((arena) => {
+    const s = arena.allocSpan<u8>(4 as u32);
+    return cb(s);
+  });
+}`,
+			wantCode: "r03-scratch-escape",
+		},
+		{
+			name: "no_escape_callback_body_still_cannot_escape_span",
+			src: `class Box { leaked: ReadScratchSpan<u8> | undefined = undefined; }
+function run(/* @no_escape */ cb: (buf: ReadScratchSpan<u8>) => u32): u32 {
+  return withScratch((arena) => {
+    const s = arena.allocSpan<u8>(4 as u32);
+    return cb(s);
+  });
+}
+export function f(box: Box): u32 {
+  return run((buf: ReadScratchSpan<u8>): u32 => {
+    box.leaked = buf;
+    return 0 as u32;
+  });
+}`,
+			wantCode: "r03-scratch-escape",
+		},
+	}
+	for _, tc := range negCases {
+		t.Run(tc.name, func(t *testing.T) {
+			negResp := compileTestFiles(t, "/main.ts", map[string]string{"/main.ts": tc.src})
+			if !hasDiagCode(negResp.Diagnostics, tc.wantCode) {
+				t.Fatalf("case %s: expected diagnostic %q, got %+v", tc.name, tc.wantCode, negResp.Diagnostics)
+			}
+		})
+	}
+}

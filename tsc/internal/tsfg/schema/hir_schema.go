@@ -91,6 +91,7 @@ type Param struct {
 	Name       string `json:"name"`
 	Type       string `json:"type"`
 	Optional   bool   `json:"optional,omitempty"`
+	NoEscape   bool   `json:"noEscape,omitempty"`
 	Captured   bool   `json:"captured,omitempty"`
 	EnvSlot    int    `json:"envSlot,omitempty"`
 	DefaultVal *Expr  `json:"defaultVal,omitempty"`
