@@ -19,6 +19,7 @@ import (
 	"github.com/microsoft/typescript-go/internal/core"
 	"github.com/microsoft/typescript-go/internal/json"
 	"github.com/microsoft/typescript-go/internal/tsfg/borrow"
+	"github.com/microsoft/typescript-go/internal/tsfg/cache"
 	"github.com/microsoft/typescript-go/internal/tsfg/compat"
 	"github.com/microsoft/typescript-go/internal/tsfg/prelude"
 	"github.com/microsoft/typescript-go/internal/tsfg/schema"
@@ -454,7 +455,25 @@ func isInvalidNormalizedVfsPath(p string) bool {
 	return false
 }
 
+func parsePrefixedSHA256(s string) ([32]byte, bool) {
+	s = strings.TrimPrefix(strings.TrimSpace(s), "sha256:")
+	if len(s) != 64 {
+		return [32]byte{}, false
+	}
+	decoded, err := hex.DecodeString(s)
+	if err != nil || len(decoded) != 32 {
+		return [32]byte{}, false
+	}
+	var out [32]byte
+	copy(out[:], decoded)
+	return out, true
+}
+
 func buildTsfgProgram(req schema.Request) (*compiler.Program, map[string]*ast.SourceFile, []schema.Diagnostic) {
+	return buildTsfgProgramWithConfig(req, cache.DefaultWarmConfig())
+}
+
+func buildTsfgProgramWithConfig(req schema.Request, cfg cache.ProgramBuildConfig) (*compiler.Program, map[string]*ast.SourceFile, []schema.Diagnostic) {
 	var preDiags []schema.Diagnostic
 	winDrive := ""
 	if !isInvalidVirtualFilePath(req.RootFile) {
@@ -494,6 +513,8 @@ func buildTsfgProgram(req schema.Request) (*compiler.Program, map[string]*ast.So
 		vfsPath string
 		sk      string
 		content string
+		hash    [32]byte
+		hasHash bool
 	}
 	var candidates []validVfsEntry
 
@@ -594,12 +615,19 @@ func buildTsfgProgram(req schema.Request) (*compiler.Program, map[string]*ast.So
 			continue
 		}
 		seen[sk] = true
+		stripped := stripUtf8Bom(f.Content)
+		parsedHash, hasHash := parsePrefixedSHA256(f.SHA256)
+		if hasHash && stripped != f.Content {
+			hasHash = false
+		}
 		candidates = append(candidates, validVfsEntry{
 			rawPath: f.Path,
 			np:      np,
 			vfsPath: vfsPath,
 			sk:      sk,
-			content: stripUtf8Bom(f.Content),
+			content: stripped,
+			hash:    parsedHash,
+			hasHash: hasHash,
 		})
 	}
 
@@ -639,12 +667,33 @@ func buildTsfgProgram(req schema.Request) (*compiler.Program, map[string]*ast.So
 	slices.Sort(fileNames)
 
 	// Windows drive paths use case-insensitive VFS matching (e.g. `E:/Work/App/lib.ts` vs `e:/work/app/lib.ts`).
-	fs := vfstest.FromMap(contents, winDrive == "")
 	forceConsistentCasing := core.TSTrue
 	if winDrive != "" {
 		forceConsistentCasing = core.TSFalse
 	}
-	prog := compiler.NewProgram(compiler.ProgramOptions{
+	var host compiler.CompilerHost
+	if cfg.UsePreludeCache || cfg.ParseCache != nil {
+		ofs := cache.NewOverlayFS(cache.OverlayFSOptions{
+			UseCaseSensitiveFileNames: winDrive == "",
+			StripBOM:                  false,
+		})
+		ofs.SetOverlayWithHash(preludePath, prelude.Dts, cache.PreludeVersionHash(), 0)
+		for _, ent := range candidates {
+			if ancestorDirs[ent.sk] {
+				continue
+			}
+			if ent.hasHash {
+				ofs.SetOverlayWithHash(ent.vfsPath, ent.content, ent.hash, 0)
+			} else {
+				ofs.SetOverlay(ent.vfsPath, ent.content, 0)
+			}
+		}
+		host = cache.NewCachingCompilerHost(hostRoot, ofs, cfg.ParseCache, cfg.UsePreludeCache, core.ScriptTargetESNext)
+	} else {
+		fs := vfstest.FromMap(contents, winDrive == "")
+		host = compiler.NewCompilerHost(hostRoot, fs, hostRoot, nil, nil)
+	}
+	progOpts := compiler.ProgramOptions{
 		OwnedSystemDeclarationPath: preludePath,
 		Config: &tsoptions.ParsedCommandLine{
 			ParsedConfig: &core.ParsedOptions{
@@ -663,9 +712,15 @@ func buildTsfgProgram(req schema.Request) (*compiler.Program, map[string]*ast.So
 				},
 			},
 		},
-		Host:           compiler.NewCompilerHost(hostRoot, fs, hostRoot, nil, nil),
+		Host:           host,
 		SingleThreaded: core.TSTrue,
-	})
+	}
+	userFileCount := len(fileNames) - 1
+	if userFileCount < 0 {
+		userFileCount = 0
+	}
+	cache.ConfigureProgramOptions(&progOpts, cfg, userFileCount)
+	prog := compiler.NewProgram(progOpts)
 
 	fileMap := map[string]*ast.SourceFile{}
 	for _, sf := range prog.GetSourceFiles() {
@@ -720,6 +775,10 @@ func isUnsupportedTargetTriple(target string) bool {
 }
 
 func compileTsfgHirV1(ctx context.Context, req schema.Request) schema.Response {
+	return compileTsfgHirV1WithConfig(ctx, req, cache.DefaultWarmConfig())
+}
+
+func compileTsfgHirV1WithConfig(ctx context.Context, req schema.Request, cfg cache.ProgramBuildConfig) schema.Response {
 	if isUnsupportedTargetTriple(req.Target) {
 		return schema.Response{
 			Status: "error",
@@ -739,7 +798,7 @@ func compileTsfgHirV1(ctx context.Context, req schema.Request) schema.Response {
 		}
 	}
 
-	prog, fileMap, preDiags := buildTsfgProgram(req)
+	prog, fileMap, preDiags := buildTsfgProgramWithConfig(req, cfg)
 	if len(preDiags) > tsfgMaxDiagnostics {
 		preDiags = preDiags[:tsfgMaxDiagnostics]
 	}
@@ -889,9 +948,11 @@ func compileTsfgHirWithProgram(ctx context.Context, prog *compiler.Program, file
 		}
 	}
 
-	// 1. Run AST-based static-subset prohibition validation on ALL non-prelude files (including user .d.ts).
-	for _, sf := range orderedNonPrelude {
-		for _, d := range validateTsfgProhibitedAST(sf) {
+	// 1. Run AST-based static-subset prohibition validation on ALL non-prelude files (including user .d.ts),
+	// fanning out across bounded workers while merging diagnostics in exact orderedNonPrelude order.
+	prohibByFile := cache.CollectPerFileParallel(orderedNonPrelude, prog.SingleThreaded(), 0, validateTsfgProhibitedAST)
+	for _, ds := range prohibByFile {
+		for _, d := range ds {
 			c.appendDiag(d)
 		}
 	}
@@ -911,11 +972,15 @@ func compileTsfgHirWithProgram(ctx context.Context, prog *compiler.Program, file
 	}
 	rootSyntaxBroken := syntaxBrokenFiles[rootPath]
 	if !rootSyntaxBroken {
+		cleanFiles := make([]*ast.SourceFile, 0, len(orderedNonPrelude))
 		for _, sf := range orderedNonPrelude {
-			if syntaxBrokenFiles[sf.FileName()] {
-				continue
+			if !syntaxBrokenFiles[sf.FileName()] {
+				cleanFiles = append(cleanFiles, sf)
 			}
-			for _, d := range prog.GetSemanticDiagnostics(ctx, sf) {
+		}
+		semByFile := cache.CollectSemanticDiagnosticsParallel(ctx, prog, cleanFiles)
+		for idx, sf := range cleanFiles {
+			for _, d := range semByFile[idx] {
 				// Treat TS2589 (excessively deep type instantiation) and TS2590 (union too complex)
 				// as fatal to HIR lowering even in LSP mode so exponential type DAGs never hang diagnostics.
 				if d.Code() == 2589 || d.Code() == 2590 {

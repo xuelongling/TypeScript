@@ -10,6 +10,7 @@ import (
 	"github.com/microsoft/typescript-go/internal/checker"
 	"github.com/microsoft/typescript-go/internal/compiler"
 	"github.com/microsoft/typescript-go/internal/tsfg/borrow"
+	"github.com/microsoft/typescript-go/internal/tsfg/cache"
 	"github.com/microsoft/typescript-go/internal/tsfg/compat"
 	"github.com/microsoft/typescript-go/internal/tsfg/schema"
 )
@@ -36,9 +37,19 @@ func CompileV1(ctx context.Context, req schema.Request) schema.Response {
 	return compileTsfgHirV1(ctx, req)
 }
 
+// CompileV1WithConfig compiles a Request using an explicit cache/threading ProgramBuildConfig.
+func CompileV1WithConfig(ctx context.Context, req schema.Request, cfg cache.ProgramBuildConfig) schema.Response {
+	return compileTsfgHirV1WithConfig(ctx, req, cfg)
+}
+
 // BuildProgram constructs a TypeScript compiler.Program and normalized file map from a Request.
 func BuildProgram(req schema.Request) (*compiler.Program, map[string]*ast.SourceFile, []schema.Diagnostic) {
 	return buildTsfgProgram(req)
+}
+
+// BuildProgramWithConfig constructs a TypeScript compiler.Program using an explicit cache/threading config.
+func BuildProgramWithConfig(req schema.Request, cfg cache.ProgramBuildConfig) (*compiler.Program, map[string]*ast.SourceFile, []schema.Diagnostic) {
+	return buildTsfgProgramWithConfig(req, cfg)
 }
 
 // CompileWithProgram compiles an already-built TypeScript Program into a canonical HIR Response.
@@ -82,23 +93,23 @@ func ComputeStructLitKey(fields []schema.Field, methods []schema.MethodSlot, ope
 func LookupFileMap(fileMap map[string]*ast.SourceFile, path string) *ast.SourceFile {
 	return lookupFileMap(fileMap, path)
 }
-func NormalizeVirtualPath(p string) string              { return normalizeVirtualPath(p) }
-func SameVirtualPath(a, b string) bool                  { return sameVirtualPath(a, b) }
-func IsInvalidVirtualFilePath(p string) bool            { return isInvalidVirtualFilePath(p) }
+func NormalizeVirtualPath(p string) string   { return normalizeVirtualPath(p) }
+func SameVirtualPath(a, b string) bool       { return sameVirtualPath(a, b) }
+func IsInvalidVirtualFilePath(p string) bool { return isInvalidVirtualFilePath(p) }
 func ExtractOwnedDecorators(check *checker.Checker, node *ast.Node) ([]string, map[string]*ast.Node) {
 	return extractOwnedDecorators(check, node)
 }
-func HasDecorator(decs []string, name string) bool      { return hasDecorator(decs, name) }
+func HasDecorator(decs []string, name string) bool { return hasDecorator(decs, name) }
 func IsOwnedPreludeSymbol(check *checker.Checker, ident *ast.Node) bool {
 	return isOwnedPreludeSymbol(check, ident)
 }
-func IsDisallowedThisNode(n *ast.Node) bool             { return isDisallowedThisNode(n) }
+func IsDisallowedThisNode(n *ast.Node) bool { return isDisallowedThisNode(n) }
 func NodeCleanOfSyntaxDiags(sf *ast.SourceFile, n *ast.Node, synDiags []*ast.Diagnostic) bool {
 	return nodeCleanOfSyntaxDiags(sf, n, synDiags)
 }
-func ParamName(p *ast.ParameterDeclaration) string      { return paramName(p) }
-func QualifiedDeclPrefix(node *ast.Node) string         { return qualifiedDeclPrefix(node) }
-func RemoveUndefinedUnion(t string) string              { return removeUndefinedUnion(t) }
+func ParamName(p *ast.ParameterDeclaration) string { return paramName(p) }
+func QualifiedDeclPrefix(node *ast.Node) string    { return qualifiedDeclPrefix(node) }
+func RemoveUndefinedUnion(t string) string         { return removeUndefinedUnion(t) }
 func UnwrapModuleBody(md *ast.ModuleDeclaration, nsPrefix string) ([]*ast.Node, string) {
 	return unwrapModuleBody(md, nsPrefix)
 }
@@ -114,8 +125,8 @@ func (a *ReadonlyMutAnalysis) MethodMutatesOnBaseView(td *schema.TypeDecl, metho
 }
 
 // Exported Compiler methods & read-only accessors for internal/tsfg/lsp.
-func (c *Compiler) LowerAllDeclarations()                       { c.lowerAllDeclarations() }
-func (c *Compiler) PrescanAllCaptures()                         { c.prescanAllCaptures() }
+func (c *Compiler) LowerAllDeclarations() { c.lowerAllDeclarations() }
+func (c *Compiler) PrescanAllCaptures()   { c.prescanAllCaptures() }
 func (c *Compiler) BuildReadonlyMutationAnalysis() *ReadonlyMutAnalysis {
 	return c.buildReadonlyMutationAnalysis()
 }
@@ -197,8 +208,8 @@ func (c *Compiler) Globals() []*schema.Global     { return c.globals }
 func (c *Compiler) AddError(code, ruleID, phase, msg string, file *ast.SourceFile, node *ast.Node) {
 	c.addError(code, ruleID, phase, msg, file, node)
 }
-func (c *Compiler) AppendDiag(d schema.Diagnostic)        { c.appendDiag(d) }
-func (c *Compiler) DiagCount() int                        { return c.diagCount() }
+func (c *Compiler) AppendDiag(d schema.Diagnostic)         { c.appendDiag(d) }
+func (c *Compiler) DiagCount() int                         { return c.diagCount() }
 func (c *Compiler) DiagBufferFullForFile(file string) bool { return c.diagBufferFullForFile(file) }
 func (c *Compiler) RunSpeculative(fn func()) (bool, []schema.Diagnostic) {
 	return c.runSpeculative(fn)

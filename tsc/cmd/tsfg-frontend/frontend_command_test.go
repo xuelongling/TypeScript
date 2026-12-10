@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/typescript-go/internal/json"
+	"github.com/microsoft/typescript-go/internal/tsfg/daemon"
 	"github.com/microsoft/typescript-go/internal/tsfg/modulegraph"
 	"github.com/microsoft/typescript-go/internal/tsfg/prelude"
 )
@@ -64,7 +65,7 @@ func TestFrontendCommandRejectsInvalidAndLegacyArgvBeforeIO(t *testing.T) {
 			cancel()
 			streams := &frontendCommandUnusedIO{}
 			err := runFrontendCommand(ctx, args, streams, streams)
-			if err == nil || err.Error() != "tsfg-frontend requires --tsfg-hir-v1, --tsfg-lsp-v1 [--serve], --tsfg-prelude-v1, or --tsfg-module-graph-v1" || streams.reads != 0 || streams.writes != 0 {
+			if err == nil || !strings.HasPrefix(err.Error(), "tsfg-frontend requires --tsfg-hir-v1, --tsfg-lsp-v1 [--serve], --tsfg-prelude-v1, --tsfg-module-graph-v1") || streams.reads != 0 || streams.writes != 0 {
 				t.Fatalf("argv must fail before context/input/output: err=%v streams=%+v", err, streams)
 			}
 		})
@@ -184,5 +185,29 @@ func TestFrontendCommandDispatchesTsfgModuleGraphV1(t *testing.T) {
 	}
 	if resp.Status != "ok" || resp.RootVirtualPath != "/src/main.ts" || len(resp.Files) != 1 {
 		t.Fatalf("unexpected module-graph response: %+v", resp)
+	}
+}
+
+func TestFrontendCommandDispatchesServeNative(t *testing.T) {
+	t.Parallel()
+	var input bytes.Buffer
+	if err := daemon.WriteFrame(&input, daemon.OpPing, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := daemon.WriteFrame(&input, daemon.OpShutdown, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	if err := runFrontendCommand(t.Context(), []string{"--serve-native"}, &input, &output); err != nil {
+		t.Fatal(err)
+	}
+	r := bytes.NewReader(output.Bytes())
+	f1, err := daemon.ReadFrame(r)
+	if err != nil || f1.Op != daemon.OpPing || f1.Flags != 0 {
+		t.Fatalf("unexpected ping frame: %+v err=%v", f1, err)
+	}
+	f2, err := daemon.ReadFrame(r)
+	if err != nil || f2.Op != daemon.OpShutdown || f2.Flags != 0 {
+		t.Fatalf("unexpected shutdown frame: %+v err=%v", f2, err)
 	}
 }
