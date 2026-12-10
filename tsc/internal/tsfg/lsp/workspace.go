@@ -153,9 +153,6 @@ func URIToVirtualPath(raw string) string {
 	if strings.HasPrefix(raw, "file://") {
 		if u, err := url.Parse(raw); err == nil {
 			p := u.Path
-			if decoded, uErr := url.PathUnescape(p); uErr == nil {
-				p = decoded
-			}
 			// Handle Windows file:///E:/a/b.ts -> E:/a/b.ts
 			if len(p) >= 4 && p[0] == '/' && ((p[1] >= 'A' && p[1] <= 'Z') || (p[1] >= 'a' && p[1] <= 'z')) && p[2] == ':' && p[3] == '/' {
 				p = strings.ToUpper(p[1:2]) + p[2:]
@@ -781,9 +778,10 @@ func (w *Workspace) AcquireProgram(uri string, includeIdentForRefs string) (*com
 		return nil, nil, nil, nil, nil, vpath
 	}
 	cfg := cache.ProgramBuildConfig{
-		ParseCache:      w.parseCache,
-		UsePreludeCache: true,
-		SingleThreaded:  false,
+		ParseCache:       w.parseCache,
+		UsePreludeCache:  true,
+		SingleThreaded:   false,
+		TrustInputSHA256: true,
 	}
 	prog, fileMap, preDiags := tsfghir.BuildProgramWithConfig(schema.Request{
 		RootFile: vpath,

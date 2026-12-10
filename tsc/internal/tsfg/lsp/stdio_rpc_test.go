@@ -505,3 +505,21 @@ func TestStdioLspLargeWorkspaceOver16MiBIncrementalLatency(t *testing.T) {
 		}
 	}
 }
+
+func TestURIToVirtualPathPreservesLiteralPercentEscapes(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		uri  string
+		want string
+	}{
+		{uri: "file:///src/a%2520b.ts", want: "/src/a%20b.ts"},
+		{uri: "file:///src/file%20name%2520.ts", want: "/src/file name%20.ts"},
+		{uri: "file:///c%3A/work/a%2520b.ts", want: "C:/work/a%20b.ts"},
+		{uri: "file:///E:/proj/100%25_ok.ts", want: "E:/proj/100%_ok.ts"},
+	}
+	for _, tc := range cases {
+		if got := lsp.URIToVirtualPath(tc.uri); got != tc.want {
+			t.Errorf("URIToVirtualPath(%q) = %q, want %q", tc.uri, got, tc.want)
+		}
+	}
+}

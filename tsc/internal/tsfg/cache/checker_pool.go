@@ -17,10 +17,11 @@ const MaxDefaultCheckers = 4
 
 // ProgramBuildConfig selects between warm cached multi-core compilation and cold single-threaded compilation.
 type ProgramBuildConfig struct {
-	ParseCache      *ParseCache
-	UsePreludeCache bool
-	SingleThreaded  bool
-	MaxCheckers     int // 0 = auto BoundedWorkerCount
+	ParseCache       *ParseCache
+	UsePreludeCache  bool
+	SingleThreaded   bool
+	MaxCheckers      int  // 0 = auto BoundedWorkerCount
+	TrustInputSHA256 bool // true ONLY when InputFile.SHA256 was computed internally by OverlayFS/Workspace
 }
 
 // DefaultWarmConfig returns the production warm-cached, bounded multi-core build configuration.

@@ -4,7 +4,9 @@ package daemon_test
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -17,7 +19,9 @@ import (
 
 	"github.com/microsoft/typescript-go/internal/json"
 	"github.com/microsoft/typescript-go/internal/tsfg/binhir"
+	"github.com/microsoft/typescript-go/internal/tsfg/cache"
 	"github.com/microsoft/typescript-go/internal/tsfg/daemon"
+	"github.com/microsoft/typescript-go/internal/tsfg/hir"
 	"github.com/microsoft/typescript-go/internal/tsfg/schema"
 )
 
@@ -340,6 +344,88 @@ func TestServeNativeCompileHirBinOp(t *testing.T) {
 	}
 	if len(f1.Payload) < binhir.HeaderBytes || string(f1.Payload[:8]) != binhir.Magic {
 		t.Fatalf("expected TSFGHIR2 magic in payload, got len=%d", len(f1.Payload))
+	}
+}
+
+func TestExternalUntrustedSHA256CannotPoisonParseCache(t *testing.T) {
+	t.Parallel()
+	const filePath = "/src/cache_poison_regression.ts"
+	srcA := "export function answer(): i32 { return 1; }\n"
+	srcB := "export function answer(): i32 { return 2 + 40; }\n"
+	sumA := sha256.Sum256([]byte(srcA))
+	staleSHA := "sha256:" + hex.EncodeToString(sumA[:])
+
+	// 1. hir.CompileWithConfig (DefaultWarmConfig vs ColdSingleThreadedConfig)
+	reqA := schema.Request{
+		RootFile: filePath,
+		Files:    []schema.InputFile{{Path: filePath, Content: srcA, SHA256: staleSHA}},
+	}
+	reqBStale := schema.Request{
+		RootFile: filePath,
+		Files:    []schema.InputFile{{Path: filePath, Content: srcB, SHA256: staleSHA}},
+	}
+	warmA := hir.CompileV1WithConfig(t.Context(), reqA, cache.DefaultWarmConfig())
+	if warmA.Status != "ok" {
+		t.Fatalf("warmA failed: %+v", warmA.Diagnostics)
+	}
+	warmB := hir.CompileV1WithConfig(t.Context(), reqBStale, cache.DefaultWarmConfig())
+	coldB := hir.CompileV1WithConfig(t.Context(), reqBStale, cache.ColdSingleThreadedConfig())
+	warmBJSON, err := json.Marshal(warmB, json.Deterministic(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	coldBJSON, err := json.Marshal(coldB, json.Deterministic(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(warmBJSON, coldBJSON) {
+		t.Fatalf("stale external SHA256 poisoned hir DefaultWarmConfig cache:\nwarm=%s\ncold=%s", string(warmBJSON), string(coldBJSON))
+	}
+
+	// 2. daemon.Engine.CompileUnified direct virtual-file mode (warm vs FlagStrictColdVerify)
+	eng := daemon.NewEngine()
+	uWarmA := eng.CompileUnified(t.Context(), daemon.CompileRequest{
+		RootFile: filePath,
+		Files:    []schema.InputFile{{Path: filePath, Content: srcA, SHA256: staleSHA}},
+	}, 0)
+	if uWarmA.Status != "ok" {
+		t.Fatalf("unified warmA failed: %+v", uWarmA.Diagnostics)
+	}
+	uWarmB := eng.CompileUnified(t.Context(), daemon.CompileRequest{
+		RootFile: filePath,
+		Files:    []schema.InputFile{{Path: filePath, Content: srcB, SHA256: staleSHA}},
+	}, 0)
+	uColdB := eng.CompileUnified(t.Context(), daemon.CompileRequest{
+		RootFile: filePath,
+		Files:    []schema.InputFile{{Path: filePath, Content: srcB, SHA256: staleSHA}},
+	}, daemon.FlagStrictColdVerify)
+	uWarmBJSON, err := json.Marshal(uWarmB, json.Deterministic(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	uColdBJSON, err := json.Marshal(uColdB, json.Deterministic(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(uWarmBJSON, uColdBJSON) {
+		t.Fatalf("stale external SHA256 poisoned CompileUnified direct-files cache:\nwarm=%s\ncold=%s", string(uWarmBJSON), string(uColdBJSON))
+	}
+
+	// 3. daemon.RunHirBinV2 one-shot binary path
+	rawReqB, err := json.Marshal(reqBStale, json.Deterministic(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var binOut bytes.Buffer
+	if err := daemon.RunHirBinV2(t.Context(), bytes.NewReader(rawReqB), &binOut); err != nil {
+		t.Fatalf("RunHirBinV2 failed: %v", err)
+	}
+	expectedBin, err := binhir.EncodeResponse(coldB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(binOut.Bytes(), expectedBin) {
+		t.Fatalf("RunHirBinV2 diverged from cold binary HIR under stale external SHA256 (got %d bytes, want %d bytes)", binOut.Len(), len(expectedBin))
 	}
 }
 

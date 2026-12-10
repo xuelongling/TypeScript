@@ -193,6 +193,7 @@ func (e *Engine) CompileUnified(ctx context.Context, req CompileRequest, flags u
 		}
 	} else {
 		hirReq, rootVPath, importOrder, fileList, intakeErr = e.discoverModuleGraph(req, strictCold)
+		buildCfg.TrustInputSHA256 = !strictCold
 	}
 	tIntake := time.Now()
 

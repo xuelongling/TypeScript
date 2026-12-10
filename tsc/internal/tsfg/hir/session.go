@@ -616,9 +616,13 @@ func buildTsfgProgramWithConfig(req schema.Request, cfg cache.ProgramBuildConfig
 		}
 		seen[sk] = true
 		stripped := stripUtf8Bom(f.Content)
-		parsedHash, hasHash := parsePrefixedSHA256(f.SHA256)
-		if hasHash && stripped != f.Content {
-			hasHash = false
+		var parsedHash [32]byte
+		var hasHash bool
+		if cfg.TrustInputSHA256 {
+			parsedHash, hasHash = parsePrefixedSHA256(f.SHA256)
+			if hasHash && stripped != f.Content {
+				hasHash = false
+			}
 		}
 		candidates = append(candidates, validVfsEntry{
 			rawPath: f.Path,
