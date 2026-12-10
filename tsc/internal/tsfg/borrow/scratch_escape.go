@@ -12,12 +12,12 @@ import (
 )
 
 // checkScratchAndByteViewSafety enforces:
-// 1. `r01-scratch-managed-elem`: ScratchSpan<T> / ReadScratchSpan<T> element type T must be a fixed-width scalar.
-// 2. `r03-scratch-escape`: ScratchArena, ScratchSpan<T>, ReadScratchSpan<T>, and scratch-backed ByteReader/ByteWriter
-//    cannot escape their enclosing `withScratch` scope or function via return, outer assignment, field/array/container store,
-//    type erasure, global store, throw, storing/extern call, or escaping closure capture.
-// 3. `r01-span-borrow-conflict`: active borrow conflict tracking for ByteReader/ByteWriter over
-//    ReadSpan<u8>, Span<u8>, ScratchSpan<u8>, and ReadScratchSpan<u8>.
+//  1. `r01-scratch-managed-elem`: ScratchSpan<T> / ReadScratchSpan<T> element type T must be a fixed-width scalar.
+//  2. `r03-scratch-escape`: ScratchArena, ScratchSpan<T>, ReadScratchSpan<T>, and scratch-backed ByteReader/ByteWriter
+//     cannot escape their enclosing `withScratch` scope or function via return, outer assignment, field/array/container store,
+//     type erasure, global store, throw, storing/extern call, or escaping closure capture.
+//  3. `r01-span-borrow-conflict`: active borrow conflict tracking for ByteReader/ByteWriter over
+//     ReadSpan<u8>, Span<u8>, ScratchSpan<u8>, and ReadScratchSpan<u8>.
 func (c *Checker) checkScratchAndByteViewSafety(
 	summaries map[string]*fnBorrowSummary,
 	transitiveCaptures map[string][]schema.Capture,
@@ -515,49 +515,55 @@ func (c *Checker) checkFunctionScratchEscapes(
 		}
 	}
 
+	var walkDeclStmt func(st *schema.Stmt, depth int)
 	var walkDeclDepth func(stmts []schema.Stmt, depth int)
 	walkDeclDepth = func(stmts []schema.Stmt, depth int) {
 		for i := range stmts {
-			st := &stmts[i]
-			switch st.Kind {
-			case "var":
-				k := lex.varKeyOfStmt(st)
-				declDepth[k] = depth
-				if hasScratchType(st.Type) {
-					varTaint[k] = mergeScratchTaint(varTaint[k], scratchTaint{isScratch: true, originDepth: depth})
-				}
-			case "scratch_scope":
-				nextDepth := depth + 1
-				if st.Name != "" {
-					k := lex.varKeyOfStmt(st)
-					if k == "" {
-						k = st.Name
-					}
-					declDepth[k] = nextDepth
-					varTaint[k] = scratchTaint{isScratch: true, originDepth: nextDepth}
-				}
-				walkDeclDepth(st.Body, nextDepth)
-			case "block", "labeled":
-				walkDeclDepth(st.Body, depth)
-			case "if":
-				walkDeclDepth(st.Then, depth)
-				walkDeclDepth(st.Else, depth)
-			case "while", "do_while", "for_of", "ecs_for_query":
-				walkDeclDepth(st.Body, depth)
-			case "for":
-				if st.Init != nil {
-					walkDeclDepth([]schema.Stmt{*st.Init}, depth)
-				}
-				walkDeclDepth(st.Body, depth)
-			case "switch":
-				for ci := range st.Cases {
-					walkDeclDepth(st.Cases[ci].Body, depth)
-				}
-			case "try":
-				walkDeclDepth(st.Body, depth)
-				walkDeclDepth(st.CatchBody, depth)
-				walkDeclDepth(st.Finally, depth)
+			walkDeclStmt(&stmts[i], depth)
+		}
+	}
+	walkDeclStmt = func(st *schema.Stmt, depth int) {
+		if st == nil {
+			return
+		}
+		switch st.Kind {
+		case "var":
+			k := lex.varKeyOfStmt(st)
+			declDepth[k] = depth
+			if hasScratchType(st.Type) {
+				varTaint[k] = mergeScratchTaint(varTaint[k], scratchTaint{isScratch: true, originDepth: depth})
 			}
+		case "scratch_scope":
+			nextDepth := depth + 1
+			if st.Name != "" {
+				k := lex.varKeyOfStmt(st)
+				if k == "" {
+					k = st.Name
+				}
+				declDepth[k] = nextDepth
+				varTaint[k] = scratchTaint{isScratch: true, originDepth: nextDepth}
+			}
+			walkDeclDepth(st.Body, nextDepth)
+		case "block", "labeled":
+			walkDeclDepth(st.Body, depth)
+		case "if":
+			walkDeclDepth(st.Then, depth)
+			walkDeclDepth(st.Else, depth)
+		case "while", "do_while", "for_of", "ecs_for_query":
+			walkDeclDepth(st.Body, depth)
+		case "for":
+			if st.Init != nil {
+				walkDeclStmt(st.Init, depth)
+			}
+			walkDeclDepth(st.Body, depth)
+		case "switch":
+			for ci := range st.Cases {
+				walkDeclDepth(st.Cases[ci].Body, depth)
+			}
+		case "try":
+			walkDeclDepth(st.Body, depth)
+			walkDeclDepth(st.CatchBody, depth)
+			walkDeclDepth(st.Finally, depth)
 		}
 	}
 	walkDeclDepth(hf.Body, 0)
@@ -719,55 +725,61 @@ func (c *Checker) checkFunctionScratchEscapes(
 				propExpr(p.Value, depth, exprArenas)
 			}
 		}
+		var propStmt func(st *schema.Stmt, depth int)
 		propStmts = func(stmts []schema.Stmt, depth int) {
 			for i := range stmts {
-				st := &stmts[i]
-				switch st.Kind {
-				case "var":
-					propExpr(st.Expr, depth, nil)
-					rt := exprTaint(st.Expr, depth, nil)
-					if rt.isScratch {
-						k := lex.varKeyOfStmt(st)
-						next := mergeScratchTaint(varTaint[k], rt)
-						if next != varTaint[k] {
-							varTaint[k] = next
-							changed = true
-						}
+				propStmt(&stmts[i], depth)
+			}
+		}
+		propStmt = func(st *schema.Stmt, depth int) {
+			if st == nil {
+				return
+			}
+			switch st.Kind {
+			case "var":
+				propExpr(st.Expr, depth, nil)
+				rt := exprTaint(st.Expr, depth, nil)
+				if rt.isScratch {
+					k := lex.varKeyOfStmt(st)
+					next := mergeScratchTaint(varTaint[k], rt)
+					if next != varTaint[k] {
+						varTaint[k] = next
+						changed = true
 					}
-				case "scratch_scope":
-					propStmts(st.Body, depth+1)
-				case "block", "labeled":
-					propStmts(st.Body, depth)
-				case "if":
-					propExpr(st.Cond, depth, nil)
-					propStmts(st.Then, depth)
-					propStmts(st.Else, depth)
-				case "while", "do_while":
-					propExpr(st.Cond, depth, nil)
-					propStmts(st.Body, depth)
-				case "for":
-					if st.Init != nil {
-						propStmts([]schema.Stmt{*st.Init}, depth)
-					}
-					propExpr(st.Cond, depth, nil)
-					propExpr(st.Update, depth, nil)
-					propStmts(st.Body, depth)
-				case "for_of", "ecs_for_query":
-					propExpr(st.Expr, depth, nil)
-					propStmts(st.Body, depth)
-				case "switch":
-					propExpr(st.Expr, depth, nil)
-					for ci := range st.Cases {
-						propExpr(st.Cases[ci].Test, depth, nil)
-						propStmts(st.Cases[ci].Body, depth)
-					}
-				case "try":
-					propStmts(st.Body, depth)
-					propStmts(st.CatchBody, depth)
-					propStmts(st.Finally, depth)
-				default:
-					propExpr(st.Expr, depth, nil)
 				}
+			case "scratch_scope":
+				propStmts(st.Body, depth+1)
+			case "block", "labeled":
+				propStmts(st.Body, depth)
+			case "if":
+				propExpr(st.Cond, depth, nil)
+				propStmts(st.Then, depth)
+				propStmts(st.Else, depth)
+			case "while", "do_while":
+				propExpr(st.Cond, depth, nil)
+				propStmts(st.Body, depth)
+			case "for":
+				if st.Init != nil {
+					propStmt(st.Init, depth)
+				}
+				propExpr(st.Cond, depth, nil)
+				propExpr(st.Update, depth, nil)
+				propStmts(st.Body, depth)
+			case "for_of", "ecs_for_query":
+				propExpr(st.Expr, depth, nil)
+				propStmts(st.Body, depth)
+			case "switch":
+				propExpr(st.Expr, depth, nil)
+				for ci := range st.Cases {
+					propExpr(st.Cases[ci].Test, depth, nil)
+					propStmts(st.Cases[ci].Body, depth)
+				}
+			case "try":
+				propStmts(st.Body, depth)
+				propStmts(st.CatchBody, depth)
+				propStmts(st.Finally, depth)
+			default:
+				propExpr(st.Expr, depth, nil)
 			}
 		}
 		propStmts(hf.Body, 0)
@@ -1005,57 +1017,63 @@ func (c *Checker) checkFunctionScratchEscapes(
 		}
 	}
 
+	var checkStmt func(st *schema.Stmt, depth int)
 	var checkStmts func(stmts []schema.Stmt, depth int)
 	checkStmts = func(stmts []schema.Stmt, depth int) {
 		for i := range stmts {
-			st := &stmts[i]
-			switch st.Kind {
-			case "return":
-				checkExpr(st.Expr, depth, nil)
-				if exprTaint(st.Expr, depth, nil).isScratch {
-					emitEscape(fmt.Sprintf("cannot return scratch arena, ScratchSpan, or scratch-backed view from '%s'", hf.Name), st.Span)
-				}
-			case "throw":
-				checkExpr(st.Expr, depth, nil)
-				if exprTaint(st.Expr, depth, nil).isScratch {
-					emitEscape("cannot throw scratch value", st.Span)
-				}
-			case "var":
-				checkExpr(st.Expr, depth, nil)
-			case "expr":
-				checkExpr(st.Expr, depth, nil)
-			case "scratch_scope":
-				checkStmts(st.Body, depth+1)
-			case "block", "labeled":
-				checkStmts(st.Body, depth)
-			case "if":
-				checkExpr(st.Cond, depth, nil)
-				checkStmts(st.Then, depth)
-				checkStmts(st.Else, depth)
-			case "while", "do_while":
-				checkExpr(st.Cond, depth, nil)
-				checkStmts(st.Body, depth)
-			case "for":
-				if st.Init != nil {
-					checkStmts([]schema.Stmt{*st.Init}, depth)
-				}
-				checkExpr(st.Cond, depth, nil)
-				checkExpr(st.Update, depth, nil)
-				checkStmts(st.Body, depth)
-			case "for_of", "ecs_for_query":
-				checkExpr(st.Expr, depth, nil)
-				checkStmts(st.Body, depth)
-			case "switch":
-				checkExpr(st.Expr, depth, nil)
-				for ci := range st.Cases {
-					checkExpr(st.Cases[ci].Test, depth, nil)
-					checkStmts(st.Cases[ci].Body, depth)
-				}
-			case "try":
-				checkStmts(st.Body, depth)
-				checkStmts(st.CatchBody, depth)
-				checkStmts(st.Finally, depth)
+			checkStmt(&stmts[i], depth)
+		}
+	}
+	checkStmt = func(st *schema.Stmt, depth int) {
+		if st == nil {
+			return
+		}
+		switch st.Kind {
+		case "return":
+			checkExpr(st.Expr, depth, nil)
+			if exprTaint(st.Expr, depth, nil).isScratch {
+				emitEscape(fmt.Sprintf("cannot return scratch arena, ScratchSpan, or scratch-backed view from '%s'", hf.Name), st.Span)
 			}
+		case "throw":
+			checkExpr(st.Expr, depth, nil)
+			if exprTaint(st.Expr, depth, nil).isScratch {
+				emitEscape("cannot throw scratch value", st.Span)
+			}
+		case "var":
+			checkExpr(st.Expr, depth, nil)
+		case "expr":
+			checkExpr(st.Expr, depth, nil)
+		case "scratch_scope":
+			checkStmts(st.Body, depth+1)
+		case "block", "labeled":
+			checkStmts(st.Body, depth)
+		case "if":
+			checkExpr(st.Cond, depth, nil)
+			checkStmts(st.Then, depth)
+			checkStmts(st.Else, depth)
+		case "while", "do_while":
+			checkExpr(st.Cond, depth, nil)
+			checkStmts(st.Body, depth)
+		case "for":
+			if st.Init != nil {
+				checkStmt(st.Init, depth)
+			}
+			checkExpr(st.Cond, depth, nil)
+			checkExpr(st.Update, depth, nil)
+			checkStmts(st.Body, depth)
+		case "for_of", "ecs_for_query":
+			checkExpr(st.Expr, depth, nil)
+			checkStmts(st.Body, depth)
+		case "switch":
+			checkExpr(st.Expr, depth, nil)
+			for ci := range st.Cases {
+				checkExpr(st.Cases[ci].Test, depth, nil)
+				checkStmts(st.Cases[ci].Body, depth)
+			}
+		case "try":
+			checkStmts(st.Body, depth)
+			checkStmts(st.CatchBody, depth)
+			checkStmts(st.Finally, depth)
 		}
 	}
 	checkStmts(hf.Body, 0)

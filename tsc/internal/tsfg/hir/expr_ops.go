@@ -87,12 +87,7 @@ func (c *hirCompiler) checkReadonlyPropertyWrite(recvType, prop string, recvNode
 		}
 		if guarded := c.readonlyGuardedMembers[arm]; guarded != nil && guarded[prop] {
 			baseName := arm
-			if _, ro, ok := compat.ResolveBuiltinField(arm, prop); ok && ro {
-			c.addError(code, rule, "types",
-				fmt.Sprintf("cannot assign to read-only property '%s' on '%s'", prop, arm), sf, diagNode)
-			return
-		}
-		if td := c.typeByID[arm]; td != nil {
+			if td := c.typeByID[arm]; td != nil {
 				baseName = td.Name
 			}
 			c.addError(code, rule, "types",

@@ -824,59 +824,59 @@ func (c *hirCompiler) extractEcsSystemMeta(sf *ast.SourceFile, stmt *ast.Node, h
 		if idx < len(hf.Params) {
 			pType = hf.Params[idx].Type
 		}
-			if queryInner, isQuery := types.ParseGenericArg(pType, "Query"); isQuery {
-				queryCount++
-				if queryCount > 1 {
-					c.addError("r10-kernel-illegal-effect", "r01-kernel", "types",
-						fmt.Sprintf("@system %s may declare at most one Query<...> parameter", hf.Name), sf, p)
-					continue
-				}
-				sys.QueryParam = paramName(pd)
-				elems := types.ParseTupleTypes(queryInner)
-				if len(elems) == 0 {
-					c.addError("r10-component-nonvalue", "r01-kernel", "types",
-						fmt.Sprintf("@system %s Query argument '%s' must be a tuple of Read<C>/Write<C> accesses", hf.Name, queryInner), sf, p)
-					continue
-				}
-				for ai, elem := range elems {
-					mode := ""
-					compType := ""
-					if ct, ok := types.ParseGenericArg(elem, "Read"); ok {
-						mode, compType = "read", ct
-					} else if ct, ok := types.ParseGenericArg(elem, "Write"); ok {
-						mode, compType = "write", ct
-					} else {
-						c.addError("r10-component-nonvalue", "r01-kernel", "types",
-							fmt.Sprintf("@system %s Query access '%s' must be Read<C> or Write<C>", hf.Name, elem), sf, p)
-						continue
-					}
-					compTD := c.typeByID[compType]
-					compKey := compType
-					canonicalName := compType
-					compID := ""
-					if compTD != nil {
-						compKey = compTD.ID
-						canonicalName = compTD.Name
-						compID = compTD.ID
-					}
-					if prevMode, dup := seenAccess[compKey]; dup && (prevMode == "write" || mode == "write") {
-						c.addError("r10-query-alias-conflict", "r01-kernel", "types",
-							fmt.Sprintf("@system %s aliases component '%s' with conflicting %s/%s access", hf.Name, canonicalName, prevMode, mode), sf, p)
-					}
-					seenAccess[compKey] = mode
-					if compTD == nil || (compTD.Kind != "component" && compTD.Kind != "value") {
-						c.addError("r10-component-nonvalue", "r01-kernel", "types",
-							fmt.Sprintf("@system %s Query component '%s' must be a @component or @value type", hf.Name, canonicalName), sf, p)
-					}
-					sys.Accesses = append(sys.Accesses, schema.EcsQueryParam{
-						ParamIndex:  ai,
-						Component:   canonicalName,
-						ComponentID: compID,
-						Access:      mode,
-					})
-				}
+		if queryInner, isQuery := types.ParseGenericArg(pType, "Query"); isQuery {
+			queryCount++
+			if queryCount > 1 {
+				c.addError("r10-kernel-illegal-effect", "r01-kernel", "types",
+					fmt.Sprintf("@system %s may declare at most one Query<...> parameter", hf.Name), sf, p)
 				continue
 			}
+			sys.QueryParam = paramName(pd)
+			elems := types.ParseTupleTypes(queryInner)
+			if len(elems) == 0 {
+				c.addError("r10-component-nonvalue", "r01-kernel", "types",
+					fmt.Sprintf("@system %s Query argument '%s' must be a tuple of Read<C>/Write<C> accesses", hf.Name, queryInner), sf, p)
+				continue
+			}
+			for ai, elem := range elems {
+				mode := ""
+				compType := ""
+				if ct, ok := types.ParseGenericArg(elem, "Read"); ok {
+					mode, compType = "read", ct
+				} else if ct, ok := types.ParseGenericArg(elem, "Write"); ok {
+					mode, compType = "write", ct
+				} else {
+					c.addError("r10-component-nonvalue", "r01-kernel", "types",
+						fmt.Sprintf("@system %s Query access '%s' must be Read<C> or Write<C>", hf.Name, elem), sf, p)
+					continue
+				}
+				compTD := c.typeByID[compType]
+				compKey := compType
+				canonicalName := compType
+				compID := ""
+				if compTD != nil {
+					compKey = compTD.ID
+					canonicalName = compTD.Name
+					compID = compTD.ID
+				}
+				if prevMode, dup := seenAccess[compKey]; dup && (prevMode == "write" || mode == "write") {
+					c.addError("r10-query-alias-conflict", "r01-kernel", "types",
+						fmt.Sprintf("@system %s aliases component '%s' with conflicting %s/%s access", hf.Name, canonicalName, prevMode, mode), sf, p)
+				}
+				seenAccess[compKey] = mode
+				if compTD == nil || (compTD.Kind != "component" && compTD.Kind != "value") {
+					c.addError("r10-component-nonvalue", "r01-kernel", "types",
+						fmt.Sprintf("@system %s Query component '%s' must be a @component or @value type", hf.Name, canonicalName), sf, p)
+				}
+				sys.Accesses = append(sys.Accesses, schema.EcsQueryParam{
+					ParamIndex:  ai,
+					Component:   canonicalName,
+					ComponentID: compID,
+					Access:      mode,
+				})
+			}
+			continue
+		}
 		if idx < len(hf.Params) {
 			if !c.isValuePlaneType(hf.Params[idx].Type) {
 				c.addError("r10-kernel-illegal-effect", "r01-kernel", "types",

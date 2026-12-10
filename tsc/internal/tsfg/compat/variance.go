@@ -724,8 +724,8 @@ func (c *Checker) collectInvariantlyFixedTypeParams(tn *ast.Node, curTPs map[str
 		for _, el := range tn.AsTupleTypeNode().Elements.Nodes {
 			c.collectInvariantlyFixedTypeParams(el, curTPs, fixed, true, depth+1)
 		}
-	// TypeOperator (`readonly T[]` / `readonly [T]` / `keyof T`), UnionType (`T | i8`), IntersectionType,
-	// ConditionalType, IndexedAccessType, MappedType, and FunctionType are NOT invariant and intentionally NOT propagated!
+		// TypeOperator (`readonly T[]` / `readonly [T]` / `keyof T`), UnionType (`T | i8`), IntersectionType,
+		// ConditionalType, IndexedAccessType, MappedType, and FunctionType are NOT invariant and intentionally NOT propagated!
 	}
 }
 
@@ -819,8 +819,8 @@ func (c *Checker) declTypeParamsInjectivelyUsed(decl *ast.Node, depth int) map[s
 			if ga.Type != nil {
 				c.collectInvariantlyFixedTypeParams(ga.Type, tpSet, used, false, depth+1)
 			}
-		// SetAccessor, MethodDeclaration, and MethodSignature are contravariant/covariant/bivariant in TS
-		// and NEVER establish invariant type-parameter equality for generic downcasts!
+			// SetAccessor, MethodDeclaration, and MethodSignature are contravariant/covariant/bivariant in TS
+			// and NEVER establish invariant type-parameter equality for generic downcasts!
 		}
 	}
 	for _, hcNode := range hcs {
@@ -1083,9 +1083,9 @@ func (c *Checker) allClassTypeParamsFixedByAncestor(subTD, ancTD *schema.TypeDec
 		return true
 	}
 	type heritageStep struct {
-		curTPs   map[string]bool
-		baseTPs  []string
-		extArgs  []*ast.Node
+		curTPs  map[string]bool
+		baseTPs []string
+		extArgs []*ast.Node
 	}
 	var steps []heritageStep
 	cur := subTD

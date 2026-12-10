@@ -550,166 +550,166 @@ func (c *Checker) CheckScalarCompatDepth(expected, actual string, sf *ast.Source
 						fmt.Sprintf("cannot strip Readonly<> member protection from '%s' into '%s'", td2.Name, td1.Name), sf, node)
 					return
 				}
-			for _, f1 := range td1.Fields {
-				f2Type, f2Idx := c.host.ResolveMemberField(td2.ID, f1.Name)
-				hasGetter := c.host.FindMethod(td2, f1.Name, "getter") != nil
-				hasF2 := f2Idx >= 0 || hasGetter || c.structLitOpenVal[td2.ID] != ""
-				fieldNode := c.objectLitPropNode(node, f1.Name, 0)
-				if hasF2 && f2Type != "" {
-					if !f1.Readonly {
-						if f2Idx >= 0 {
-							if td2.Fields[f2Idx].Readonly {
+				for _, f1 := range td1.Fields {
+					f2Type, f2Idx := c.host.ResolveMemberField(td2.ID, f1.Name)
+					hasGetter := c.host.FindMethod(td2, f1.Name, "getter") != nil
+					hasF2 := f2Idx >= 0 || hasGetter || c.structLitOpenVal[td2.ID] != ""
+					fieldNode := c.objectLitPropNode(node, f1.Name, 0)
+					if hasF2 && f2Type != "" {
+						if !f1.Readonly {
+							if f2Idx >= 0 {
+								if td2.Fields[f2Idx].Readonly {
+									c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
+										fmt.Sprintf("readonly field '%s.%s' cannot satisfy mutable property '%s.%s'", td2.Name, f1.Name, td1.Name, f1.Name), sf, node)
+								} else {
+									c.CheckMutableSlotInvariant(f1.Type, f2Type, sf, fieldNode, depth)
+								}
+							} else if hasGetter && c.host.FindMethod(td2, f1.Name, "setter") == nil {
 								c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
-									fmt.Sprintf("readonly field '%s.%s' cannot satisfy mutable property '%s.%s'", td2.Name, f1.Name, td1.Name, f1.Name), sf, node)
-							} else {
-								c.CheckMutableSlotInvariant(f1.Type, f2Type, sf, fieldNode, depth)
+									fmt.Sprintf("getter-only property '%s.%s' without a setter cannot satisfy mutable property '%s.%s'", td2.Name, f1.Name, td1.Name, f1.Name), sf, node)
+							} else if f2Type != "unknown" {
+								c.CheckScalarCompatDepth(f1.Type, f2Type, sf, fieldNode, depth+1)
 							}
-						} else if hasGetter && c.host.FindMethod(td2, f1.Name, "setter") == nil {
-							c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
-								fmt.Sprintf("getter-only property '%s.%s' without a setter cannot satisfy mutable property '%s.%s'", td2.Name, f1.Name, td1.Name, f1.Name), sf, node)
 						} else if f2Type != "unknown" {
 							c.CheckScalarCompatDepth(f1.Type, f2Type, sf, fieldNode, depth+1)
 						}
-					} else if f2Type != "unknown" {
-						c.CheckScalarCompatDepth(f1.Type, f2Type, sf, fieldNode, depth+1)
-					}
-				} else if !hasF2 {
-					if m2 := c.host.FindMethod(td2, f1.Name, "method"); m2 != nil {
-						c.host.AddError("r01-unsupported-method-tearoff", "r01-expressions", "types",
-							fmt.Sprintf("instance method '%s.%s' cannot satisfy function-typed property '%s.%s' without losing 'this'; declare an arrow-function property instead", td2.Name, m2.Name, td1.Name, f1.Name), sf, node)
-						continue
-					}
-					if !f1.Optional {
-						c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
-							fmt.Sprintf("type '%s' is missing required field '%s' of '%s'", td2.Name, f1.Name, td1.Name), sf, node)
-					} else if !c.isClosedFreshObjectNodeForMember(node, f1.Name, 0) && !c.isTypeSealedWithoutMember(td2, f1.Name) && types.RemoveNullishUnion(f1.Type) != "unknown" {
-						c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
-							fmt.Sprintf("cannot implicitly assign open/erased type '%s' missing optional field '%s' into '%s' (hidden runtime properties could reinterpret '%s')", td2.Name, f1.Name, td1.Name, f1.Type), sf, node)
-					}
-				}
-				if !f1.Readonly {
-					if setter := c.host.FindMethod(td2, f1.Name, "setter"); setter != nil {
-						sParam := ""
-						if sFn := c.fnByID[setter.FunctionID]; sFn != nil && len(sFn.Params) >= 2 {
-							sParam = sFn.Params[1].Type
-						} else if len(setter.ParamTypes) > 0 {
-							sParam = setter.ParamTypes[0]
-						}
-						if sParam != "" && sParam != "unknown" {
-							if c.IsUnsafeScalarDowncast(sParam, f1.Type, depth+1) {
-								c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
-									fmt.Sprintf("setter '%s' of '%s' expects '%s' and cannot accept '%s'", f1.Name, td2.Name, sParam, f1.Type), sf, node)
-							} else {
-								c.CheckScalarCompatDepth(sParam, f1.Type, sf, node, depth+1)
-							}
-						}
-					}
-				}
-			}
-			for _, m1 := range td1.Methods {
-				if m1.Kind == "static_method" || m1.Kind == "static_getter" || m1.Kind == "static_setter" {
-					continue
-				}
-				m2 := c.host.FindMethod(td2, m1.Name, m1.Kind)
-				if m2 == nil {
-					// Interface/class getter or setter satisfied by a concrete data field on td2!
-					if m1.Kind == "getter" {
-						r1 := m1.ReturnType
-						if fn1 := c.fnByID[m1.FunctionID]; fn1 != nil {
-							r1 = c.host.EnsureFunctionReturnType(fn1)
-						}
-						f2Type, f2Idx := c.host.ResolveMemberField(td2.ID, m1.Name)
-						if f2Idx >= 0 || c.structLitOpenVal[td2.ID] != "" {
-							if r1 != "" && f2Type != "" && f2Type != "unknown" {
-								c.CheckScalarCompatDepth(r1, f2Type, sf, node, depth+1)
-							}
-						} else {
-							c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
-								fmt.Sprintf("type '%s' is missing required getter/field '%s' of '%s'", td2.Name, m1.Name, td1.Name), sf, node)
-						}
-					} else if m1.Kind == "setter" {
-						p1 := ""
-						if fn1 := c.fnByID[m1.FunctionID]; fn1 != nil && len(fn1.Params) >= 2 {
-							p1 = fn1.Params[1].Type
-						} else if len(m1.ParamTypes) > 0 {
-							p1 = m1.ParamTypes[0]
-						}
-						f2Type, f2Idx := c.host.ResolveMemberField(td2.ID, m1.Name)
-						if f2Idx >= 0 && !td2.Fields[f2Idx].Readonly {
-							if p1 != "" && f2Type != "" && f2Type != "unknown" {
-								if c.IsUnsafeScalarDowncast(f2Type, p1, depth+1) {
-									c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
-										fmt.Sprintf("field '%s' of '%s' has type '%s' and cannot accept setter parameter '%s'", m1.Name, td2.Name, f2Type, p1), sf, node)
-								} else {
-									c.CheckScalarCompatDepth(f2Type, p1, sf, node, depth+1)
-								}
-							}
-						} else {
-							c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
-								fmt.Sprintf("type '%s' is missing required mutable setter/field '%s' of '%s'", td2.Name, m1.Name, td1.Name), sf, node)
-						}
-					} else if m1.Kind == "method" {
-						// Method satisfied by a function-typed property or closure-returning getter on td2 (`{ f: (x: i8) => ... }` or `get f(): (x: i8) => ...`)
-						if found, f2Type, _, _, arms, hasNonCallable, hasNullish, hasUnknown := c.ResolveCallableMemberField(td2, m1.Name); found {
-							if !m1.Optional && hasNullish {
-								c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
-									fmt.Sprintf("optional/nullable property '%s.%s' cannot satisfy required method '%s.%s'", td2.Name, m1.Name, td1.Name, m1.Name), sf, node)
-								continue
-							}
-							if hasUnknown {
-								c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
-									fmt.Sprintf("property '%s.%s' of type '%s' cannot satisfy method '%s.%s'", td2.Name, m1.Name, f2Type, td1.Name, m1.Name), sf, node)
-								continue
-							}
-							p1, r1 := c.host.ResolveMethodSlotSig(m1)
-							for _, arm := range arms {
-								c.CheckMethodSlotSigCompat(p1, r1, arm.Params, arm.Ret, td1.Name+"."+m1.Name, td2.Name+"."+m1.Name, sf, node, depth)
-							}
-							if hasNonCallable {
-								c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
-									fmt.Sprintf("property '%s.%s' type '%s' contains a non-callable arm and cannot satisfy method '%s.%s'", td2.Name, m1.Name, f2Type, td1.Name, m1.Name), sf, node)
-							}
+					} else if !hasF2 {
+						if m2 := c.host.FindMethod(td2, f1.Name, "method"); m2 != nil {
+							c.host.AddError("r01-unsupported-method-tearoff", "r01-expressions", "types",
+								fmt.Sprintf("instance method '%s.%s' cannot satisfy function-typed property '%s.%s' without losing 'this'; declare an arrow-function property instead", td2.Name, m2.Name, td1.Name, f1.Name), sf, node)
 							continue
 						}
-						if !m1.Optional && !c.hasDeclMember(td2, m1.Name) {
+						if !f1.Optional {
 							c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
-								fmt.Sprintf("type '%s' is missing required method '%s' of '%s'", td2.Name, m1.Name, td1.Name), sf, node)
-						} else if m1.Optional && !c.isClosedFreshObjectNodeForMember(node, m1.Name, 0) && !c.isTypeSealedWithoutMember(td2, m1.Name) && !c.hasDeclMember(td2, m1.Name) {
+								fmt.Sprintf("type '%s' is missing required field '%s' of '%s'", td2.Name, f1.Name, td1.Name), sf, node)
+						} else if !c.isClosedFreshObjectNodeForMember(node, f1.Name, 0) && !c.isTypeSealedWithoutMember(td2, f1.Name) && types.RemoveNullishUnion(f1.Type) != "unknown" {
 							c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
-								fmt.Sprintf("cannot implicitly assign open/erased type '%s' missing optional method '%s' into '%s'", td2.Name, m1.Name, td1.Name), sf, node)
+								fmt.Sprintf("cannot implicitly assign open/erased type '%s' missing optional field '%s' into '%s' (hidden runtime properties could reinterpret '%s')", td2.Name, f1.Name, td1.Name, f1.Type), sf, node)
 						}
-					} else if m1.Kind == "call_sig" {
+					}
+					if !f1.Readonly {
+						if setter := c.host.FindMethod(td2, f1.Name, "setter"); setter != nil {
+							sParam := ""
+							if sFn := c.fnByID[setter.FunctionID]; sFn != nil && len(sFn.Params) >= 2 {
+								sParam = sFn.Params[1].Type
+							} else if len(setter.ParamTypes) > 0 {
+								sParam = setter.ParamTypes[0]
+							}
+							if sParam != "" && sParam != "unknown" {
+								if c.IsUnsafeScalarDowncast(sParam, f1.Type, depth+1) {
+									c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
+										fmt.Sprintf("setter '%s' of '%s' expects '%s' and cannot accept '%s'", f1.Name, td2.Name, sParam, f1.Type), sf, node)
+								} else {
+									c.CheckScalarCompatDepth(sParam, f1.Type, sf, node, depth+1)
+								}
+							}
+						}
+					}
+				}
+				for _, m1 := range td1.Methods {
+					if m1.Kind == "static_method" || m1.Kind == "static_getter" || m1.Kind == "static_setter" {
+						continue
+					}
+					m2 := c.host.FindMethod(td2, m1.Name, m1.Kind)
+					if m2 == nil {
+						// Interface/class getter or setter satisfied by a concrete data field on td2!
+						if m1.Kind == "getter" {
+							r1 := m1.ReturnType
+							if fn1 := c.fnByID[m1.FunctionID]; fn1 != nil {
+								r1 = c.host.EnsureFunctionReturnType(fn1)
+							}
+							f2Type, f2Idx := c.host.ResolveMemberField(td2.ID, m1.Name)
+							if f2Idx >= 0 || c.structLitOpenVal[td2.ID] != "" {
+								if r1 != "" && f2Type != "" && f2Type != "unknown" {
+									c.CheckScalarCompatDepth(r1, f2Type, sf, node, depth+1)
+								}
+							} else {
+								c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
+									fmt.Sprintf("type '%s' is missing required getter/field '%s' of '%s'", td2.Name, m1.Name, td1.Name), sf, node)
+							}
+						} else if m1.Kind == "setter" {
+							p1 := ""
+							if fn1 := c.fnByID[m1.FunctionID]; fn1 != nil && len(fn1.Params) >= 2 {
+								p1 = fn1.Params[1].Type
+							} else if len(m1.ParamTypes) > 0 {
+								p1 = m1.ParamTypes[0]
+							}
+							f2Type, f2Idx := c.host.ResolveMemberField(td2.ID, m1.Name)
+							if f2Idx >= 0 && !td2.Fields[f2Idx].Readonly {
+								if p1 != "" && f2Type != "" && f2Type != "unknown" {
+									if c.IsUnsafeScalarDowncast(f2Type, p1, depth+1) {
+										c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
+											fmt.Sprintf("field '%s' of '%s' has type '%s' and cannot accept setter parameter '%s'", m1.Name, td2.Name, f2Type, p1), sf, node)
+									} else {
+										c.CheckScalarCompatDepth(f2Type, p1, sf, node, depth+1)
+									}
+								}
+							} else {
+								c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
+									fmt.Sprintf("type '%s' is missing required mutable setter/field '%s' of '%s'", td2.Name, m1.Name, td1.Name), sf, node)
+							}
+						} else if m1.Kind == "method" {
+							// Method satisfied by a function-typed property or closure-returning getter on td2 (`{ f: (x: i8) => ... }` or `get f(): (x: i8) => ...`)
+							if found, f2Type, _, _, arms, hasNonCallable, hasNullish, hasUnknown := c.ResolveCallableMemberField(td2, m1.Name); found {
+								if !m1.Optional && hasNullish {
+									c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
+										fmt.Sprintf("optional/nullable property '%s.%s' cannot satisfy required method '%s.%s'", td2.Name, m1.Name, td1.Name, m1.Name), sf, node)
+									continue
+								}
+								if hasUnknown {
+									c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
+										fmt.Sprintf("property '%s.%s' of type '%s' cannot satisfy method '%s.%s'", td2.Name, m1.Name, f2Type, td1.Name, m1.Name), sf, node)
+									continue
+								}
+								p1, r1 := c.host.ResolveMethodSlotSig(m1)
+								for _, arm := range arms {
+									c.CheckMethodSlotSigCompat(p1, r1, arm.Params, arm.Ret, td1.Name+"."+m1.Name, td2.Name+"."+m1.Name, sf, node, depth)
+								}
+								if hasNonCallable {
+									c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
+										fmt.Sprintf("property '%s.%s' type '%s' contains a non-callable arm and cannot satisfy method '%s.%s'", td2.Name, m1.Name, f2Type, td1.Name, m1.Name), sf, node)
+								}
+								continue
+							}
+							if !m1.Optional && !c.hasDeclMember(td2, m1.Name) {
+								c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
+									fmt.Sprintf("type '%s' is missing required method '%s' of '%s'", td2.Name, m1.Name, td1.Name), sf, node)
+							} else if m1.Optional && !c.isClosedFreshObjectNodeForMember(node, m1.Name, 0) && !c.isTypeSealedWithoutMember(td2, m1.Name) && !c.hasDeclMember(td2, m1.Name) {
+								c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
+									fmt.Sprintf("cannot implicitly assign open/erased type '%s' missing optional method '%s' into '%s'", td2.Name, m1.Name, td1.Name), sf, node)
+							}
+						} else if m1.Kind == "call_sig" {
+							c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
+								fmt.Sprintf("type '%s' is missing call signature required by '%s'", td2.Name, td1.Name), sf, node)
+						}
+						continue
+					}
+					if m1.Kind == "method" && !m1.Optional && m2.Optional {
 						c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
-							fmt.Sprintf("type '%s' is missing call signature required by '%s'", td2.Name, td1.Name), sf, node)
+							fmt.Sprintf("optional method '%s.%s' cannot satisfy required method '%s.%s'", td2.Name, m2.Name, td1.Name, m1.Name), sf, node)
 					}
-					continue
-				}
-				if m1.Kind == "method" && !m1.Optional && m2.Optional {
-					c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
-						fmt.Sprintf("optional method '%s.%s' cannot satisfy required method '%s.%s'", td2.Name, m2.Name, td1.Name, m1.Name), sf, node)
-				}
-				var p1, p2 []string
-				var r1, r2 string
-				if fn1 := c.fnByID[m1.FunctionID]; fn1 != nil {
-					for i := 1; i < len(fn1.Params); i++ {
-						p1 = append(p1, fn1.Params[i].Type)
+					var p1, p2 []string
+					var r1, r2 string
+					if fn1 := c.fnByID[m1.FunctionID]; fn1 != nil {
+						for i := 1; i < len(fn1.Params); i++ {
+							p1 = append(p1, fn1.Params[i].Type)
+						}
+						r1 = c.host.EnsureFunctionReturnType(fn1)
+					} else {
+						p1 = m1.ParamTypes
+						r1 = m1.ReturnType
 					}
-					r1 = c.host.EnsureFunctionReturnType(fn1)
-				} else {
-					p1 = m1.ParamTypes
-					r1 = m1.ReturnType
-				}
-				if fn2 := c.fnByID[m2.FunctionID]; fn2 != nil {
-					for i := 1; i < len(fn2.Params); i++ {
-						p2 = append(p2, fn2.Params[i].Type)
+					if fn2 := c.fnByID[m2.FunctionID]; fn2 != nil {
+						for i := 1; i < len(fn2.Params); i++ {
+							p2 = append(p2, fn2.Params[i].Type)
+						}
+						r2 = c.host.EnsureFunctionReturnType(fn2)
+					} else {
+						p2 = m2.ParamTypes
+						r2 = m2.ReturnType
 					}
-					r2 = c.host.EnsureFunctionReturnType(fn2)
-				} else {
-					p2 = m2.ParamTypes
-					r2 = m2.ReturnType
+					c.CheckMethodSlotSigCompat(p1, r1, p2, r2, td1.Name+"."+m1.Name, td2.Name+"."+m2.Name, sf, node, depth)
 				}
-				c.CheckMethodSlotSigCompat(p1, r1, p2, r2, td1.Name+"."+m1.Name, td2.Name+"."+m2.Name, sf, node, depth)
-			}
 				// Check generic instance methods declared on `td1`/`td2` AST (catches contravariant class type params in generic methods like `Sink<T>.eat<U>(x: T, y: U)`!)
 				c.checkGenericClassMethodsCompat(td1, td2, sf, node, depth)
 			})

@@ -691,13 +691,17 @@ func (c *hirCompiler) tryLowerVecScratchMethodCall(baseType, mname string, recv 
 				Span:      sp,
 			}, true
 		case "allocReadSpan":
-			var srcExpr *schema.Expr
-			if len(argNodes) >= 1 {
-				srcExpr = c.lowerExpr(argNodes[0], "", scope)
-			}
 			elemT := ""
 			if ce.TypeArguments != nil && len(ce.TypeArguments.Nodes) == 1 {
 				elemT = c.resolveTypeNode(ce.TypeArguments.Nodes[0], fb.typeSubst, 0)
+			}
+			var srcExpr *schema.Expr
+			if len(argNodes) >= 1 {
+				ctxExp := ""
+				if elemT != "" && elemT != "unknown" {
+					ctxExp = fmt.Sprintf("ReadScratchSpan<%s>|ReadSpan<%s>|ReadonlyArray<%s>", elemT, elemT, elemT)
+				}
+				srcExpr = c.lowerExpr(argNodes[0], ctxExp, scope)
 			}
 			srcElem := ""
 			if srcExpr != nil {

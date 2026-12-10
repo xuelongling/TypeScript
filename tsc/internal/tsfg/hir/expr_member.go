@@ -680,233 +680,233 @@ func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, s
 	if recvOverride == nil {
 		// 0. `super.<getter>` access (including inside arrow closures capturing outer `this`!)
 		if pa.Expression.Kind == ast.KindSuperKeyword {
-		if td := c.typeByID[fb.ownerClass]; td != nil && td.BaseClass != "" {
-			if baseTD := c.typeByID[td.BaseClass]; baseTD != nil {
-				if getter := c.findMethod(baseTD, prop, "getter"); getter != nil {
-					if getter.FunctionID != "" {
-						fb.directCalls[getter.FunctionID] = true
-					}
-					retT := "unknown"
-					if gFn := c.fnByID[getter.FunctionID]; gFn != nil {
-						retT = c.ensureFunctionReturnType(gFn)
-					} else if getter.ReturnType != "" {
-						retT = getter.ReturnType
-					}
-					var recvExpr *schema.Expr
-					if b, defScope := scope.lookup(nil, "this"); b != nil && defScope.fn != fb {
-						recvExpr = c.captureBinding(nil, b, defScope, fb, sp)
-					} else {
-						recvExpr = &schema.Expr{Kind: "this", Type: fb.ownerClass, Span: sp}
-					}
-					return &schema.Expr{
-						Kind: "super_method", Type: retT, Name: prop, Target: getter.FunctionID,
-						OwnerType: baseTD.ID, Receiver: recvExpr, Span: sp,
+			if td := c.typeByID[fb.ownerClass]; td != nil && td.BaseClass != "" {
+				if baseTD := c.typeByID[td.BaseClass]; baseTD != nil {
+					if getter := c.findMethod(baseTD, prop, "getter"); getter != nil {
+						if getter.FunctionID != "" {
+							fb.directCalls[getter.FunctionID] = true
+						}
+						retT := "unknown"
+						if gFn := c.fnByID[getter.FunctionID]; gFn != nil {
+							retT = c.ensureFunctionReturnType(gFn)
+						} else if getter.ReturnType != "" {
+							retT = getter.ReturnType
+						}
+						var recvExpr *schema.Expr
+						if b, defScope := scope.lookup(nil, "this"); b != nil && defScope.fn != fb {
+							recvExpr = c.captureBinding(nil, b, defScope, fb, sp)
+						} else {
+							recvExpr = &schema.Expr{Kind: "this", Type: fb.ownerClass, Span: sp}
+						}
+						return &schema.Expr{
+							Kind: "super_method", Type: retT, Name: prop, Target: getter.FunctionID,
+							OwnerType: baseTD.ID, Receiver: recvExpr, Span: sp,
+						}
 					}
 				}
 			}
 		}
-	}
 
-	// 1. Constant enum member folding (`Dir.Down`, `Tag.Ok`, `ns.Dir.Up`)
-	constVal := c.check.GetConstantValue(node)
-	if constVal == nil {
-		if mSym := c.resolveSymbol(c.check.GetSymbolAtLocation(pa.Name())); mSym != nil && mSym.ValueDeclaration != nil && mSym.ValueDeclaration.Kind == ast.KindEnumMember {
-			constVal = c.check.GetConstantValue(mSym.ValueDeclaration)
-		}
-	}
-	if constVal != nil {
-		switch v := constVal.(type) {
-		case string:
-			fb.effects["managed_ref"] = true
-			return makeStrLitExpr(v, sp)
-		case jsnum.Number:
-			fv := float64(v)
-			if float64(int64(fv)) == fv && fv >= -2147483648 && fv <= 2147483647 {
-				return &schema.Expr{Kind: "int_lit", Type: "i32", IntVal: strconv.FormatInt(int64(fv), 10), Span: sp}
+		// 1. Constant enum member folding (`Dir.Down`, `Tag.Ok`, `ns.Dir.Up`)
+		constVal := c.check.GetConstantValue(node)
+		if constVal == nil {
+			if mSym := c.resolveSymbol(c.check.GetSymbolAtLocation(pa.Name())); mSym != nil && mSym.ValueDeclaration != nil && mSym.ValueDeclaration.Kind == ast.KindEnumMember {
+				constVal = c.check.GetConstantValue(mSym.ValueDeclaration)
 			}
-			return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: strconv.FormatFloat(fv, 'g', -1, 64), FloatBits: fmt.Sprintf("%016x", math.Float64bits(fv)), Span: sp}
-		case float64:
-			if float64(int64(v)) == v && v >= -2147483648 && v <= 2147483647 {
-				return &schema.Expr{Kind: "int_lit", Type: "i32", IntVal: strconv.FormatInt(int64(v), 10), Span: sp}
-			}
-			return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: strconv.FormatFloat(v, 'g', -1, 64), FloatBits: fmt.Sprintf("%016x", math.Float64bits(v)), Span: sp}
 		}
-	}
+		if constVal != nil {
+			switch v := constVal.(type) {
+			case string:
+				fb.effects["managed_ref"] = true
+				return makeStrLitExpr(v, sp)
+			case jsnum.Number:
+				fv := float64(v)
+				if float64(int64(fv)) == fv && fv >= -2147483648 && fv <= 2147483647 {
+					return &schema.Expr{Kind: "int_lit", Type: "i32", IntVal: strconv.FormatInt(int64(fv), 10), Span: sp}
+				}
+				return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: strconv.FormatFloat(fv, 'g', -1, 64), FloatBits: fmt.Sprintf("%016x", math.Float64bits(fv)), Span: sp}
+			case float64:
+				if float64(int64(v)) == v && v >= -2147483648 && v <= 2147483647 {
+					return &schema.Expr{Kind: "int_lit", Type: "i32", IntVal: strconv.FormatInt(int64(v), 10), Span: sp}
+				}
+				return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: strconv.FormatFloat(v, 'g', -1, 64), FloatBits: fmt.Sprintf("%016x", math.Float64bits(v)), Span: sp}
+			}
+		}
 
-	// 2. Builtin Math / Number constants (ONLY when not lexically shadowed!)
-	if pa.Expression.Kind == ast.KindIdentifier {
-		baseName := pa.Expression.Text()
-		baseSym := c.resolveSymbol(c.check.GetSymbolAtLocation(pa.Expression))
-		if b, _ := scope.lookup(baseSym, baseName); b == nil && c.isPreludeBuiltin(pa.Expression) {
-			if baseName == "Math" {
-				switch prop {
-				case "PI":
-					return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "3.141592653589793", FloatBits: "400921fb54442d18", Span: sp}
-				case "E":
-					return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "2.718281828459045", FloatBits: "4005bf0a8b145769", Span: sp}
-				case "SQRT2":
-					return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "1.4142135623730951", FloatBits: "3ff6a09e667f3bcc", Span: sp}
-				case "LN2":
-					return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "0.6931471805599453", FloatBits: "3fe62e42fefa39ef", Span: sp}
-				case "LN10":
-					return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "2.302585092994046", FloatBits: "40026bb1bbb55516", Span: sp}
+		// 2. Builtin Math / Number constants (ONLY when not lexically shadowed!)
+		if pa.Expression.Kind == ast.KindIdentifier {
+			baseName := pa.Expression.Text()
+			baseSym := c.resolveSymbol(c.check.GetSymbolAtLocation(pa.Expression))
+			if b, _ := scope.lookup(baseSym, baseName); b == nil && c.isPreludeBuiltin(pa.Expression) {
+				if baseName == "Math" {
+					switch prop {
+					case "PI":
+						return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "3.141592653589793", FloatBits: "400921fb54442d18", Span: sp}
+					case "E":
+						return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "2.718281828459045", FloatBits: "4005bf0a8b145769", Span: sp}
+					case "SQRT2":
+						return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "1.4142135623730951", FloatBits: "3ff6a09e667f3bcc", Span: sp}
+					case "LN2":
+						return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "0.6931471805599453", FloatBits: "3fe62e42fefa39ef", Span: sp}
+					case "LN10":
+						return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "2.302585092994046", FloatBits: "40026bb1bbb55516", Span: sp}
+					}
+				}
+				if baseName == "Number" {
+					switch prop {
+					case "NaN":
+						return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "NaN", FloatBits: "7ff8000000000000", Span: sp}
+					case "POSITIVE_INFINITY":
+						return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "Infinity", FloatBits: "7ff0000000000000", Span: sp}
+					case "NEGATIVE_INFINITY":
+						return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "-Infinity", FloatBits: "fff0000000000000", Span: sp}
+					case "MAX_SAFE_INTEGER":
+						return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "9007199254740991", FloatBits: "433fffffffffffff", Span: sp}
+					case "MIN_SAFE_INTEGER":
+						return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "-9007199254740991", FloatBits: "c33fffffffffffff", Span: sp}
+					}
+				}
+				if baseName == "Math" || baseName == "Number" || baseName == "console" {
+					c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
+						fmt.Sprintf("prelude intrinsic '%s.%s' must be called directly, not passed as a first-class value", baseName, prop), fb.file, node)
+					return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 				}
 			}
-			if baseName == "Number" {
-				switch prop {
-				case "NaN":
-					return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "NaN", FloatBits: "7ff8000000000000", Span: sp}
-				case "POSITIVE_INFINITY":
-					return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "Infinity", FloatBits: "7ff0000000000000", Span: sp}
-				case "NEGATIVE_INFINITY":
-					return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "-Infinity", FloatBits: "fff0000000000000", Span: sp}
-				case "MAX_SAFE_INTEGER":
-					return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "9007199254740991", FloatBits: "433fffffffffffff", Span: sp}
-				case "MIN_SAFE_INTEGER":
-					return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "-9007199254740991", FloatBits: "c33fffffffffffff", Span: sp}
+		}
+
+		// 3. Static class property/getter or namespace member (`Counter.base`, `Vec.s`, `GenBox.s`, `ns.foo`, `pkg.extFn`)
+		if sGetterFn, _, sGetterSlot, _ := c.resolveStaticAccessor(pa, prop); sGetterFn != nil || sGetterSlot != nil {
+			getterID := ""
+			retT := "unknown"
+			if sGetterFn != nil {
+				getterID = sGetterFn.ID
+				if r := c.ensureFunctionReturnType(sGetterFn); r != "" && r != "unknown" {
+					retT = r
+				}
+			} else if sGetterSlot != nil {
+				getterID = sGetterSlot.FunctionID
+				if sGetterSlot.ReturnType != "" {
+					retT = sGetterSlot.ReturnType
 				}
 			}
-			if baseName == "Math" || baseName == "Number" || baseName == "console" {
-				c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
-					fmt.Sprintf("prelude intrinsic '%s.%s' must be called directly, not passed as a first-class value", baseName, prop), fb.file, node)
-				return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
+			if getterID != "" {
+				fb.directCalls[getterID] = true
+				if strings.HasPrefix(getterID, "extern:") {
+					fb.effects["host_call"] = true
+				}
 			}
-		}
-	}
-
-	// 3. Static class property/getter or namespace member (`Counter.base`, `Vec.s`, `GenBox.s`, `ns.foo`, `pkg.extFn`)
-	if sGetterFn, _, sGetterSlot, _ := c.resolveStaticAccessor(pa, prop); sGetterFn != nil || sGetterSlot != nil {
-		getterID := ""
-		retT := "unknown"
-		if sGetterFn != nil {
-			getterID = sGetterFn.ID
-			if r := c.ensureFunctionReturnType(sGetterFn); r != "" && r != "unknown" {
-				retT = r
-			}
-		} else if sGetterSlot != nil {
-			getterID = sGetterSlot.FunctionID
-			if sGetterSlot.ReturnType != "" {
-				retT = sGetterSlot.ReturnType
-			}
-		}
-		if getterID != "" {
-			fb.directCalls[getterID] = true
-			if strings.HasPrefix(getterID, "extern:") {
-				fb.effects["host_call"] = true
-			}
-		}
-		if c.isManagedRefType(retT) {
-			fb.effects["managed_ref"] = true
-		}
-		optStatic := pa.QuestionDotToken != nil || ast.IsOptionalChain(node)
-		if optStatic {
-			retT = types.AddUndefinedUnion(retT)
-		} else {
-			retT = c.narrowNullishByCFA(node, retT)
-		}
-		return &schema.Expr{Kind: "call", Type: retT, Name: prop, Target: getterID, Optional: optStatic, Span: sp}
-	}
-	if node != nil && c.resolveStaticClassAliasSym(node, 0) != nil {
-		c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
-			fmt.Sprintf("class constructor '%s' cannot be used as a runtime first-class value; construct directly with 'new' or access static members", prop), fb.file, node)
-		return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
-	}
-	if sym != nil {
-		if g, ok := c.globalDecls[sym]; ok {
-			if decl := c.globalDeclByID[g.ID]; decl != nil && decl.Kind == ast.KindPropertyDeclaration && schema.HasStaticModifier(decl) && c.resolveStaticClassAliasSym(pa.Expression, 0) == nil {
-				c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
-					fmt.Sprintf("dynamic static field access '.%s' on non-constant class expression is unsupported", prop), fb.file, node)
-				return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
-			}
-			gType := c.ensureGlobalType(g)
-			fb.effects["read:"+g.Name] = true
-			if c.isManagedRefType(gType) {
+			if c.isManagedRefType(retT) {
 				fb.effects["managed_ref"] = true
 			}
-			return &schema.Expr{Kind: "global", Type: gType, Name: g.Name, Target: g.ID, Span: sp}
-		}
-		if fnDecl, ok := c.funcDecls[sym]; ok {
-			if fd := fnDecl.AsFunctionDeclaration(); fd.TypeParameters != nil && len(fd.TypeParameters.Nodes) > 0 {
-				c.addError("r01-unsupported-method-tearoff", "r01-expressions", "lowering",
-					fmt.Sprintf("generic function '%s' cannot be detached as an uninstantiated first-class value; wrap in an arrow function", prop), fb.file, node)
-				return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
+			optStatic := pa.QuestionDotToken != nil || ast.IsOptionalChain(node)
+			if optStatic {
+				retT = types.AddUndefinedUnion(retT)
+			} else {
+				retT = c.narrowNullishByCFA(node, retT)
 			}
+			return &schema.Expr{Kind: "call", Type: retT, Name: prop, Target: getterID, Optional: optStatic, Span: sp}
 		}
-		if hf, ok := c.fnBySym[sym]; ok {
-			c.ensureFunctionReturnType(hf)
-			fb.directCalls[hf.ID] = true
-			fb.effects["managed_ref"] = true
-			return &schema.Expr{Kind: "fn_ref", Type: fnSignatureType(hf), Name: hf.Name, Target: hf.ID, Span: sp}
+		if node != nil && c.resolveStaticClassAliasSym(node, 0) != nil {
+			c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
+				fmt.Sprintf("class constructor '%s' cannot be used as a runtime first-class value; construct directly with 'new' or access static members", prop), fb.file, node)
+			return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 		}
-		if ambDecl, ok := c.ambientFuncDecls[sym]; ok {
-			if fd := ambDecl.AsFunctionDeclaration(); fd.TypeParameters != nil && len(fd.TypeParameters.Nodes) > 0 {
-				c.addError("r01-unsupported-method-tearoff", "r01-expressions", "lowering",
-					fmt.Sprintf("generic function '%s' cannot be detached as an uninstantiated first-class value; wrap in an arrow function", prop), fb.file, node)
-				return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
+		if sym != nil {
+			if g, ok := c.globalDecls[sym]; ok {
+				if decl := c.globalDeclByID[g.ID]; decl != nil && decl.Kind == ast.KindPropertyDeclaration && schema.HasStaticModifier(decl) && c.resolveStaticClassAliasSym(pa.Expression, 0) == nil {
+					c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
+						fmt.Sprintf("dynamic static field access '.%s' on non-constant class expression is unsupported", prop), fb.file, node)
+					return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
+				}
+				gType := c.ensureGlobalType(g)
+				fb.effects["read:"+g.Name] = true
+				if c.isManagedRefType(gType) {
+					fb.effects["managed_ref"] = true
+				}
+				return &schema.Expr{Kind: "global", Type: gType, Name: g.Name, Target: g.ID, Span: sp}
 			}
-			sigT, ambName, ambID := c.ambientFuncSignature(ambDecl)
-			fb.effects["host_call"] = true
-			fb.effects["managed_ref"] = true
-			return &schema.Expr{Kind: "fn_ref", Type: sigT, Name: ambName, Target: ambID, Span: sp}
-		}
-		if sym.ValueDeclaration != nil && sym.ValueDeclaration.Kind == ast.KindMethodDeclaration && schema.HasStaticModifier(sym.ValueDeclaration) {
-			if md := sym.ValueDeclaration.AsMethodDeclaration(); md.TypeParameters != nil && len(md.TypeParameters.Nodes) > 0 {
-				c.addError("r01-unsupported-method-tearoff", "r01-expressions", "lowering",
-					fmt.Sprintf("generic static method '%s' cannot be detached as an uninstantiated first-class value; wrap in an arrow function", prop), fb.file, node)
-				return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
+			if fnDecl, ok := c.funcDecls[sym]; ok {
+				if fd := fnDecl.AsFunctionDeclaration(); fd.TypeParameters != nil && len(fd.TypeParameters.Nodes) > 0 {
+					c.addError("r01-unsupported-method-tearoff", "r01-expressions", "lowering",
+						fmt.Sprintf("generic function '%s' cannot be detached as an uninstantiated first-class value; wrap in an arrow function", prop), fb.file, node)
+					return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
+				}
 			}
-		}
-	}
-	// Static class method reference (`Counter.check`, `(Counter).check`, `const C = Counter; C.check`, `Sub.baseStatic`, `GenBox.make`) -> first-class `fn_ref`
-	emitStaticFnRef := func(sFn *schema.Function, sSlot *schema.MethodSlot) *schema.Expr {
-		targetID, fnName, sigT := "", prop, ""
-		if sFn != nil {
-			c.ensureFunctionReturnType(sFn)
-			targetID, fnName, sigT = sFn.ID, sFn.Name, fnSignatureType(sFn)
-		} else if sSlot != nil {
-			targetID, fnName = sSlot.FunctionID, sSlot.Name
-			sigT = types.FormatFnSigType(sSlot.ParamTypes, sSlot.ReturnType)
-		}
-		if targetID != "" {
-			fb.directCalls[targetID] = true
-			if strings.HasPrefix(targetID, "extern:") {
+			if hf, ok := c.fnBySym[sym]; ok {
+				c.ensureFunctionReturnType(hf)
+				fb.directCalls[hf.ID] = true
+				fb.effects["managed_ref"] = true
+				return &schema.Expr{Kind: "fn_ref", Type: fnSignatureType(hf), Name: hf.Name, Target: hf.ID, Span: sp}
+			}
+			if ambDecl, ok := c.ambientFuncDecls[sym]; ok {
+				if fd := ambDecl.AsFunctionDeclaration(); fd.TypeParameters != nil && len(fd.TypeParameters.Nodes) > 0 {
+					c.addError("r01-unsupported-method-tearoff", "r01-expressions", "lowering",
+						fmt.Sprintf("generic function '%s' cannot be detached as an uninstantiated first-class value; wrap in an arrow function", prop), fb.file, node)
+					return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
+				}
+				sigT, ambName, ambID := c.ambientFuncSignature(ambDecl)
 				fb.effects["host_call"] = true
+				fb.effects["managed_ref"] = true
+				return &schema.Expr{Kind: "fn_ref", Type: sigT, Name: ambName, Target: ambID, Span: sp}
 			}
-			fb.effects["managed_ref"] = true
-			return &schema.Expr{Kind: "fn_ref", Type: sigT, Name: fnName, Target: targetID, Span: sp}
+			if sym.ValueDeclaration != nil && sym.ValueDeclaration.Kind == ast.KindMethodDeclaration && schema.HasStaticModifier(sym.ValueDeclaration) {
+				if md := sym.ValueDeclaration.AsMethodDeclaration(); md.TypeParameters != nil && len(md.TypeParameters.Nodes) > 0 {
+					c.addError("r01-unsupported-method-tearoff", "r01-expressions", "lowering",
+						fmt.Sprintf("generic static method '%s' cannot be detached as an uninstantiated first-class value; wrap in an arrow function", prop), fb.file, node)
+					return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
+				}
+			}
 		}
-		return nil
-	}
-	tryStaticOwnerSym := func(ownerSym *ast.Symbol) *schema.Expr {
-		if ownerSym == nil {
+		// Static class method reference (`Counter.check`, `(Counter).check`, `const C = Counter; C.check`, `Sub.baseStatic`, `GenBox.make`) -> first-class `fn_ref`
+		emitStaticFnRef := func(sFn *schema.Function, sSlot *schema.MethodSlot) *schema.Expr {
+			targetID, fnName, sigT := "", prop, ""
+			if sFn != nil {
+				c.ensureFunctionReturnType(sFn)
+				targetID, fnName, sigT = sFn.ID, sFn.Name, fnSignatureType(sFn)
+			} else if sSlot != nil {
+				targetID, fnName = sSlot.FunctionID, sSlot.Name
+				sigT = types.FormatFnSigType(sSlot.ParamTypes, sSlot.ReturnType)
+			}
+			if targetID != "" {
+				fb.directCalls[targetID] = true
+				if strings.HasPrefix(targetID, "extern:") {
+					fb.effects["host_call"] = true
+				}
+				fb.effects["managed_ref"] = true
+				return &schema.Expr{Kind: "fn_ref", Type: sigT, Name: fnName, Target: targetID, Span: sp}
+			}
 			return nil
 		}
-		if td, ok := c.typeBySym[ownerSym]; ok {
-			c.ensureTypePopulated(td)
-			if sm := c.findStaticMethodInHierarchy(td, prop, "static_method"); sm != nil {
-				if res := emitStaticFnRef(c.fnByID[sm.FunctionID], sm); res != nil {
-					return res
+		tryStaticOwnerSym := func(ownerSym *ast.Symbol) *schema.Expr {
+			if ownerSym == nil {
+				return nil
+			}
+			if td, ok := c.typeBySym[ownerSym]; ok {
+				c.ensureTypePopulated(td)
+				if sm := c.findStaticMethodInHierarchy(td, prop, "static_method"); sm != nil {
+					if res := emitStaticFnRef(c.fnByID[sm.FunctionID], sm); res != nil {
+						return res
+					}
+				}
+			} else if clsDecl, isGenCls := c.classDecls[ownerSym]; isGenCls && clsDecl != nil {
+				if sFn, sSlot := c.findStaticMemberOnClassDecl(clsDecl, prop, "static_method"); sFn != nil || sSlot != nil {
+					if res := emitStaticFnRef(sFn, sSlot); res != nil {
+						return res
+					}
 				}
 			}
-		} else if clsDecl, isGenCls := c.classDecls[ownerSym]; isGenCls && clsDecl != nil {
-			if sFn, sSlot := c.findStaticMemberOnClassDecl(clsDecl, prop, "static_method"); sFn != nil || sSlot != nil {
-				if res := emitStaticFnRef(sFn, sSlot); res != nil {
-					return res
-				}
+			return nil
+		}
+		if ownerSym := c.resolveStaticClassAliasSym(pa.Expression, 0); ownerSym != nil {
+			if res := tryStaticOwnerSym(ownerSym); res != nil {
+				return res
 			}
 		}
-		return nil
-	}
-	if ownerSym := c.resolveStaticClassAliasSym(pa.Expression, 0); ownerSym != nil {
-		if res := tryStaticOwnerSym(ownerSym); res != nil {
-			return res
+		if sym != nil && sym.ValueDeclaration != nil && sym.ValueDeclaration.Kind == ast.KindMethodDeclaration && schema.HasStaticModifier(sym.ValueDeclaration) {
+			c.addError("r01-unsupported-method-tearoff", "r01-expressions", "lowering",
+				fmt.Sprintf("static method '%s' cannot be detached from a dynamic or non-constant class expression; reference the class directly or wrap in an arrow function", prop), fb.file, node)
+			return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
 		}
-	}
-	if sym != nil && sym.ValueDeclaration != nil && sym.ValueDeclaration.Kind == ast.KindMethodDeclaration && schema.HasStaticModifier(sym.ValueDeclaration) {
-		c.addError("r01-unsupported-method-tearoff", "r01-expressions", "lowering",
-			fmt.Sprintf("static method '%s' cannot be detached from a dynamic or non-constant class expression; reference the class directly or wrap in an arrow function", prop), fb.file, node)
-		return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
-	}
 
 	}
 

@@ -15,11 +15,11 @@ type stubBorrowHost struct {
 	diags   []schema.Diagnostic
 }
 
-func (h *stubBorrowHost) Types() []*schema.TypeDecl       { return h.types }
-func (h *stubBorrowHost) Functions() []*schema.Function   { return h.fns }
-func (h *stubBorrowHost) Globals() []*schema.Global       { return h.globals }
-func (h *stubBorrowHost) EnsureTypePopulated(_ *schema.TypeDecl) {}
-func (h *stubBorrowHost) IsSubclassOf(_, _ *schema.TypeDecl) bool { return false }
+func (h *stubBorrowHost) Types() []*schema.TypeDecl                           { return h.types }
+func (h *stubBorrowHost) Functions() []*schema.Function                       { return h.fns }
+func (h *stubBorrowHost) Globals() []*schema.Global                           { return h.globals }
+func (h *stubBorrowHost) EnsureTypePopulated(_ *schema.TypeDecl)              {}
+func (h *stubBorrowHost) IsSubclassOf(_, _ *schema.TypeDecl) bool             { return false }
 func (h *stubBorrowHost) TypeStructurallyHasShape(_, _ *schema.TypeDecl) bool { return false }
 func (h *stubBorrowHost) ExtractCallableArms(_ string) ([]schema.CallableArm, bool, bool, bool) {
 	return nil, false, false, false
@@ -28,9 +28,11 @@ func (h *stubBorrowHost) FindMethod(_ *schema.TypeDecl, _, _ string) *schema.Met
 func (h *stubBorrowHost) ResolveMethodSlotSig(m schema.MethodSlot) ([]string, string) {
 	return m.ParamTypes, m.ReturnType
 }
-func (h *stubBorrowHost) AmbientFuncSignature(_ *ast.Node) (string, string, string) { return "", "", "" }
-func (h *stubBorrowHost) AppendDiag(d schema.Diagnostic)                            { h.diags = append(h.diags, d) }
-func (h *stubBorrowHost) DiagCount() int                                            { return len(h.diags) }
+func (h *stubBorrowHost) AmbientFuncSignature(_ *ast.Node) (string, string, string) {
+	return "", "", ""
+}
+func (h *stubBorrowHost) AppendDiag(d schema.Diagnostic) { h.diags = append(h.diags, d) }
+func (h *stubBorrowHost) DiagCount() int                 { return len(h.diags) }
 
 func runBorrowCheck(fns []*schema.Function, tds []*schema.TypeDecl, globals []*schema.Global) []schema.Diagnostic {
 	host := &stubBorrowHost{types: tds, fns: fns, globals: globals}
@@ -78,11 +80,11 @@ func TestScratchManagedElemValidation(t *testing.T) {
 		ReturnType: "f32",
 		Body: []schema.Stmt{
 			{
-				Kind:  "var",
-				Name:  "__scratch_res_1",
-				Type:  "f32",
-				Expr:  &schema.Expr{Kind: "float_lit", Type: "f32", FloatVal: "0", Span: sp(1)},
-				Span:  sp(1),
+				Kind: "var",
+				Name: "__scratch_res_1",
+				Type: "f32",
+				Expr: &schema.Expr{Kind: "float_lit", Type: "f32", FloatVal: "0", Span: sp(1)},
+				Span: sp(1),
 			},
 			{
 				Kind:  "scratch_scope",
@@ -542,5 +544,90 @@ func TestByteViewActiveBorrowConflicts(t *testing.T) {
 	}
 	if diags := runBorrowCheck([]*schema.Function{writeDuringReadFn}, nil, nil); !hasDiagCode(diags, "r01-span-borrow-conflict") {
 		t.Fatalf("expected r01-span-borrow-conflict for buf[0]=v during live ByteReader, got %+v", diags)
+	}
+
+	// 5. Conflict inside for-loop initializer while outer ByteWriter is live across the loop
+	forInitConflictFn := &schema.Function{
+		ID:         "fn:/test.ts:forInitConflict",
+		Name:       "forInitConflict",
+		ModulePath: "/test.ts",
+		ReturnType: "void",
+		Params:     []schema.Param{{Name: "buf", Type: "Span<u8>"}},
+		Body: []schema.Stmt{
+			{
+				Kind: "var",
+				Name: "w",
+				Type: "ByteWriter",
+				Expr: &schema.Expr{Kind: "byte_op", Op: "writer_new", Type: "ByteWriter", Receiver: &schema.Expr{Kind: "local", Name: "buf", Type: "Span<u8>", Span: sp(1)}, Span: sp(1)},
+				Span: sp(1),
+			},
+			{
+				Kind: "for",
+				Init: &schema.Stmt{
+					Kind: "var",
+					Name: "r",
+					Type: "ByteReader",
+					Expr: &schema.Expr{Kind: "byte_op", Op: "reader_new", Type: "ByteReader", Receiver: &schema.Expr{Kind: "local", Name: "buf", Type: "Span<u8>", Span: sp(2)}, Span: sp(2)},
+					Span: sp(2),
+				},
+				Cond: &schema.Expr{Kind: "bool_lit", Type: "bool", BoolVal: false, Span: sp(2)},
+				Body: []schema.Stmt{
+					{
+						Kind: "expr",
+						Expr: &schema.Expr{Kind: "byte_op", Op: "writeU8", Type: "void", Receiver: &schema.Expr{Kind: "local", Name: "w", Type: "ByteWriter", Span: sp(3)}, Args: []*schema.Expr{{Kind: "int_lit", Type: "u8", IntVal: "1", Span: sp(3)}}, Span: sp(3)},
+						Span: sp(3),
+					},
+					{
+						Kind: "expr",
+						Expr: &schema.Expr{Kind: "byte_op", Op: "readU8", Type: "u8", Receiver: &schema.Expr{Kind: "local", Name: "r", Type: "ByteReader", Span: sp(4)}, Span: sp(4)},
+						Span: sp(4),
+					},
+				},
+				Span: sp(2),
+			},
+		},
+	}
+	if diags := runBorrowCheck([]*schema.Function{forInitConflictFn}, nil, nil); !hasDiagCode(diags, "r01-span-borrow-conflict") {
+		t.Fatalf("expected r01-span-borrow-conflict for ByteReader in for-init overlapping live ByteWriter, got %+v", diags)
+	}
+
+	// 6. Conflict inside for-loop update when ByteWriter is only live in loop body (dead after loop)
+	forUpdateConflictFn := &schema.Function{
+		ID:         "fn:/test.ts:forUpdateConflict",
+		Name:       "forUpdateConflict",
+		ModulePath: "/test.ts",
+		ReturnType: "void",
+		Params:     []schema.Param{{Name: "buf", Type: "Span<u8>"}},
+		Body: []schema.Stmt{
+			{
+				Kind: "var",
+				Name: "w",
+				Type: "ByteWriter",
+				Expr: &schema.Expr{Kind: "byte_op", Op: "writer_new", Type: "ByteWriter", Receiver: &schema.Expr{Kind: "local", Name: "buf", Type: "Span<u8>", Span: sp(1)}, Span: sp(1)},
+				Span: sp(1),
+			},
+			{
+				Kind: "for",
+				Cond: &schema.Expr{Kind: "bool_lit", Type: "bool", BoolVal: true, Span: sp(2)},
+				Update: &schema.Expr{
+					Kind:     "elem_set",
+					Type:     "u8",
+					Receiver: &schema.Expr{Kind: "local", Name: "buf", Type: "Span<u8>", Span: sp(3)},
+					Args:     []*schema.Expr{{Kind: "int_lit", Type: "u32", IntVal: "0", Span: sp(3)}, {Kind: "int_lit", Type: "u8", IntVal: "7", Span: sp(3)}},
+					Span:     sp(3),
+				},
+				Body: []schema.Stmt{
+					{
+						Kind: "expr",
+						Expr: &schema.Expr{Kind: "byte_op", Op: "writeU8", Type: "void", Receiver: &schema.Expr{Kind: "local", Name: "w", Type: "ByteWriter", Span: sp(4)}, Args: []*schema.Expr{{Kind: "int_lit", Type: "u8", IntVal: "1", Span: sp(4)}}, Span: sp(4)},
+						Span: sp(4),
+					},
+				},
+				Span: sp(2),
+			},
+		},
+	}
+	if diags := runBorrowCheck([]*schema.Function{forUpdateConflictFn}, nil, nil); !hasDiagCode(diags, "r01-span-borrow-conflict") {
+		t.Fatalf("expected r01-span-borrow-conflict for buf[0]=v in for-update while ByteWriter is live in loop body, got %+v", diags)
 	}
 }

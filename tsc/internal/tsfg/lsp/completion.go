@@ -10,9 +10,9 @@ import (
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/checker"
 	"github.com/microsoft/typescript-go/internal/compiler"
+	tsfghir "github.com/microsoft/typescript-go/internal/tsfg/hir"
 	"github.com/microsoft/typescript-go/internal/tsfg/prelude"
 	"github.com/microsoft/typescript-go/internal/tsfg/schema"
-	tsfghir "github.com/microsoft/typescript-go/internal/tsfg/hir"
 	tsfgtypes "github.com/microsoft/typescript-go/internal/tsfg/types"
 )
 

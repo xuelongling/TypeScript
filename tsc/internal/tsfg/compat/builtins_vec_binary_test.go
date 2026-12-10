@@ -18,9 +18,9 @@ func (h *stubCompatHost) Types() []*schema.TypeDecl { return h.types }
 func (h *stubCompatHost) AddError(code, ruleID, phase, msg string, _ *ast.SourceFile, _ *ast.Node) {
 	h.diags = append(h.diags, schema.Diagnostic{Code: code, RuleID: ruleID, Phase: phase, Message: msg})
 }
-func (h *stubCompatHost) AppendDiag(d schema.Diagnostic)        { h.diags = append(h.diags, d) }
-func (h *stubCompatHost) DiagCount() int                        { return len(h.diags) }
-func (h *stubCompatHost) DiagBufferFullForFile(_ string) bool   { return false }
+func (h *stubCompatHost) AppendDiag(d schema.Diagnostic)         { h.diags = append(h.diags, d) }
+func (h *stubCompatHost) DiagCount() int                         { return len(h.diags) }
+func (h *stubCompatHost) DiagBufferFullForFile(_ string) bool    { return false }
 func (h *stubCompatHost) EnsureTypePopulated(_ *schema.TypeDecl) {}
 func (h *stubCompatHost) EnsureFunctionReturnType(hf *schema.Function) string {
 	if hf == nil {
@@ -28,13 +28,15 @@ func (h *stubCompatHost) EnsureFunctionReturnType(hf *schema.Function) string {
 	}
 	return hf.ReturnType
 }
-func (h *stubCompatHost) EmptyObjectTypeID() string                                        { return "struct_lit:000000000000" }
-func (h *stubCompatHost) FindMethod(_ *schema.TypeDecl, _, _ string) *schema.MethodSlot    { return nil }
-func (h *stubCompatHost) ResolveMemberField(_, _ string) (string, int)                     { return "", -1 }
-func (h *stubCompatHost) ResolveMethodSlotSig(m schema.MethodSlot) ([]string, string)      { return m.ParamTypes, m.ReturnType }
-func (h *stubCompatHost) ResolveSymbol(sym *ast.Symbol) *ast.Symbol                        { return sym }
-func (h *stubCompatHost) ResolveTypeNode(_ *ast.Node, _ map[string]string, _ int) string   { return "" }
-func (h *stubCompatHost) HasValueOrComponentDecorator(_ *ast.Node) bool                    { return false }
+func (h *stubCompatHost) EmptyObjectTypeID() string                                     { return "struct_lit:000000000000" }
+func (h *stubCompatHost) FindMethod(_ *schema.TypeDecl, _, _ string) *schema.MethodSlot { return nil }
+func (h *stubCompatHost) ResolveMemberField(_, _ string) (string, int)                  { return "", -1 }
+func (h *stubCompatHost) ResolveMethodSlotSig(m schema.MethodSlot) ([]string, string) {
+	return m.ParamTypes, m.ReturnType
+}
+func (h *stubCompatHost) ResolveSymbol(sym *ast.Symbol) *ast.Symbol                      { return sym }
+func (h *stubCompatHost) ResolveTypeNode(_ *ast.Node, _ map[string]string, _ int) string { return "" }
+func (h *stubCompatHost) HasValueOrComponentDecorator(_ *ast.Node) bool                  { return false }
 func (h *stubCompatHost) InferGenericMethodBodyReturn(_ *ast.SourceFile, _ string, _ map[string]string, _ []*ast.Node, _ []string, _ *ast.Node) string {
 	return ""
 }

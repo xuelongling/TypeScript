@@ -57,32 +57,38 @@ func WalkExpr(e *Expr, fn func(*Expr)) {
 	}
 }
 
-// WalkStmts visits all statements and expressions in stmts recursively.
+// WalkStmts visits all statements and expressions in stmts recursively without copying statement nodes.
 func WalkStmts(stmts []Stmt, onStmt func(*Stmt), onExpr func(*Expr)) {
 	for i := range stmts {
-		st := &stmts[i]
-		if onStmt != nil {
-			onStmt(st)
-		}
+		walkStmt(&stmts[i], onStmt, onExpr)
+	}
+}
+
+func walkStmt(st *Stmt, onStmt func(*Stmt), onExpr func(*Expr)) {
+	if st == nil {
+		return
+	}
+	if onStmt != nil {
+		onStmt(st)
+	}
+	if onExpr != nil {
+		WalkExpr(st.Expr, onExpr)
+		WalkExpr(st.Cond, onExpr)
+		WalkExpr(st.Update, onExpr)
+	}
+	if st.Init != nil {
+		walkStmt(st.Init, onStmt, onExpr)
+	}
+	WalkStmts(st.Then, onStmt, onExpr)
+	WalkStmts(st.Else, onStmt, onExpr)
+	WalkStmts(st.Body, onStmt, onExpr)
+	WalkStmts(st.CatchBody, onStmt, onExpr)
+	WalkStmts(st.Finally, onStmt, onExpr)
+	for ci := range st.Cases {
 		if onExpr != nil {
-			WalkExpr(st.Expr, onExpr)
-			WalkExpr(st.Cond, onExpr)
-			WalkExpr(st.Update, onExpr)
+			WalkExpr(st.Cases[ci].Test, onExpr)
 		}
-		if st.Init != nil {
-			WalkStmts([]Stmt{*st.Init}, onStmt, onExpr)
-		}
-		WalkStmts(st.Then, onStmt, onExpr)
-		WalkStmts(st.Else, onStmt, onExpr)
-		WalkStmts(st.Body, onStmt, onExpr)
-		WalkStmts(st.CatchBody, onStmt, onExpr)
-		WalkStmts(st.Finally, onStmt, onExpr)
-		for ci := range st.Cases {
-			if onExpr != nil {
-				WalkExpr(st.Cases[ci].Test, onExpr)
-			}
-			WalkStmts(st.Cases[ci].Body, onStmt, onExpr)
-		}
+		WalkStmts(st.Cases[ci].Body, onStmt, onExpr)
 	}
 }
 

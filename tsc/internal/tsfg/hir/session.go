@@ -58,12 +58,12 @@ type pendingHoistedFn struct {
 }
 
 type hirScope struct {
-	parent    *hirScope
-	fn        *hirFnBuild
-	bindings  map[*ast.Symbol]*hirLocalBinding
-	byName    map[string]*hirLocalBinding
-	isLoop    bool
-	loopEnv   bool
+	parent   *hirScope
+	fn       *hirFnBuild
+	bindings map[*ast.Symbol]*hirLocalBinding
+	byName   map[string]*hirLocalBinding
+	isLoop   bool
+	loopEnv  bool
 }
 
 type typeNodeBinding struct {
@@ -74,18 +74,18 @@ type typeNodeBinding struct {
 }
 
 type hirFnBuild struct {
-	fn           *schema.Function
-	parent       *hirFnBuild
-	file         *ast.SourceFile
-	ownerClass   string
-	typeSubst    map[string]string
-	checkerSubst map[*checker.Type]*checker.Type
-	envSlots     []schema.Capture
-	envBySym     map[*ast.Symbol]int
-	captures     []schema.Capture
-	capBySym     map[*ast.Symbol]schema.Capture
-	closureSeq   int
-	tempSeq      int
+	fn              *schema.Function
+	parent          *hirFnBuild
+	file            *ast.SourceFile
+	ownerClass      string
+	typeSubst       map[string]string
+	checkerSubst    map[*checker.Type]*checker.Type
+	envSlots        []schema.Capture
+	envBySym        map[*ast.Symbol]int
+	captures        []schema.Capture
+	capBySym        map[*ast.Symbol]schema.Capture
+	closureSeq      int
+	tempSeq         int
 	tempDecls       []schema.Stmt
 	inlineStmtBuf   *[]schema.Stmt
 	scratchRetStack []*scratchReturnCtx
@@ -101,9 +101,9 @@ type hirCompiler struct {
 	check   *checker.Checker
 	target  string
 
-	userFiles        []*ast.SourceFile
-	allNonPrelude    []*ast.SourceFile // includes user .d.ts files for prohibition validation
-	fileByPath       map[string]*ast.SourceFile
+	userFiles     []*ast.SourceFile
+	allNonPrelude []*ast.SourceFile // includes user .d.ts files for prohibition validation
+	fileByPath    map[string]*ast.SourceFile
 
 	diags                  []schema.Diagnostic
 	rootDiags              []schema.Diagnostic
@@ -117,8 +117,8 @@ type hirCompiler struct {
 	speculativeDiags       []schema.Diagnostic
 
 	// Symbol -> lowered IDs & declarations
-	typeAliases  map[*ast.Symbol]*ast.Node
-	enumDecls    map[*ast.Symbol]*ast.Node
+	typeAliases      map[*ast.Symbol]*ast.Node
+	enumDecls        map[*ast.Symbol]*ast.Node
 	classDecls       map[*ast.Symbol]*ast.Node
 	ifaceDecls       map[*ast.Symbol]*ast.Node
 	ifaceMergedDecls map[*ast.Symbol][]*ast.Node
@@ -133,17 +133,17 @@ type hirCompiler struct {
 	exportAssignByNode map[*ast.Node]*schema.Global
 
 	// On-demand lowering lookup for unannotated forward-called functions/methods/globals/nested-fns
-	fnDeclByID       map[string]*ast.Node
-	methodDeclByID   map[string]*ast.Node
-	globalDeclByID   map[string]*ast.Node
-	activeScope      *hirScope
-	loweringFn       map[string]bool
-	preInferredRet   map[string]string
-	widenedPreInfer  map[string]bool
-	inferringGlobal  map[string]bool
-	populatingType     map[string]bool
-	populatedType      map[string]bool
-	circularClassDecls map[*ast.Node]bool
+	fnDeclByID             map[string]*ast.Node
+	methodDeclByID         map[string]*ast.Node
+	globalDeclByID         map[string]*ast.Node
+	activeScope            *hirScope
+	loweringFn             map[string]bool
+	preInferredRet         map[string]string
+	widenedPreInfer        map[string]bool
+	inferringGlobal        map[string]bool
+	populatingType         map[string]bool
+	populatedType          map[string]bool
+	circularClassDecls     map[*ast.Node]bool
 	fnHeaderDone           map[string]bool
 	lspInferringNodes      map[*ast.Node]bool
 	lspIncompleteTemplates map[string]bool
@@ -152,8 +152,8 @@ type hirCompiler struct {
 	lspQueryActive         bool
 	lspEffectsReady        bool
 	inferringPreScan       bool
-	fnExprBySym      map[*ast.Symbol]*schema.Function
-	pendingNestedFns map[*ast.Symbol]*pendingHoistedFn
+	fnExprBySym            map[*ast.Symbol]*schema.Function
+	pendingNestedFns       map[*ast.Symbol]*pendingHoistedFn
 
 	// Symbol-keyed pre-scan of all captured bindings, captured `this` methods, env-needing fns, & loop fresh-env markers
 	capturedSyms    map[*ast.Symbol]bool
@@ -163,37 +163,37 @@ type hirCompiler struct {
 	loopFreshEnvs   map[*ast.Node]bool
 
 	// Lowered tables
-	types            []*schema.TypeDecl
-	typeByID         map[string]*schema.TypeDecl
-	typeBySym        map[*ast.Symbol]*schema.TypeDecl
-	structLits       map[string]*schema.TypeDecl
+	types                  []*schema.TypeDecl
+	typeByID               map[string]*schema.TypeDecl
+	typeBySym              map[*ast.Symbol]*schema.TypeDecl
+	structLits             map[string]*schema.TypeDecl
 	readonlyViewBase       map[string]string
 	readonlyGuardedMembers map[string]map[string]bool
 	pendingMappedTypes     map[string][]*pendingMappedType
 	nextTypeID             int
 
-	globals     []*schema.Global
-	functions   []*schema.Function
-	fnByID      map[string]*schema.Function
-	fnBySym     map[*ast.Symbol]*schema.Function
+	globals           []*schema.Global
+	functions         []*schema.Function
+	fnByID            map[string]*schema.Function
+	fnBySym           map[*ast.Symbol]*schema.Function
 	staticGetterBySym map[*ast.Symbol]*schema.Function
 	staticSetterBySym map[*ast.Symbol]*schema.Function
-	fnBuilds    map[string]*hirFnBuild
-	modules     []*schema.Module
-	moduleByPth map[string]*schema.Module
+	fnBuilds          map[string]*hirFnBuild
+	modules           []*schema.Module
+	moduleByPth       map[string]*schema.Module
 
 	// Generic monomorphization caches & per-class type parameter substitutions
-	monoFnCache        map[string]string // key -> functionId
-	monoClassCache     map[string]string // key -> classId
-	monoIfaceCache     map[string]string // key -> ifaceId
-	classDeclByTypeID  map[string]*ast.Node
-	classTypeSubst     map[string]map[string]string
-	classCheckSubst    map[string]map[*checker.Type]*checker.Type
-	fnTypeSubst        map[string]map[string]string
-	fnCheckSubst       map[string]map[*checker.Type]*checker.Type
-	symbolicDeclByBase map[string]*ast.Node
-	unannotatedFnIDs        map[string]bool
-	pendingMonoClasses      []pendingMonoClass
+	monoFnCache                map[string]string // key -> functionId
+	monoClassCache             map[string]string // key -> classId
+	monoIfaceCache             map[string]string // key -> ifaceId
+	classDeclByTypeID          map[string]*ast.Node
+	classTypeSubst             map[string]map[string]string
+	classCheckSubst            map[string]map[*checker.Type]*checker.Type
+	fnTypeSubst                map[string]map[string]string
+	fnCheckSubst               map[string]map[*checker.Type]*checker.Type
+	symbolicDeclByBase         map[string]*ast.Node
+	unannotatedFnIDs           map[string]bool
+	pendingMonoClasses         []pendingMonoClass
 	monoVirtualGenericSpecs    []monoVirtualGenericSpec
 	monoVirtualSpecSeen        map[string]bool
 	monoVirtualOverrideChecked map[string]bool
@@ -220,12 +220,12 @@ type hirCompiler struct {
 	typeResolveSteps           int
 	typeBudgetReported         bool
 	synthInferDepth            int
-	structLitOpenVal            map[string]string
-	monoDepth                   int
-	monoCount                   int
-	anonSeq                     int
-	compatChecker *compat.Checker
-	borrowChecker *borrow.Checker
+	structLitOpenVal           map[string]string
+	monoDepth                  int
+	monoCount                  int
+	anonSeq                    int
+	compatChecker              *compat.Checker
+	borrowChecker              *borrow.Checker
 }
 
 type tupleOptEntry struct {

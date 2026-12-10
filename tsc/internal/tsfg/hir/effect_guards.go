@@ -81,6 +81,9 @@ func (c *hirCompiler) canonicalValueStructID(ty string) string {
 		return c.canonicalValueStructID(base)
 	}
 	clean := strings.TrimPrefix(strings.TrimPrefix(ty, "ro:deep:"), "ro:")
+	if prelude.IsVecMathType(clean) {
+		return clean
+	}
 	if td := c.typeByID[clean]; td != nil {
 		if td.Kind == "value" || td.Kind == "component" {
 			return td.ID

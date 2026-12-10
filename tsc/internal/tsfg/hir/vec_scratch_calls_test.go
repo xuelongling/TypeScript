@@ -565,8 +565,116 @@ func TestE2BinaryCodecLoweringAndBorrowConflicts(t *testing.T) {
 }`,
 			wantCode: "r01-span-readonly",
 		},
+		{
+			name: "for_init_byte_view_conflict",
+			src: `export function f(): void {
+  withScratch((arena) => {
+    const s = arena.allocSpan<u8>(8 as u32);
+    const w = byteWriter(s);
+    for (let r = byteReader(s); r.remaining > (0 as u32); ) {
+      w.writeU8(1 as u8);
+      void r.readU8();
+      break;
+    }
+  });
+}`,
+			wantCode: "r01-span-borrow-conflict",
+		},
+		{
+			name: "for_update_byte_view_conflict",
+			src: `export function f(): void {
+  withScratch((arena) => {
+    const s = arena.allocSpan<u8>(8 as u32);
+    const w = byteWriter(s);
+    for (let i: u32 = 0 as u32; i < (2 as u32); s[0] = 9 as u8) {
+      w.writeU8(1 as u8);
+      i = i + (1 as u32);
+    }
+  });
+}`,
+			wantCode: "r01-span-borrow-conflict",
+		},
 	}
 	for _, tc := range negCases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := compileTestFiles(t, "/main.ts", map[string]string{"/main.ts": tc.src})
+			if !hasDiagCode(resp.Diagnostics, tc.wantCode) {
+				t.Fatalf("case %s: expected diagnostic %q, got %+v", tc.name, tc.wantCode, resp.Diagnostics)
+			}
+		})
+	}
+}
+
+func TestE1AllocReadSpanContextualLiteralTyping(t *testing.T) {
+	t.Parallel()
+	src := strings.Join([]string{
+		`export function litScratch(): f32 {`,
+		`  return withScratch((arena) => {`,
+		`    const bytes = arena.allocReadSpan<u8>([1, 2, 3]);`,
+		`    const floats = arena.allocReadSpan<f32>([1.0, 2.5]);`,
+		`    return toF32(bytes[0] + bytes[2]) + floats[1];`,
+		`  });`,
+		`}`,
+	}, "\n")
+	resp := compileTestFiles(t, "/main.ts", map[string]string{"/main.ts": src})
+	if len(resp.Diagnostics) != 0 {
+		t.Fatalf("expected zero diagnostics for contextual allocReadSpan literals, got %+v", resp.Diagnostics)
+	}
+	fn := findCompiledFn(resp.Program, "litScratch")
+	if fn == nil {
+		t.Fatalf("missing compiled function litScratch")
+	}
+	sawU8, sawF32 := false, false
+	schema.WalkStmts(fn.Body, nil, func(e *schema.Expr) {
+		if e.Kind == "scratch_op" && e.Op == "alloc_read_span" {
+			if e.Type == "ReadScratchSpan<u8>" && len(e.Args) == 1 && e.Args[0].Type == "Array<u8>" {
+				sawU8 = true
+			}
+			if e.Type == "ReadScratchSpan<f32>" && len(e.Args) == 1 && e.Args[0].Type == "Array<f32>" {
+				sawF32 = true
+			}
+		}
+	})
+	if !sawU8 || !sawF32 {
+		t.Fatalf("expected contextual Array<u8> and Array<f32> alloc_read_span args, got sawU8=%v sawF32=%v", sawU8, sawF32)
+	}
+}
+
+func TestE2VecMathBoxingTriggersNoAllocAndNoGc(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		src      string
+		wantCode string
+	}{
+		{
+			name: "vec2f_to_unknown_no_alloc",
+			src: `@no_alloc
+export function bad(v: Vec2f): unknown {
+  return v;
+}`,
+			wantCode: "r03-effect-no-alloc",
+		},
+		{
+			name: "vec3f_to_readonly_interface_no_alloc",
+			src: `interface HasX { readonly x: f32; }
+@no_alloc
+export function bad(v: Vec3f): f32 {
+  const h: HasX = v;
+  return h.x;
+}`,
+			wantCode: "r03-effect-no-alloc",
+		},
+		{
+			name: "vec2f_to_nullable_union_no_gc",
+			src: `@no_gc
+export function bad(v: Vec2f): Vec2f | null {
+  return v;
+}`,
+			wantCode: "r03-effect-no-gc",
+		},
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := compileTestFiles(t, "/main.ts", map[string]string{"/main.ts": tc.src})
 			if !hasDiagCode(resp.Diagnostics, tc.wantCode) {

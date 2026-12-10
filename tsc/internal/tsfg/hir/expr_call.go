@@ -229,265 +229,265 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 		if recvOverride == nil {
 			// 3a. `super.method(...)` (including generic base methods & inside arrow closures capturing outer `this`!)
 			if pa.Expression.Kind == ast.KindSuperKeyword {
-			if td := c.typeByID[fb.ownerClass]; td != nil && td.BaseClass != "" {
-				if baseTD := c.typeByID[td.BaseClass]; baseTD != nil {
-					c.ensureTypePopulated(baseTD)
-					var recvExpr *schema.Expr
-					if b, defScope := scope.lookup(nil, "this"); b != nil && defScope.fn != fb {
-						recvExpr = c.captureBinding(nil, b, defScope, fb, sp)
-					} else {
-						recvExpr = &schema.Expr{Kind: "this", Type: fb.ownerClass, Span: sp}
-					}
-					if mSym := c.resolveSymbol(c.check.GetSymbolAtLocation(pa.Name())); mSym != nil && mSym.ValueDeclaration != nil && mSym.ValueDeclaration.Kind == ast.KindMethodDeclaration {
-						md := mSym.ValueDeclaration.AsMethodDeclaration()
-						if md.TypeParameters != nil && len(md.TypeParameters.Nodes) > 0 {
-							declOwnerTD := baseTD
-							for cur := baseTD; cur != nil; {
-								if c.classDeclByTypeID[cur.ID] == mSym.ValueDeclaration.Parent {
-									declOwnerTD = cur
-									break
+				if td := c.typeByID[fb.ownerClass]; td != nil && td.BaseClass != "" {
+					if baseTD := c.typeByID[td.BaseClass]; baseTD != nil {
+						c.ensureTypePopulated(baseTD)
+						var recvExpr *schema.Expr
+						if b, defScope := scope.lookup(nil, "this"); b != nil && defScope.fn != fb {
+							recvExpr = c.captureBinding(nil, b, defScope, fb, sp)
+						} else {
+							recvExpr = &schema.Expr{Kind: "this", Type: fb.ownerClass, Span: sp}
+						}
+						if mSym := c.resolveSymbol(c.check.GetSymbolAtLocation(pa.Name())); mSym != nil && mSym.ValueDeclaration != nil && mSym.ValueDeclaration.Kind == ast.KindMethodDeclaration {
+							md := mSym.ValueDeclaration.AsMethodDeclaration()
+							if md.TypeParameters != nil && len(md.TypeParameters.Nodes) > 0 {
+								declOwnerTD := baseTD
+								for cur := baseTD; cur != nil; {
+									if c.classDeclByTypeID[cur.ID] == mSym.ValueDeclaration.Parent {
+										declOwnerTD = cur
+										break
+									}
+									if cur.BaseClass == "" {
+										break
+									}
+									cur = c.typeByID[cur.BaseClass]
 								}
-								if cur.BaseClass == "" {
-									break
+								strArgs, chSubst := c.extractCallTypeArgsWithExpected(ce, mSym.ValueDeclaration, declOwnerTD, expectedType, scope)
+								fnID := c.monomorphizeFunction(mSym, mSym.ValueDeclaration, declOwnerTD, strArgs, chSubst)
+								fb.directCalls[fnID] = true
+								if strings.HasPrefix(fnID, "extern:") {
+									fb.effects["host_call"] = true
 								}
-								cur = c.typeByID[cur.BaseClass]
+								mfn := c.fnByID[fnID]
+								args := c.lowerCallArgs(ce.Arguments, mfn, 1, scope, sp)
+								retT := "void"
+								if mfn != nil {
+									retT = c.ensureFunctionReturnType(mfn)
+								}
+								return &schema.Expr{
+									Kind: "super_method", Type: retT, Name: mname, Target: fnID,
+									OwnerType: baseTD.ID, Receiver: recvExpr, Args: args, Span: sp,
+								}
 							}
-							strArgs, chSubst := c.extractCallTypeArgsWithExpected(ce, mSym.ValueDeclaration, declOwnerTD, expectedType, scope)
-							fnID := c.monomorphizeFunction(mSym, mSym.ValueDeclaration, declOwnerTD, strArgs, chSubst)
-							fb.directCalls[fnID] = true
-							if strings.HasPrefix(fnID, "extern:") {
+						}
+						if mslot := c.findMethod(baseTD, mname, "method"); mslot != nil {
+							fb.directCalls[mslot.FunctionID] = true
+							if strings.HasPrefix(mslot.FunctionID, "extern:") {
 								fb.effects["host_call"] = true
 							}
-							mfn := c.fnByID[fnID]
+							mfn := c.fnByID[mslot.FunctionID]
 							args := c.lowerCallArgs(ce.Arguments, mfn, 1, scope, sp)
 							retT := "void"
 							if mfn != nil {
 								retT = c.ensureFunctionReturnType(mfn)
 							}
 							return &schema.Expr{
-								Kind: "super_method", Type: retT, Name: mname, Target: fnID,
-								OwnerType: baseTD.ID, Receiver: recvExpr, Args: args, Span: sp,
+								Kind: "super_method", Type: retT, Name: mname, Target: mslot.FunctionID,
+								OwnerType: baseTD.ID, Receiver: recvExpr,
+								Args: args, Span: sp,
 							}
-						}
-					}
-					if mslot := c.findMethod(baseTD, mname, "method"); mslot != nil {
-						fb.directCalls[mslot.FunctionID] = true
-						if strings.HasPrefix(mslot.FunctionID, "extern:") {
-							fb.effects["host_call"] = true
-						}
-						mfn := c.fnByID[mslot.FunctionID]
-						args := c.lowerCallArgs(ce.Arguments, mfn, 1, scope, sp)
-						retT := "void"
-						if mfn != nil {
-							retT = c.ensureFunctionReturnType(mfn)
-						}
-						return &schema.Expr{
-							Kind: "super_method", Type: retT, Name: mname, Target: mslot.FunctionID,
-							OwnerType: baseTD.ID, Receiver: recvExpr,
-							Args: args, Span: sp,
 						}
 					}
 				}
 			}
-		}
 
-		// 3b. Builtin global namespaces: `Math.*`, `Number.*`, `console.*` (ONLY when not lexically shadowed!)
-		if pa.Expression.Kind == ast.KindIdentifier {
-			baseName := pa.Expression.Text()
-			baseSym := c.resolveSymbol(c.check.GetSymbolAtLocation(pa.Expression))
-			if b, _ := scope.lookup(baseSym, baseName); b == nil && c.isPreludeBuiltin(pa.Expression) {
-				switch baseName {
-				case "Math":
-					argExpected := "f64"
-					retT := "f64"
-					if mname == "imul" || mname == "clz32" {
-						argExpected = "i32"
-						retT = "i32"
-					} else if mname == "fround" {
-						retT = "f32"
-					}
-					var args []*schema.Expr
-					if ce.Arguments != nil {
-						for _, a := range ce.Arguments.Nodes {
-							if a.Kind == ast.KindSpreadElement {
+			// 3b. Builtin global namespaces: `Math.*`, `Number.*`, `console.*` (ONLY when not lexically shadowed!)
+			if pa.Expression.Kind == ast.KindIdentifier {
+				baseName := pa.Expression.Text()
+				baseSym := c.resolveSymbol(c.check.GetSymbolAtLocation(pa.Expression))
+				if b, _ := scope.lookup(baseSym, baseName); b == nil && c.isPreludeBuiltin(pa.Expression) {
+					switch baseName {
+					case "Math":
+						argExpected := "f64"
+						retT := "f64"
+						if mname == "imul" || mname == "clz32" {
+							argExpected = "i32"
+							retT = "i32"
+						} else if mname == "fround" {
+							retT = "f32"
+						}
+						var args []*schema.Expr
+						if ce.Arguments != nil {
+							for _, a := range ce.Arguments.Nodes {
+								if a.Kind == ast.KindSpreadElement {
+									ae := c.lowerExpr(a, "", scope)
+									for _, se := range spreadElemTypes(ae.Type) {
+										c.checkScalarCompat(argExpected, se, fb.file, a)
+									}
+									args = append(args, ae)
+									continue
+								}
+								ae := c.lowerExpr(a, argExpected, scope)
+								c.checkScalarCompat(argExpected, ae.Type, fb.file, a)
+								args = append(args, ae)
+							}
+						}
+						return &schema.Expr{Kind: "math_op", Op: mname, Type: retT, Args: args, Span: sp}
+					case "Number":
+						switch mname {
+						case "isNaN", "isFinite", "isInteger":
+						default:
+							c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
+								fmt.Sprintf("unsupported builtin method 'Number.%s'", mname), fb.file, node)
+							return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
+						}
+						var args []*schema.Expr
+						if ce.Arguments != nil {
+							for _, a := range ce.Arguments.Nodes {
 								ae := c.lowerExpr(a, "", scope)
-								for _, se := range spreadElemTypes(ae.Type) {
-									c.checkScalarCompat(argExpected, se, fb.file, a)
+								if types.ScratchTypeHasAny(ae.Type) {
+									c.addError("r03-scratch-escape", "r03-scratch", "semantic",
+										fmt.Sprintf("cannot pass non-escaping scratch type '%s' to 'Number.%s'", ae.Type, mname), fb.file, a)
+								} else if types.SpanTypeHasAny(ae.Type) {
+									c.addError("r01-span-escape", "r01-spans", "types",
+										fmt.Sprintf("cannot pass non-escaping view type '%s' to 'Number.%s'", ae.Type, mname), fb.file, a)
 								}
 								args = append(args, ae)
-								continue
 							}
-							ae := c.lowerExpr(a, argExpected, scope)
-							c.checkScalarCompat(argExpected, ae.Type, fb.file, a)
-							args = append(args, ae)
 						}
-					}
-					return &schema.Expr{Kind: "math_op", Op: mname, Type: retT, Args: args, Span: sp}
-				case "Number":
-					switch mname {
-					case "isNaN", "isFinite", "isInteger":
-					default:
-						c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
-							fmt.Sprintf("unsupported builtin method 'Number.%s'", mname), fb.file, node)
-						return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
-					}
-					var args []*schema.Expr
-					if ce.Arguments != nil {
-						for _, a := range ce.Arguments.Nodes {
-							ae := c.lowerExpr(a, "", scope)
-							if types.ScratchTypeHasAny(ae.Type) {
-								c.addError("r03-scratch-escape", "r03-scratch", "semantic",
-									fmt.Sprintf("cannot pass non-escaping scratch type '%s' to 'Number.%s'", ae.Type, mname), fb.file, a)
-							} else if types.SpanTypeHasAny(ae.Type) {
-								c.addError("r01-span-escape", "r01-spans", "types",
-									fmt.Sprintf("cannot pass non-escaping view type '%s' to 'Number.%s'", ae.Type, mname), fb.file, a)
-							}
-							args = append(args, ae)
-						}
-					}
-					return &schema.Expr{Kind: "math_op", Op: "Number." + mname, Type: "bool", Args: args, Span: sp}
-				case "console":
-					fb.effects["host_call"] = true
-					var args []*schema.Expr
-					if ce.Arguments != nil {
-						for _, a := range ce.Arguments.Nodes {
-							ae := c.lowerExpr(a, "", scope)
-							if types.ScratchTypeHasAny(ae.Type) {
-								c.addError("r03-scratch-escape", "r03-scratch", "semantic",
-									fmt.Sprintf("cannot pass non-escaping scratch type '%s' to 'console.%s'", ae.Type, mname), fb.file, a)
-							} else if types.SpanTypeHasAny(ae.Type) {
-								c.addError("r01-span-escape", "r01-spans", "types",
-									fmt.Sprintf("cannot pass non-escaping view type '%s' to 'console.%s'", ae.Type, mname), fb.file, a)
-							}
-							args = append(args, ae)
-						}
-					}
-					return &schema.Expr{Kind: "seq", Op: "console." + mname, Type: "void", Args: args, Span: sp}
-				}
-			}
-		}
-
-		// 3c. Static class method (including generic class static methods `Box.make()`!), static generic method, namespace function, or ambient `.d.ts` namespace call
-		staticOpt := optional || ast.IsOptionalChain(node) || (!unwrappedNonNull && pa.QuestionDotToken != nil)
-		wrapStaticCall := func(e *schema.Expr) *schema.Expr {
-			if staticOpt && e != nil {
-				e.Kind = "opt_call"
-				e.Optional = true
-				e.Type = types.AddUndefinedUnion(e.Type)
-			}
-			return e
-		}
-		if mSym != nil {
-			if fnDecl, ok := c.funcDecls[mSym]; ok {
-				return wrapStaticCall(c.lowerDirectFuncCall(ce, mSym, fnDecl, expectedType, scope, sp))
-			}
-			if hf, ok := c.fnBySym[mSym]; ok && hf != nil {
-				fb.directCalls[hf.ID] = true
-				args := c.lowerCallArgs(ce.Arguments, hf, 0, scope, sp)
-				retT := c.ensureFunctionReturnType(hf)
-				return wrapStaticCall(&schema.Expr{Kind: "call", Type: retT, Name: hf.Name, Target: hf.ID, Args: args, Span: sp})
-			}
-			if ambDecl, ok := c.ambientFuncDecls[mSym]; ok {
-				return wrapStaticCall(c.lowerAmbientFuncCall(ce, ambDecl, expectedType, scope, sp))
-			}
-		}
-		if recvSym := c.resolveStaticClassAliasSym(pa.Expression, 0); recvSym != nil {
-			if td, ok := c.typeBySym[recvSym]; ok {
-				c.ensureTypePopulated(td)
-				// Generic static method (`Util.id<T>(x)` or inferred `Util.id(x)`)
-				if mSym != nil && mSym.ValueDeclaration != nil && mSym.ValueDeclaration.Kind == ast.KindMethodDeclaration && schema.HasStaticModifier(mSym.ValueDeclaration) {
-					md := mSym.ValueDeclaration.AsMethodDeclaration()
-					if md.TypeParameters != nil && len(md.TypeParameters.Nodes) > 0 {
-						strArgs, chSubst := c.extractCallTypeArgsWithExpected(ce, mSym.ValueDeclaration, nil, expectedType, scope)
-						fnID := c.monomorphizeFunction(mSym, mSym.ValueDeclaration, td, strArgs, chSubst)
-						fb.directCalls[fnID] = true
-						if strings.HasPrefix(fnID, "extern:") {
-							fb.effects["host_call"] = true
-						}
-						mfn := c.fnByID[fnID]
-						args := c.lowerCallArgs(ce.Arguments, mfn, 0, scope, sp)
-						retT := "void"
-						name := mname
-						if mfn != nil {
-							retT = c.ensureFunctionReturnType(mfn)
-							name = mfn.Name
-						}
-						return wrapStaticCall(&schema.Expr{Kind: "call", Type: retT, Name: name, Target: fnID, Args: args, Span: sp})
-					}
-				}
-				if sm := c.findStaticMethodInHierarchy(td, mname, "static_method"); sm != nil {
-					fb.directCalls[sm.FunctionID] = true
-					if strings.HasPrefix(sm.FunctionID, "extern:") {
+						return &schema.Expr{Kind: "math_op", Op: "Number." + mname, Type: "bool", Args: args, Span: sp}
+					case "console":
 						fb.effects["host_call"] = true
-					}
-					mfn := c.fnByID[sm.FunctionID]
-					var args []*schema.Expr
-					if mfn != nil {
-						args = c.lowerCallArgs(ce.Arguments, mfn, 0, scope, sp)
-					} else {
-						args = c.lowerAndCheckCallArgs(ce.Arguments, sm.ParamTypes, scope, sp, true)
-					}
-					retT := "void"
-					callName := mname
-					if mfn != nil {
-						retT = c.ensureFunctionReturnType(mfn)
-						callName = mfn.Name
-					} else if sm.ReturnType != "" {
-						retT = sm.ReturnType
-					}
-					return wrapStaticCall(&schema.Expr{Kind: "call", Type: retT, Name: callName, Target: sm.FunctionID, Args: args, Span: sp})
-				}
-			} else if clsDecl, isGenCls := c.classDecls[recvSym]; isGenCls && clsDecl != nil {
-				if mSym != nil && mSym.ValueDeclaration != nil && mSym.ValueDeclaration.Kind == ast.KindMethodDeclaration && schema.HasStaticModifier(mSym.ValueDeclaration) {
-					md := mSym.ValueDeclaration.AsMethodDeclaration()
-					if md.TypeParameters != nil && len(md.TypeParameters.Nodes) > 0 {
-						strArgs, chSubst := c.extractCallTypeArgsWithExpected(ce, mSym.ValueDeclaration, nil, expectedType, scope)
-						fnID := c.monomorphizeFunction(mSym, mSym.ValueDeclaration, nil, strArgs, chSubst)
-						fb.directCalls[fnID] = true
-						if strings.HasPrefix(fnID, "extern:") {
-							fb.effects["host_call"] = true
+						var args []*schema.Expr
+						if ce.Arguments != nil {
+							for _, a := range ce.Arguments.Nodes {
+								ae := c.lowerExpr(a, "", scope)
+								if types.ScratchTypeHasAny(ae.Type) {
+									c.addError("r03-scratch-escape", "r03-scratch", "semantic",
+										fmt.Sprintf("cannot pass non-escaping scratch type '%s' to 'console.%s'", ae.Type, mname), fb.file, a)
+								} else if types.SpanTypeHasAny(ae.Type) {
+									c.addError("r01-span-escape", "r01-spans", "types",
+										fmt.Sprintf("cannot pass non-escaping view type '%s' to 'console.%s'", ae.Type, mname), fb.file, a)
+								}
+								args = append(args, ae)
+							}
 						}
-						mfn := c.fnByID[fnID]
-						args := c.lowerCallArgs(ce.Arguments, mfn, 0, scope, sp)
-						retT := "void"
-						name := mname
-						if mfn != nil {
-							retT = c.ensureFunctionReturnType(mfn)
-							name = mfn.Name
-						}
-						return wrapStaticCall(&schema.Expr{Kind: "call", Type: retT, Name: name, Target: fnID, Args: args, Span: sp})
+						return &schema.Expr{Kind: "seq", Op: "console." + mname, Type: "void", Args: args, Span: sp}
 					}
-				}
-				if sFn, sSlot := c.findStaticMemberOnClassDecl(clsDecl, mname, "static_method"); sFn != nil || sSlot != nil {
-					targetID := ""
-					retT := "void"
-					callName := mname
-					if sFn != nil {
-						targetID = sFn.ID
-						callName = sFn.Name
-						retT = c.ensureFunctionReturnType(sFn)
-					} else if sSlot != nil {
-						targetID = sSlot.FunctionID
-						if sSlot.ReturnType != "" {
-							retT = sSlot.ReturnType
-						}
-					}
-					if targetID != "" {
-						fb.directCalls[targetID] = true
-						if strings.HasPrefix(targetID, "extern:") {
-							fb.effects["host_call"] = true
-						}
-					}
-					var args []*schema.Expr
-					if sFn != nil {
-						args = c.lowerCallArgs(ce.Arguments, sFn, 0, scope, sp)
-					} else if sSlot != nil {
-						args = c.lowerAndCheckCallArgs(ce.Arguments, sSlot.ParamTypes, scope, sp, true)
-					}
-					return wrapStaticCall(&schema.Expr{Kind: "call", Type: retT, Name: callName, Target: targetID, Args: args, Span: sp})
 				}
 			}
-		}
+
+			// 3c. Static class method (including generic class static methods `Box.make()`!), static generic method, namespace function, or ambient `.d.ts` namespace call
+			staticOpt := optional || ast.IsOptionalChain(node) || (!unwrappedNonNull && pa.QuestionDotToken != nil)
+			wrapStaticCall := func(e *schema.Expr) *schema.Expr {
+				if staticOpt && e != nil {
+					e.Kind = "opt_call"
+					e.Optional = true
+					e.Type = types.AddUndefinedUnion(e.Type)
+				}
+				return e
+			}
+			if mSym != nil {
+				if fnDecl, ok := c.funcDecls[mSym]; ok {
+					return wrapStaticCall(c.lowerDirectFuncCall(ce, mSym, fnDecl, expectedType, scope, sp))
+				}
+				if hf, ok := c.fnBySym[mSym]; ok && hf != nil {
+					fb.directCalls[hf.ID] = true
+					args := c.lowerCallArgs(ce.Arguments, hf, 0, scope, sp)
+					retT := c.ensureFunctionReturnType(hf)
+					return wrapStaticCall(&schema.Expr{Kind: "call", Type: retT, Name: hf.Name, Target: hf.ID, Args: args, Span: sp})
+				}
+				if ambDecl, ok := c.ambientFuncDecls[mSym]; ok {
+					return wrapStaticCall(c.lowerAmbientFuncCall(ce, ambDecl, expectedType, scope, sp))
+				}
+			}
+			if recvSym := c.resolveStaticClassAliasSym(pa.Expression, 0); recvSym != nil {
+				if td, ok := c.typeBySym[recvSym]; ok {
+					c.ensureTypePopulated(td)
+					// Generic static method (`Util.id<T>(x)` or inferred `Util.id(x)`)
+					if mSym != nil && mSym.ValueDeclaration != nil && mSym.ValueDeclaration.Kind == ast.KindMethodDeclaration && schema.HasStaticModifier(mSym.ValueDeclaration) {
+						md := mSym.ValueDeclaration.AsMethodDeclaration()
+						if md.TypeParameters != nil && len(md.TypeParameters.Nodes) > 0 {
+							strArgs, chSubst := c.extractCallTypeArgsWithExpected(ce, mSym.ValueDeclaration, nil, expectedType, scope)
+							fnID := c.monomorphizeFunction(mSym, mSym.ValueDeclaration, td, strArgs, chSubst)
+							fb.directCalls[fnID] = true
+							if strings.HasPrefix(fnID, "extern:") {
+								fb.effects["host_call"] = true
+							}
+							mfn := c.fnByID[fnID]
+							args := c.lowerCallArgs(ce.Arguments, mfn, 0, scope, sp)
+							retT := "void"
+							name := mname
+							if mfn != nil {
+								retT = c.ensureFunctionReturnType(mfn)
+								name = mfn.Name
+							}
+							return wrapStaticCall(&schema.Expr{Kind: "call", Type: retT, Name: name, Target: fnID, Args: args, Span: sp})
+						}
+					}
+					if sm := c.findStaticMethodInHierarchy(td, mname, "static_method"); sm != nil {
+						fb.directCalls[sm.FunctionID] = true
+						if strings.HasPrefix(sm.FunctionID, "extern:") {
+							fb.effects["host_call"] = true
+						}
+						mfn := c.fnByID[sm.FunctionID]
+						var args []*schema.Expr
+						if mfn != nil {
+							args = c.lowerCallArgs(ce.Arguments, mfn, 0, scope, sp)
+						} else {
+							args = c.lowerAndCheckCallArgs(ce.Arguments, sm.ParamTypes, scope, sp, true)
+						}
+						retT := "void"
+						callName := mname
+						if mfn != nil {
+							retT = c.ensureFunctionReturnType(mfn)
+							callName = mfn.Name
+						} else if sm.ReturnType != "" {
+							retT = sm.ReturnType
+						}
+						return wrapStaticCall(&schema.Expr{Kind: "call", Type: retT, Name: callName, Target: sm.FunctionID, Args: args, Span: sp})
+					}
+				} else if clsDecl, isGenCls := c.classDecls[recvSym]; isGenCls && clsDecl != nil {
+					if mSym != nil && mSym.ValueDeclaration != nil && mSym.ValueDeclaration.Kind == ast.KindMethodDeclaration && schema.HasStaticModifier(mSym.ValueDeclaration) {
+						md := mSym.ValueDeclaration.AsMethodDeclaration()
+						if md.TypeParameters != nil && len(md.TypeParameters.Nodes) > 0 {
+							strArgs, chSubst := c.extractCallTypeArgsWithExpected(ce, mSym.ValueDeclaration, nil, expectedType, scope)
+							fnID := c.monomorphizeFunction(mSym, mSym.ValueDeclaration, nil, strArgs, chSubst)
+							fb.directCalls[fnID] = true
+							if strings.HasPrefix(fnID, "extern:") {
+								fb.effects["host_call"] = true
+							}
+							mfn := c.fnByID[fnID]
+							args := c.lowerCallArgs(ce.Arguments, mfn, 0, scope, sp)
+							retT := "void"
+							name := mname
+							if mfn != nil {
+								retT = c.ensureFunctionReturnType(mfn)
+								name = mfn.Name
+							}
+							return wrapStaticCall(&schema.Expr{Kind: "call", Type: retT, Name: name, Target: fnID, Args: args, Span: sp})
+						}
+					}
+					if sFn, sSlot := c.findStaticMemberOnClassDecl(clsDecl, mname, "static_method"); sFn != nil || sSlot != nil {
+						targetID := ""
+						retT := "void"
+						callName := mname
+						if sFn != nil {
+							targetID = sFn.ID
+							callName = sFn.Name
+							retT = c.ensureFunctionReturnType(sFn)
+						} else if sSlot != nil {
+							targetID = sSlot.FunctionID
+							if sSlot.ReturnType != "" {
+								retT = sSlot.ReturnType
+							}
+						}
+						if targetID != "" {
+							fb.directCalls[targetID] = true
+							if strings.HasPrefix(targetID, "extern:") {
+								fb.effects["host_call"] = true
+							}
+						}
+						var args []*schema.Expr
+						if sFn != nil {
+							args = c.lowerCallArgs(ce.Arguments, sFn, 0, scope, sp)
+						} else if sSlot != nil {
+							args = c.lowerAndCheckCallArgs(ce.Arguments, sSlot.ParamTypes, scope, sp, true)
+						}
+						return wrapStaticCall(&schema.Expr{Kind: "call", Type: retT, Name: callName, Target: targetID, Args: args, Span: sp})
+					}
+				}
+			}
 		}
 
 		// 3d. Instance / receiver method call (including chained optional chains `o?.x.getY()` and `(p?.a.m)!()`)

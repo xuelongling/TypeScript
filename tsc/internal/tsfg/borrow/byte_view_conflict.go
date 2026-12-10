@@ -263,6 +263,7 @@ func (c *Checker) checkFunctionByteViewConflicts(
 
 	liveAfterStmt := map[*schema.Stmt]map[string]bool{}
 	liveAfterCond := map[*schema.Stmt]map[string]bool{}
+	liveAfterUpdate := map[*schema.Stmt]map[string]bool{}
 	var computeBlock func(stmts []schema.Stmt, liveOut map[string]bool, flow livenessFlowCtx) map[string]bool
 	var computeStmt func(st *schema.Stmt, liveOut map[string]bool, flow livenessFlowCtx) map[string]bool
 
@@ -390,6 +391,7 @@ func (c *Checker) checkFunctionByteViewConflicts(
 				}
 				headerLive = next
 			}
+			liveAfterUpdate[st] = copyStringBoolMap(headerLive)
 			if st.Init != nil {
 				return computeStmt(st.Init, headerLive, flow)
 			}
@@ -597,92 +599,102 @@ func (c *Checker) checkFunctionByteViewConflicts(
 		}
 	}
 
+	var checkStmt func(st *schema.Stmt, initialized map[string]bool)
 	var checkStmts func(stmts []schema.Stmt, initialized map[string]bool)
 	checkStmts = func(stmts []schema.Stmt, initialized map[string]bool) {
 		for i := range stmts {
-			st := &stmts[i]
-			la := liveAfterStmt[st]
-			lac := liveAfterCond[st]
-			switch st.Kind {
-			case "var":
-				checkExpr(st.Expr, la, initialized, nil)
-				k := lex.varKeyOfStmt(st)
-				if bvVars[k] != nil {
-					initialized[k] = true
-				}
-			case "expr", "return", "throw":
-				checkExpr(st.Expr, la, initialized, nil)
-			case "block", "labeled", "scratch_scope":
-				checkStmts(st.Body, initialized)
-			case "if":
-				checkExpr(st.Cond, lac, initialized, nil)
-				tInit := copyStringBoolMap(initialized)
-				eInit := copyStringBoolMap(initialized)
-				checkStmts(st.Then, tInit)
-				checkStmts(st.Else, eInit)
-				for k := range tInit {
-					initialized[k] = true
-				}
-				for k := range eInit {
-					initialized[k] = true
-				}
-			case "while":
-				checkExpr(st.Cond, lac, initialized, nil)
-				bInit := copyStringBoolMap(initialized)
-				checkStmts(st.Body, bInit)
-				for k := range bInit {
-					initialized[k] = true
-				}
-			case "do_while":
-				bInit := copyStringBoolMap(initialized)
-				checkStmts(st.Body, bInit)
-				for k := range bInit {
-					initialized[k] = true
-				}
-				checkExpr(st.Cond, lac, initialized, nil)
-			case "for":
-				if st.Init != nil {
-					checkStmts([]schema.Stmt{*st.Init}, initialized)
-				}
-				checkExpr(st.Cond, lac, initialized, nil)
-				bInit := copyStringBoolMap(initialized)
-				checkStmts(st.Body, bInit)
-				for k := range bInit {
-					initialized[k] = true
-				}
-				checkExpr(st.Update, la, initialized, nil)
-			case "for_of", "ecs_for_query":
-				checkExpr(st.Expr, la, initialized, nil)
-				bInit := copyStringBoolMap(initialized)
-				checkStmts(st.Body, bInit)
-				for k := range bInit {
-					initialized[k] = true
-				}
-			case "switch":
-				checkExpr(st.Expr, la, initialized, nil)
-				for ci := range st.Cases {
-					checkExpr(st.Cases[ci].Test, la, initialized, nil)
-					cInit := copyStringBoolMap(initialized)
-					checkStmts(st.Cases[ci].Body, cInit)
-					for k := range cInit {
-						initialized[k] = true
-					}
-				}
-			case "try":
-				tInit := copyStringBoolMap(initialized)
-				checkStmts(st.Body, tInit)
-				for k := range tInit {
-					initialized[k] = true
-				}
-				if st.HasCatch {
-					cInit := copyStringBoolMap(initialized)
-					checkStmts(st.CatchBody, cInit)
-					for k := range cInit {
-						initialized[k] = true
-					}
-				}
-				checkStmts(st.Finally, initialized)
+			checkStmt(&stmts[i], initialized)
+		}
+	}
+	checkStmt = func(st *schema.Stmt, initialized map[string]bool) {
+		if st == nil {
+			return
+		}
+		la := liveAfterStmt[st]
+		lac := liveAfterCond[st]
+		switch st.Kind {
+		case "var":
+			checkExpr(st.Expr, la, initialized, nil)
+			k := lex.varKeyOfStmt(st)
+			if bvVars[k] != nil {
+				initialized[k] = true
 			}
+		case "expr", "return", "throw":
+			checkExpr(st.Expr, la, initialized, nil)
+		case "block", "labeled", "scratch_scope":
+			checkStmts(st.Body, initialized)
+		case "if":
+			checkExpr(st.Cond, lac, initialized, nil)
+			tInit := copyStringBoolMap(initialized)
+			eInit := copyStringBoolMap(initialized)
+			checkStmts(st.Then, tInit)
+			checkStmts(st.Else, eInit)
+			for k := range tInit {
+				initialized[k] = true
+			}
+			for k := range eInit {
+				initialized[k] = true
+			}
+		case "while":
+			checkExpr(st.Cond, lac, initialized, nil)
+			bInit := copyStringBoolMap(initialized)
+			checkStmts(st.Body, bInit)
+			for k := range bInit {
+				initialized[k] = true
+			}
+		case "do_while":
+			bInit := copyStringBoolMap(initialized)
+			checkStmts(st.Body, bInit)
+			for k := range bInit {
+				initialized[k] = true
+			}
+			checkExpr(st.Cond, lac, initialized, nil)
+		case "for":
+			if st.Init != nil {
+				checkStmt(st.Init, initialized)
+			}
+			checkExpr(st.Cond, lac, initialized, nil)
+			bInit := copyStringBoolMap(initialized)
+			checkStmts(st.Body, bInit)
+			for k := range bInit {
+				initialized[k] = true
+			}
+			lau := liveAfterUpdate[st]
+			if lau == nil {
+				lau = la
+			}
+			checkExpr(st.Update, lau, initialized, nil)
+		case "for_of", "ecs_for_query":
+			checkExpr(st.Expr, la, initialized, nil)
+			bInit := copyStringBoolMap(initialized)
+			checkStmts(st.Body, bInit)
+			for k := range bInit {
+				initialized[k] = true
+			}
+		case "switch":
+			checkExpr(st.Expr, la, initialized, nil)
+			for ci := range st.Cases {
+				checkExpr(st.Cases[ci].Test, la, initialized, nil)
+				cInit := copyStringBoolMap(initialized)
+				checkStmts(st.Cases[ci].Body, cInit)
+				for k := range cInit {
+					initialized[k] = true
+				}
+			}
+		case "try":
+			tInit := copyStringBoolMap(initialized)
+			checkStmts(st.Body, tInit)
+			for k := range tInit {
+				initialized[k] = true
+			}
+			if st.HasCatch {
+				cInit := copyStringBoolMap(initialized)
+				checkStmts(st.CatchBody, cInit)
+				for k := range cInit {
+					initialized[k] = true
+				}
+			}
+			checkStmts(st.Finally, initialized)
 		}
 	}
 
