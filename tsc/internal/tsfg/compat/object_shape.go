@@ -386,6 +386,9 @@ func (c *Checker) TypesCanOverlapNonScalar(targetType, armType string) bool {
 	if targetType == armType {
 		return true
 	}
+	if overlap, handled := c.CanVecScratchBinaryOverlap(targetType, armType); handled {
+		return overlap
+	}
 	if (targetType == "Function" && c.IsCallableTypeString(armType)) || (armType == "Function" && c.IsCallableTypeString(targetType)) {
 		return true
 	}

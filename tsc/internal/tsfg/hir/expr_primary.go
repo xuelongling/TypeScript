@@ -407,6 +407,9 @@ func (c *hirCompiler) lowerExpr(node *ast.Node, expectedType string, scope *hirS
 			if val.Type == "void" {
 				c.addError("r01-d-scalar-type", "r01-conversions", "types",
 					"cannot interpolate 'void' in template literal", sf, ts.Expression)
+			} else if types.ScratchTypeHasAny(val.Type) {
+				c.addError("r03-scratch-escape", "r03-scratch", "semantic",
+					fmt.Sprintf("cannot interpolate non-escaping scratch type '%s' in template literal", val.Type), sf, ts.Expression)
 			} else if types.SpanTypeHasAny(val.Type) {
 				c.addError("r01-span-escape", "r01-spans", "types",
 					fmt.Sprintf("cannot interpolate non-escaping view type '%s' in template literal", val.Type), sf, ts.Expression)
@@ -425,6 +428,9 @@ func (c *hirCompiler) lowerExpr(node *ast.Node, expectedType string, scope *hirS
 		return cur
 	case ast.KindConditionalExpression:
 		ce := node.AsConditionalExpression()
+		if fb.inlineStmtBuf != nil && (c.astContainsWithScratchCall(ce.WhenTrue) || c.astContainsWithScratchCall(ce.WhenFalse)) {
+			return c.lowerConditionalWithScratch(ce, expectedType, scope, sp)
+		}
 		cond := c.lowerExpr(ce.Condition, "bool", scope)
 		var thenE, elseE *schema.Expr
 		if expectedType == "" && schema.IsNumericLiteralNode(ce.WhenTrue) && !schema.IsNumericLiteralNode(ce.WhenFalse) {

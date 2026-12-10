@@ -186,9 +186,9 @@ func (c *Checker) typeNodeContainsMutableContainer(tn *ast.Node, tpSet map[strin
 			return false
 		}
 		switch nm {
-		case "Array", "Span", "StorageBuffer", "Set", "Map", "Record":
+		case "Array", "Span", "ScratchSpan", "StorageBuffer", "Set", "Map", "Record":
 			return true
-		case "ReadonlyArray", "ReadSpan", "StorageReadBuffer", "UniformBuffer", "Handle", "Promise", "PromiseLike", "Readonly", "NonNullable":
+		case "ReadonlyArray", "ReadSpan", "ReadScratchSpan", "StorageReadBuffer", "UniformBuffer", "Handle", "Promise", "PromiseLike", "Readonly", "NonNullable":
 			if tr.TypeArguments != nil {
 				for _, a := range tr.TypeArguments.Nodes {
 					if c.typeNodeContainsMutableContainer(a, tpSet, depth+1) {

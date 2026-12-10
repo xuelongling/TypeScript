@@ -87,11 +87,21 @@ func (c *hirCompiler) checkReadonlyPropertyWrite(recvType, prop string, recvNode
 		}
 		if guarded := c.readonlyGuardedMembers[arm]; guarded != nil && guarded[prop] {
 			baseName := arm
-			if td := c.typeByID[arm]; td != nil {
+			if _, ro, ok := compat.ResolveBuiltinField(arm, prop); ok && ro {
+			c.addError(code, rule, "types",
+				fmt.Sprintf("cannot assign to read-only property '%s' on '%s'", prop, arm), sf, diagNode)
+			return
+		}
+		if td := c.typeByID[arm]; td != nil {
 				baseName = td.Name
 			}
 			c.addError(code, rule, "types",
 				fmt.Sprintf("cannot assign to read-only property '%s' on '%s'", prop, baseName), sf, diagNode)
+			return
+		}
+		if _, ro, ok := compat.ResolveBuiltinField(arm, prop); ok && ro {
+			c.addError(code, rule, "types",
+				fmt.Sprintf("cannot assign to read-only property '%s' on '%s'", prop, arm), sf, diagNode)
 			return
 		}
 		if td := c.typeByID[arm]; td != nil {
@@ -723,6 +733,11 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 		return &schema.Expr{Kind: "assign", Type: assignResT, Op: op, Left: lhs, Right: rhs, Span: sp}
 	}
 
+	// Short-circuit `&&`, `||`, `??` when RHS contains inline `withScratch`: hoist to `if` so RHS only runs when selected.
+	if fb.inlineStmtBuf != nil && (op == "&&" || op == "||" || op == "??") && c.astContainsWithScratchCall(be.Right) {
+		return c.lowerShortCircuitWithScratch(be, op, expectedType, scope, sp)
+	}
+
 	// Bidirectional contextual typing for untyped numeric literals (`a + 1` where `a: i8`, `1 + a`, `x < 3.5` where `x: f32`, `a + (c ? 1.0 : 2.0)`)!
 	var lhs, rhs *schema.Expr
 	leftLit := schema.IsNumericLiteralExprNode(be.Left)
@@ -903,6 +918,9 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 			if lhs.Type == "void" {
 				c.addError("r01-d-scalar-type", "r01-conversions", "types",
 					"cannot concatenate 'void' with 'string'", sf, be.Left)
+			} else if types.ScratchTypeHasAny(lhs.Type) {
+				c.addError("r03-scratch-escape", "r03-scratch", "semantic",
+					fmt.Sprintf("cannot coerce non-escaping scratch type '%s' to string", lhs.Type), sf, be.Left)
 			} else if types.SpanTypeHasAny(lhs.Type) {
 				c.addError("r01-span-escape", "r01-spans", "types",
 					fmt.Sprintf("cannot coerce non-escaping view type '%s' to string", lhs.Type), sf, be.Left)
@@ -913,6 +931,9 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 			if rhs.Type == "void" {
 				c.addError("r01-d-scalar-type", "r01-conversions", "types",
 					"cannot concatenate 'void' with 'string'", sf, be.Right)
+			} else if types.ScratchTypeHasAny(rhs.Type) {
+				c.addError("r03-scratch-escape", "r03-scratch", "semantic",
+					fmt.Sprintf("cannot coerce non-escaping scratch type '%s' to string", rhs.Type), sf, be.Right)
 			} else if types.SpanTypeHasAny(rhs.Type) {
 				c.addError("r01-span-escape", "r01-spans", "types",
 					fmt.Sprintf("cannot coerce non-escaping view type '%s' to string", rhs.Type), sf, be.Right)

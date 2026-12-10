@@ -97,6 +97,9 @@ func (c *Checker) IsUnsafeScalarDowncast(tp, ap string, depth int) bool {
 	if IsSyntheticMtp(ap) {
 		return tp != ap && tp != "unknown" && !c.IsEmptyOrTopObject(tp)
 	}
+	if unsafe, handled := c.IsVecScratchBinaryUnsafeDowncast(tp, ap, depth); handled {
+		return unsafe
+	}
 	// 1. Direct top/erased or missing-member cast into a non-nominal layout
 	if c.isNonNominalLayout(tp) {
 		if ap == "void" || c.IsEmptyOrTopObject(ap) {
@@ -612,6 +615,9 @@ func (c *Checker) isTsCovariantSubtype(superT, subT string, depth int) bool {
 	}
 	if prelude.ScalarTypes[superT] || prelude.ScalarTypes[subT] || superT == "string" || subT == "string" || superT == "void" || subT == "void" {
 		return superT == subT
+	}
+	if isSub, handled := c.IsVecScratchBinarySubtype(superT, subT, depth); handled {
+		return isSub
 	}
 	for _, wrap := range []string{"Array", "ReadonlyArray", "ReadSpan", "Span", "Set", "StorageReadBuffer", "StorageBuffer", "UniformBuffer", "Handle", "Promise", "PromiseLike"} {
 		if e1, ok1 := types.ParseGenericArg(superT, wrap); ok1 {

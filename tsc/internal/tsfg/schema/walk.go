@@ -102,7 +102,7 @@ func StmtsContainsMatchingBreak(stmts []Stmt, targetLabel string, matchUnlabeled
 			if StmtsContainsMatchingBreak(st.Then, targetLabel, matchUnlabeled) || StmtsContainsMatchingBreak(st.Else, targetLabel, matchUnlabeled) {
 				return true
 			}
-		case "block", "labeled":
+		case "block", "labeled", "scratch_scope":
 			if StmtsContainsMatchingBreak(st.Body, targetLabel, matchUnlabeled) {
 				return true
 			}

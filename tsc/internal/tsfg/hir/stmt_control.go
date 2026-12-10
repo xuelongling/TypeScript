@@ -45,10 +45,16 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 	case ast.KindVariableStatement:
 		return c.lowerVarDeclList(stmt.AsVariableStatement().DeclarationList, scope)
 	case ast.KindExpressionStatement:
-		ex := c.lowerExpr(stmt.AsExpressionStatement().Expression, "", scope)
-		return []schema.Stmt{{Kind: "expr", Expr: ex, Span: sp}}
+		pre, ex := c.lowerExprWithInlineStmts(fb, stmt.AsExpressionStatement().Expression, "", scope)
+		if len(pre) > 0 && ex != nil && ex.Kind == "undef" && ex.Type == "void" {
+			return pre
+		}
+		return append(pre, schema.Stmt{Kind: "expr", Expr: ex, Span: sp})
 	case ast.KindReturnStatement:
 		rs := stmt.AsReturnStatement()
+		if len(fb.scratchRetStack) > 0 {
+			return c.lowerWithScratchReturn(rs, scope, sp)
+		}
 		if fb.fn.Kind == "constructor" {
 			if rs.Expression != nil {
 				c.addError("r01-unsupported-ctor-return", "r01-classes", "types",
@@ -57,6 +63,7 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 			}
 			return []schema.Stmt{{Kind: "return", Expr: &schema.Expr{Kind: "this", Type: fb.ownerClass, Span: sp}, Span: sp}}
 		}
+		var pre []schema.Stmt
 		var ex *schema.Expr
 		if rs.Expression != nil {
 			expected := fb.fn.ReturnType
@@ -68,19 +75,19 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 					expected = inner
 				}
 			}
-			ex = c.lowerExpr(rs.Expression, expected, scope)
+			pre, ex = c.lowerExprWithInlineStmts(fb, rs.Expression, expected, scope)
 			c.checkScalarCompat(expected, ex.Type, sf, rs.Expression)
 		}
-		return []schema.Stmt{{Kind: "return", Expr: ex, Span: sp}}
+		return append(pre, schema.Stmt{Kind: "return", Expr: ex, Span: sp})
 	case ast.KindIfStatement:
 		ifs := stmt.AsIfStatement()
-		cond := c.lowerExpr(ifs.Expression, "bool", scope)
+		condPre, cond := c.lowerExprWithInlineStmts(fb, ifs.Expression, "bool", scope)
 		thenStmts := c.lowerStmt(ifs.ThenStatement, newHirScope(scope, fb, false), "")
 		var elseStmts []schema.Stmt
 		if ifs.ElseStatement != nil {
 			elseStmts = c.lowerStmt(ifs.ElseStatement, newHirScope(scope, fb, false), "")
 		}
-		return []schema.Stmt{{Kind: "if", Cond: cond, Then: thenStmts, Else: elseStmts, Span: sp}}
+		return append(condPre, schema.Stmt{Kind: "if", Cond: cond, Then: thenStmts, Else: elseStmts, Span: sp})
 	case ast.KindWhileStatement:
 		ws := stmt.AsWhileStatement()
 		cond := c.lowerExpr(ws.Expression, "bool", scope)
@@ -126,7 +133,7 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 	case ast.KindForOfStatement:
 		fo := stmt.AsForInOrOfStatement()
 		loopScope := newHirScope(scope, fb, true)
-		iterExpr := c.lowerExpr(fo.Expression, "", scope)
+		iterPre, iterExpr := c.lowerExprWithInlineStmts(fb, fo.Expression, "", scope)
 
 		// Detect `@system` ECS Query loop: `for (const [p, v] of q)` (including local query aliases `const q2 = q`)
 		_, isQueryIter := types.ParseGenericArg(types.RemoveNullishUnion(iterExpr.Type), "Query")
@@ -186,10 +193,10 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 					"@system query loop must destructure the component tuple directly: for (const [c0, ...] of query)", sf, stmt)
 			}
 			body := c.lowerStmt(fo.Statement, loopScope, "")
-			return []schema.Stmt{{
+			return append(iterPre, schema.Stmt{
 				Kind: "ecs_for_query", Label: label, Expr: iterExpr,
 				IterVars: iterVars, IterTypes: iterTypes, Body: body, Span: sp,
-			}}
+			})
 		}
 
 		// Standard `for (const x of arr)` / `for (const [a, b] of tuples)` / `for (const x of tup)` / `for (const x of arrUnion)`
@@ -429,14 +436,14 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 			iterCaptured = iterBind.captured
 			iterEnvSlot = iterBind.envSlot
 		}
-		return []schema.Stmt{{
+		return append(iterPre, schema.Stmt{
 			Kind: "for_of", Label: label, Name: varName, Type: elemType, Expr: iterExpr,
 			Captured: iterCaptured, EnvSlot: iterEnvSlot,
 			Body: body, FreshEnv: loopScope.loopEnv || c.loopFreshEnvs[stmt], Span: sp,
-		}}
+		})
 	case ast.KindSwitchStatement:
 		sw := stmt.AsSwitchStatement()
-		disc := c.lowerExpr(sw.Expression, "", scope)
+		discPre, disc := c.lowerExprWithInlineStmts(fb, sw.Expression, "", scope)
 		var cases []schema.SwitchCase
 		if sw.CaseBlock != nil {
 			for _, cl := range sw.CaseBlock.AsCaseBlock().Clauses.Nodes {
@@ -456,7 +463,7 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 				cases = append(cases, schema.SwitchCase{Test: testExpr, Body: cBody, Span: schema.NodeSpan(sf, cl)})
 			}
 		}
-		return []schema.Stmt{{Kind: "switch", Label: label, Expr: disc, Cases: cases, Span: sp}}
+		return append(discPre, schema.Stmt{Kind: "switch", Label: label, Expr: disc, Cases: cases, Span: sp})
 	case ast.KindBreakStatement:
 		lbl := ""
 		if bs := stmt.AsBreakStatement(); bs.Label != nil {
@@ -471,8 +478,8 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 		return []schema.Stmt{{Kind: "continue", Label: lbl, Span: sp}}
 	case ast.KindThrowStatement:
 		fb.effects["throw"] = true
-		ex := c.lowerExpr(stmt.AsThrowStatement().Expression, "", scope)
-		return []schema.Stmt{{Kind: "throw", Expr: ex, Span: sp}}
+		pre, ex := c.lowerExprWithInlineStmts(fb, stmt.AsThrowStatement().Expression, "", scope)
+		return append(pre, schema.Stmt{Kind: "throw", Expr: ex, Span: sp})
 	case ast.KindTryStatement:
 		fb.effects["try_stmt"] = true
 		ts := stmt.AsTryStatement()
@@ -574,7 +581,9 @@ func (c *hirCompiler) lowerVarDeclList(listNode *ast.Node, scope *hirScope) []sc
 				if vd.Type != nil {
 					ctxTarget = varType
 				}
-				initExpr = c.lowerExpr(vd.Initializer, ctxTarget, scope)
+				var pre []schema.Stmt
+				pre, initExpr = c.lowerExprWithInlineStmts(scope.fn, vd.Initializer, ctxTarget, scope)
+				out = append(out, pre...)
 				if vd.Type != nil {
 					c.checkScalarCompat(varType, initExpr.Type, sf, vd.Initializer)
 				} else if initExpr.Type != "" && (initExpr.Type != "unknown" || initExpr.Kind == "nullish" || initExpr.Kind == "binary" || initExpr.Kind == "ternary") {
@@ -602,7 +611,9 @@ func (c *hirCompiler) lowerVarDeclList(listNode *ast.Node, scope *hirScope) []sc
 			}
 			var initExpr *schema.Expr
 			if vd.Initializer != nil {
-				initExpr = c.lowerExpr(vd.Initializer, declType, scope)
+				var pre []schema.Stmt
+				pre, initExpr = c.lowerExprWithInlineStmts(scope.fn, vd.Initializer, declType, scope)
+				out = append(out, pre...)
 				if declType != "" {
 					c.checkScalarCompat(declType, initExpr.Type, sf, vd.Initializer)
 				}

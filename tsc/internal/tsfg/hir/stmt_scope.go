@@ -149,7 +149,7 @@ func stmtsContainsMatchingContinue(stmts []schema.Stmt, targetLabel string, matc
 			if stmtsContainsMatchingContinue(st.Then, targetLabel, matchUnlabeled) || stmtsContainsMatchingContinue(st.Else, targetLabel, matchUnlabeled) {
 				return true
 			}
-		case "block", "labeled":
+		case "block", "labeled", "scratch_scope":
 			if stmtsContainsMatchingContinue(st.Body, targetLabel, matchUnlabeled) {
 				return true
 			}
@@ -186,7 +186,7 @@ func stmtsAlwaysTerminate(stmts []schema.Stmt) bool {
 			if st.Expr != nil && st.Expr.Kind == "call" && st.Expr.Type == "never" {
 				return true
 			}
-		case "block", "labeled":
+		case "block", "labeled", "scratch_scope":
 			if stmtsAlwaysTerminate(st.Body) && (st.Label == "" || !schema.StmtsContainsMatchingBreak(st.Body, st.Label, false)) {
 				return true
 			}

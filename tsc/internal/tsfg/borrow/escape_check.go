@@ -547,6 +547,9 @@ func (c *Checker) CheckSpanBorrowSafety() {
 		// Enforce S5 strict lexical non-escape whitelist on @system ecs_for_query component row bindings.
 		c.checkEcsQueryRowEscapes(hf, transitiveCaptures)
 	}
+
+	// Enforce E1 ScratchArena/ScratchSpan element & escape safety and E2 ByteReader/ByteWriter active-borrow tracking.
+	c.checkScratchAndByteViewSafety(summaries, transitiveCaptures)
 }
 
 func (c *Checker) checkEcsQueryRowEscapes(hf *schema.Function, transitiveCaptures map[string][]schema.Capture) {
@@ -726,6 +729,12 @@ func (c *Checker) checkEcsQueryRowEscapes(hf *schema.Function, transitiveCapture
 			checkStmts(st.Body, loopRows)
 		case "block", "labeled":
 			checkStmts(st.Body, rows)
+		case "scratch_scope":
+			bodyRows := cloneRows(rows)
+			if st.Name != "" {
+				delete(bodyRows, st.Name)
+			}
+			checkStmts(st.Body, bodyRows)
 		case "switch":
 			checkExpr(st.Expr, rows)
 			swRows := cloneRows(rows)
@@ -819,8 +828,12 @@ func (c *Checker) computeTransitiveClosureCaptures() map[string][]schema.Capture
 				scanExpr(st.Expr, sc)
 			case "expr", "return", "throw":
 				scanExpr(st.Expr, sc)
-			case "block", "labeled":
-				scanStmts(st.Body, cloneScope(sc))
+			case "block", "labeled", "scratch_scope":
+				subSc := cloneScope(sc)
+				if st.Kind == "scratch_scope" && st.Name != "" {
+					subSc[st.Name] = true
+				}
+				scanStmts(st.Body, subSc)
 			case "if":
 				scanExpr(st.Cond, sc)
 				scanStmts(st.Then, cloneScope(sc))

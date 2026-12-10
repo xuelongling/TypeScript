@@ -53,7 +53,7 @@ func (c *hirCompiler) isUniformManagedSpanElem(t string) bool {
 }
 
 func (c *hirCompiler) isValuePlaneType(t string) bool {
-	if prelude.ScalarTypes[t] {
+	if prelude.ScalarTypes[t] || prelude.IsVecMathType(t) {
 		return true
 	}
 	if baseID := c.readonlyViewBase[t]; baseID != "" && baseID != t {
@@ -367,7 +367,7 @@ func (c *hirCompiler) isManagedRefType(t string) bool {
 		if part == "" || part == "undefined" || part == "null" || part == "void" || part == "never" || part == "unknown" {
 			continue
 		}
-		if prelude.ScalarTypes[part] || part == "StringView" {
+		if prelude.ScalarTypes[part] || part == "StringView" || part == "ScratchArena" || prelude.IsByteViewType(part) || prelude.IsVecMathType(part) {
 			continue
 		}
 		if part == "string" || part == "Function" || strings.HasPrefix(part, "Array<") || strings.HasPrefix(part, "ReadonlyArray<") ||
@@ -383,6 +383,18 @@ func (c *hirCompiler) isManagedRefType(t string) bool {
 			continue
 		}
 		if el, ok := types.ParseGenericArg(part, "Span"); ok {
+			if c.isManagedRefType(el) {
+				return true
+			}
+			continue
+		}
+		if el, ok := types.ParseGenericArg(part, "ReadScratchSpan"); ok {
+			if c.isManagedRefType(el) {
+				return true
+			}
+			continue
+		}
+		if el, ok := types.ParseGenericArg(part, "ScratchSpan"); ok {
 			if c.isManagedRefType(el) {
 				return true
 			}
@@ -412,7 +424,7 @@ func (c *hirCompiler) isManagedRefType(t string) bool {
 }
 
 func (c *hirCompiler) isAbiSafeType(t string) bool {
-	if prelude.ScalarTypes[t] || t == "StringView" {
+	if prelude.ScalarTypes[t] || t == "StringView" || prelude.IsVecMathType(t) {
 		return true
 	}
 	if baseID := c.readonlyViewBase[t]; baseID != "" && baseID != t {

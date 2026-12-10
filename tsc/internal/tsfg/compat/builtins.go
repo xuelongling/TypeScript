@@ -85,6 +85,9 @@ func ResolveBuiltinField(actualType, name string) (string, bool, bool) {
 			return elems[idx], isRO, true
 		}
 	}
+	if ty, ro, ok := ResolveVecOrBinaryBuiltinField(actualType, name); ok {
+		return ty, ro, true
+	}
 	return "", false, false
 }
 
@@ -189,6 +192,9 @@ func ResolveBuiltinMethod(actualType, name string) ([]string, string, bool) {
 			return []string{elem}, "bool", true
 		}
 		return nil, "", false
+	}
+	if ps, rt, ok := ResolveVecOrBinaryBuiltinMethod(actualType, name); ok {
+		return ps, rt, true
 	}
 	return nil, "", false
 }

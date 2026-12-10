@@ -12,7 +12,7 @@ import (
 
 // SingleArgContainers lists built-in single-parameter container types.
 var SingleArgContainers = []string{
-	"Array", "ReadonlyArray", "ReadSpan", "Span", "Set", "ReadonlySet",
+	"Array", "ReadonlyArray", "ReadSpan", "Span", "ReadScratchSpan", "ScratchSpan", "Set", "ReadonlySet",
 	"StorageReadBuffer", "StorageBuffer", "UniformBuffer", "Handle", "Promise", "PromiseLike",
 }
 
@@ -357,15 +357,18 @@ func IsReadOnlyIndexableType(t string) bool {
 	if _, ok := ParseGenericArg(t, "ReadSpan"); ok {
 		return true
 	}
+	if _, ok := ParseGenericArg(t, "ReadScratchSpan"); ok {
+		return true
+	}
 	if _, ok := ParseGenericArg(t, "StorageReadBuffer"); ok {
 		return true
 	}
 	return false
 }
 
-// IsKnownBuiltinContainer reports whether t is a known built-in container, string, StringView, or tuple.
+// IsKnownBuiltinContainer reports whether t is a known built-in container, value-plane builtin, view, string, or tuple.
 func IsKnownBuiltinContainer(t string) bool {
-	if t == "string" || t == "StringView" {
+	if t == "string" || t == "StringView" || t == "ScratchArena" || prelude.IsByteViewType(t) || prelude.IsVecMathType(t) {
 		return true
 	}
 	for _, wrap := range SingleArgContainers {
@@ -414,9 +417,9 @@ func ExtractPromiseElem(t string) (string, bool) {
 	return ParseGenericArg(t, "PromiseLike")
 }
 
-// ExtractIndexableElem extracts element type from Array, ReadonlyArray, Span, ReadSpan, StorageBuffer, StorageReadBuffer.
+// ExtractIndexableElem extracts element type from Array, ReadonlyArray, Span, ReadSpan, ScratchSpan, ReadScratchSpan, StorageBuffer, StorageReadBuffer.
 func ExtractIndexableElem(t string) (string, bool) {
-	for _, wrap := range []string{"Array", "ReadonlyArray", "Span", "ReadSpan", "StorageBuffer", "StorageReadBuffer"} {
+	for _, wrap := range []string{"Array", "ReadonlyArray", "Span", "ReadSpan", "ScratchSpan", "ReadScratchSpan", "StorageBuffer", "StorageReadBuffer"} {
 		if el, ok := ParseGenericArg(t, wrap); ok {
 			return el, true
 		}
@@ -449,7 +452,9 @@ func ExtractScalarMembers(t string) []string {
 	return out
 }
 
-// IsDirectSpanType extracts element type and mutability from ReadSpan<T>, Span<T>, or StringView.
+// IsDirectSpanType extracts element type and mutability from ReadSpan<T>, Span<T>, StringView, ByteReader, or ByteWriter.
+// Note: ScratchSpan<T> and ReadScratchSpan<T> are intentionally excluded here so scratch escape diagnostics
+// always emit `r03-scratch-escape` via dedicated scratch checks rather than `r01-span-escape`.
 func IsDirectSpanType(t string) (elem string, isMut bool, ok bool) {
 	if el, okR := ParseGenericArg(t, "ReadSpan"); okR {
 		return el, false, true
@@ -460,7 +465,70 @@ func IsDirectSpanType(t string) (elem string, isMut bool, ok bool) {
 	if t == "StringView" {
 		return "string", false, true
 	}
+	if t == "ByteReader" {
+		return "u8", false, true
+	}
+	if t == "ByteWriter" {
+		return "u8", true, true
+	}
 	return "", false, false
+}
+
+// IsDirectScratchSpanType extracts element type and mutability from ReadScratchSpan<T> or ScratchSpan<T>.
+func IsDirectScratchSpanType(t string) (elem string, isMut bool, ok bool) {
+	if el, okR := ParseGenericArg(t, "ReadScratchSpan"); okR {
+		return el, false, true
+	}
+	if el, okM := ParseGenericArg(t, "ScratchSpan"); okM {
+		return el, true, true
+	}
+	return "", false, false
+}
+
+// IsScratchType reports whether a single non-union type is ScratchArena, ScratchSpan<T>, or ReadScratchSpan<T>.
+func IsScratchType(t string) bool {
+	if t == "ScratchArena" {
+		return true
+	}
+	_, _, ok := IsDirectScratchSpanType(t)
+	return ok
+}
+
+// ScratchTypeHasAny reports whether any union arm of ty is ScratchArena, ScratchSpan<T>, or ReadScratchSpan<T>.
+func ScratchTypeHasAny(ty string) bool {
+	for _, arm := range SplitUnionTopLevel(ty) {
+		if IsScratchType(arm) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsDirectByteViewType extracts mutability for ByteReader (false) or ByteWriter (true).
+func IsDirectByteViewType(t string) (isMut bool, ok bool) {
+	switch t {
+	case "ByteReader":
+		return false, true
+	case "ByteWriter":
+		return true, true
+	default:
+		return false, false
+	}
+}
+
+// ByteViewTypeHasAny reports whether any union arm of ty is ByteReader or ByteWriter.
+func ByteViewTypeHasAny(ty string) bool {
+	for _, arm := range SplitUnionTopLevel(ty) {
+		if _, ok := IsDirectByteViewType(arm); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// IsVecMathType reports whether t is a built-in value-plane math type (Vec2f..Mat4f).
+func IsVecMathType(t string) bool {
+	return prelude.IsVecMathType(t)
 }
 
 // SpanTypeIsMut reports whether any arm of ty is a mutable Span<T>.

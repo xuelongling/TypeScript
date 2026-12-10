@@ -26,10 +26,48 @@ func TestSourceAndPathHelpers(t *testing.T) {
 		"declare function no_host_io<F>(target: F, context?: unknown): void;",
 		"declare function must_use<F>(target: F, context?: unknown): void;",
 		"declare function assertNever(value: never, message?: string): never;",
+		"interface ReadScratchSpan<T>",
+		"interface ScratchSpan<T>",
+		"interface ScratchArena",
+		"declare function withScratch<R>(body: (arena: ScratchArena) => R): R;",
+		"interface Vec2f",
+		"interface Vec3f",
+		"interface Vec4f",
+		"interface Quatf",
+		"interface Mat4f",
+		"declare function vec2f(x: f32, y: f32): Vec2f;",
+		"declare function vec3f(x: f32, y: f32, z: f32): Vec3f;",
+		"declare function vec4f(x: f32, y: f32, z: f32, w: f32): Vec4f;",
+		"declare function quatfIdentity(): Quatf;",
+		"declare function quatfFromAxisAngle(axis: Vec3f, angleRad: f32): Quatf;",
+		"declare function mat4fIdentity(): Mat4f;",
+		"declare function mat4fPerspective(fovYRad: f32, aspect: f32, near: f32, far: f32): Mat4f;",
+		"declare function mat4fTRS(translation: Vec3f, rotation: Quatf, scale: Vec3f): Mat4f;",
+		"declare function vecAdd<V extends Vec2f | Vec3f | Vec4f>(a: V, b: V): V;",
+		"declare function vecClamp<V extends Vec2f | Vec3f | Vec4f>(v: V, min: V, max: V): V;",
+		"declare function quatMul(a: Quatf, b: Quatf): Quatf;",
+		"declare function quatSlerp(a: Quatf, b: Quatf, t: f32): Quatf;",
+		"declare function quatRotateVec3(q: Quatf, v: Vec3f): Vec3f;",
+		"declare function mat4Mul(a: Mat4f, b: Mat4f): Mat4f;",
+		"declare function mat4Transpose(m: Mat4f): Mat4f;",
+		"declare function mat4TransformVec4(m: Mat4f, v: Vec4f): Vec4f;",
+		"interface ByteReader",
+		"interface ByteWriter",
+		"declare function byteReader(view: ReadSpan<u8> | ReadScratchSpan<u8>): ByteReader;",
+		"declare function byteWriter(view: Span<u8> | ScratchSpan<u8>): ByteWriter;",
 	} {
 		if !strings.Contains(src, want) {
 			t.Errorf("Source() missing expected declaration %q", want)
 		}
+	}
+	if !IsVecMathType("Vec3f") || !IsVecMathType("Mat4f") || IsVecMathType("f32") {
+		t.Fatalf("IsVecMathType checks failed")
+	}
+	if !IsScratchTypeName("ScratchArena") || !IsScratchTypeName("ScratchSpan") || !IsScratchTypeName("ReadScratchSpan") || IsScratchTypeName("Span") {
+		t.Fatalf("IsScratchTypeName checks failed")
+	}
+	if !IsByteViewType("ByteReader") || !IsByteViewType("ByteWriter") || IsByteViewType("StringView") {
+		t.Fatalf("IsByteViewType checks failed")
 	}
 	if !IsPath(Path) || !IsPath("C:"+Path) || IsPath("/src/main.ts") {
 		t.Fatalf("IsPath checks failed")

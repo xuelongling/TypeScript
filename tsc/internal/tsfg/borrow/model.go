@@ -753,7 +753,7 @@ func blockMustTerminateWithLabels(stmts []schema.Stmt, innerLabels map[string]bo
 			if st.Label == "" || !innerLabels[st.Label] {
 				return true
 			}
-		case "block", "labeled":
+		case "block", "labeled", "scratch_scope":
 			nextLabels := innerLabels
 			if st.Label != "" {
 				if schema.StmtsContainsMatchingBreak(st.Body, st.Label, false) {
@@ -820,7 +820,7 @@ func collectEscapingExits(stmts []schema.Stmt, inLoop, inSwitch bool, innerLabel
 				}
 				out.continueLabels[st.Label] = true
 			}
-		case "block", "labeled":
+		case "block", "labeled", "scratch_scope":
 			nextLabels := innerLabels
 			if st.Label != "" {
 				nextLabels = copyStringBoolMap(innerLabels)
@@ -1004,6 +1004,12 @@ func resolveHirLexicalKeys(hf *schema.Function, transitiveCaptures map[string][]
 			resolveExpr(st.Expr, sc)
 		case "block", "labeled":
 			resolveStmts(st.Body, newChild(sc))
+		case "scratch_scope":
+			bodySc := newChild(sc)
+			if st.Name != "" {
+				out.stmtKey[st] = declare(bodySc, st.Name)
+			}
+			resolveStmts(st.Body, bodySc)
 		case "if":
 			resolveExpr(st.Cond, sc)
 			resolveStmts(st.Then, newChild(sc))

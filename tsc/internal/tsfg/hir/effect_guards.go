@@ -129,7 +129,8 @@ func (c *hirCompiler) requiresValueBox(srcTy, targetTy string) bool {
 // isManagedHeapRefType reports whether a value of type ty may hold a GC-managed heap reference.
 func (c *hirCompiler) isManagedHeapRefType(ty string) bool {
 	if ty == "" || ty == "void" || ty == "never" || ty == "null" || ty == "undefined" ||
-		ty == "bool" || ty == "boolean" || ty == "StringView" || prelude.ScalarTypes[ty] {
+		ty == "bool" || ty == "boolean" || ty == "StringView" || ty == "ScratchArena" ||
+		prelude.ScalarTypes[ty] || prelude.IsVecMathType(ty) || prelude.IsByteViewType(ty) {
 		return false
 	}
 	if base := c.readonlyViewBase[ty]; base != "" && base != ty {
@@ -149,6 +150,7 @@ func (c *hirCompiler) isManagedHeapRefType(ty string) bool {
 		return true
 	}
 	if strings.HasPrefix(clean, "Span<") || strings.HasPrefix(clean, "ReadSpan<") ||
+		strings.HasPrefix(clean, "ScratchSpan<") || strings.HasPrefix(clean, "ReadScratchSpan<") ||
 		strings.HasPrefix(clean, "Handle<") || strings.HasPrefix(clean, "Query<") ||
 		strings.HasPrefix(clean, "StorageBuffer<") || strings.HasPrefix(clean, "StorageReadBuffer<") ||
 		strings.HasPrefix(clean, "UniformBuffer<") {
@@ -249,6 +251,14 @@ func (c *hirCompiler) resolveContainerElemTypes(recvType string, idxExpr *schema
 			continue
 		}
 		if el, ok := types.ParseGenericArg(clean, "ReadSpan"); ok {
+			out = append(out, el)
+			continue
+		}
+		if el, ok := types.ParseGenericArg(clean, "ScratchSpan"); ok {
+			out = append(out, el)
+			continue
+		}
+		if el, ok := types.ParseGenericArg(clean, "ReadScratchSpan"); ok {
 			out = append(out, el)
 			continue
 		}
@@ -836,7 +846,7 @@ func (c *hirCompiler) findFirstCallSiteSpan(hf *schema.Function, targetID string
 		if found.File != "" {
 			return
 		}
-		if (e.Kind == "call" || e.Kind == "method_call" || e.Kind == "super_method" || e.Kind == "super_ctor" || e.Kind == "opt_call" || e.Kind == "new" || e.Kind == "prop_get" || e.Kind == "prop_set") && e.Target == targetID {
+		if (e.Kind == "call" || e.Kind == "method_call" || e.Kind == "super_method" || e.Kind == "super_ctor" || e.Kind == "opt_call" || e.Kind == "new" || e.Kind == "prop_get" || e.Kind == "prop_set" || e.Kind == "scratch_op") && e.Target == targetID {
 			if e.Span.File != "" {
 				found = e.Span
 			}

@@ -1,0 +1,369 @@
+// SPDX-License-Identifier: Apache-2.0
+// Typing, member resolution, assignability, and cast soundness for E1 scratch views and E2 SIMD math / binary codec builtins.
+package compat
+
+import (
+	"fmt"
+
+	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/tsfg/prelude"
+	"github.com/microsoft/typescript-go/internal/tsfg/types"
+)
+
+// ResolveVecOrBinaryBuiltinField resolves readonly fields on Vec2f..Mat4f, ScratchSpan/ReadScratchSpan, and ByteReader/ByteWriter.
+func ResolveVecOrBinaryBuiltinField(actualType, name string) (string, bool, bool) {
+	switch actualType {
+	case "Vec2f":
+		switch name {
+		case "x", "y":
+			return "f32", true, true
+		case "__tsfgVecKind":
+			return "string", true, true
+		}
+		return "", false, false
+	case "Vec3f":
+		switch name {
+		case "x", "y", "z":
+			return "f32", true, true
+		case "__tsfgVecKind":
+			return "string", true, true
+		}
+		return "", false, false
+	case "Vec4f", "Quatf":
+		switch name {
+		case "x", "y", "z", "w":
+			return "f32", true, true
+		case "__tsfgVecKind":
+			return "string", true, true
+		}
+		return "", false, false
+	case "Mat4f":
+		switch name {
+		case "c0", "c1", "c2", "c3":
+			return "Vec4f", true, true
+		case "__tsfgVecKind":
+			return "string", true, true
+		}
+		return "", false, false
+	case "ByteReader", "ByteWriter":
+		if name == "offset" || name == "remaining" {
+			return "u32", true, true
+		}
+		return "", false, false
+	}
+	if _, _, ok := types.IsDirectScratchSpanType(actualType); ok {
+		if name == "length" {
+			return "u32", true, true
+		}
+		return "", false, false
+	}
+	return "", false, false
+}
+
+// ResolveVecOrBinaryBuiltinMethod resolves method signatures on ScratchArena, ByteReader, and ByteWriter.
+func ResolveVecOrBinaryBuiltinMethod(actualType, name string) ([]string, string, bool) {
+	switch actualType {
+	case "ScratchArena":
+		switch name {
+		case "allocSpan":
+			return []string{"u32"}, "", true
+		case "allocReadSpan":
+			return nil, "", true
+		}
+		return nil, "", false
+	case "ByteReader":
+		switch name {
+		case "seek":
+			return []string{"u32"}, "void", true
+		case "readU8":
+			return nil, "u8", true
+		case "readI8":
+			return nil, "i8", true
+		case "readU16LE", "readU16BE":
+			return nil, "u16", true
+		case "readI16LE", "readI16BE":
+			return nil, "i16", true
+		case "readI32LE", "readI32BE":
+			return nil, "i32", true
+		case "readU32LE", "readU32BE":
+			return nil, "u32", true
+		case "readI64LE", "readI64BE":
+			return nil, "i64", true
+		case "readU64LE", "readU64BE":
+			return nil, "u64", true
+		case "readF32LE", "readF32BE":
+			return nil, "f32", true
+		case "readF64LE", "readF64BE":
+			return nil, "f64", true
+		}
+		return nil, "", false
+	case "ByteWriter":
+		switch name {
+		case "seek":
+			return []string{"u32"}, "void", true
+		case "writeU8":
+			return []string{"u8"}, "void", true
+		case "writeI8":
+			return []string{"i8"}, "void", true
+		case "writeU16LE", "writeU16BE":
+			return []string{"u16"}, "void", true
+		case "writeI16LE", "writeI16BE":
+			return []string{"i16"}, "void", true
+		case "writeI32LE", "writeI32BE":
+			return []string{"i32"}, "void", true
+		case "writeU32LE", "writeU32BE":
+			return []string{"u32"}, "void", true
+		case "writeI64LE", "writeI64BE":
+			return []string{"i64"}, "void", true
+		case "writeU64LE", "writeU64BE":
+			return []string{"u64"}, "void", true
+		case "writeF32LE", "writeF32BE":
+			return []string{"f32"}, "void", true
+		case "writeF64LE", "writeF64BE":
+			return []string{"f64"}, "void", true
+		}
+		return nil, "", false
+	}
+	return nil, "", false
+}
+
+// CheckVecScratchBinaryErasure rejects widening/erasing ScratchArena, ScratchSpan<T>, or ReadScratchSpan<T>
+// into any non-scratch target (including `unknown`, `{}`, `Span<T>`, `ReadSpan<T>`, or `Array<T>`).
+func (c *Checker) CheckVecScratchBinaryErasure(expected, actual string, sf *ast.SourceFile, node *ast.Node) bool {
+	if types.ScratchTypeHasAny(actual) && expected != "never" && !types.ScratchTypeHasAny(expected) {
+		c.host.AddError("r03-scratch-escape", "r03-scratch", "semantic",
+			fmt.Sprintf("non-escaping scratch type '%s' cannot be widened or converted to non-scratch type '%s'", actual, expected), sf, node)
+		return true
+	}
+	if types.IsScratchType(expected) && !types.ScratchTypeHasAny(actual) && actual != "never" && len(types.SplitUnionTopLevel(actual)) == 1 {
+		c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
+			fmt.Sprintf("cannot assign non-scratch type '%s' to scratch type '%s'", actual, expected), sf, node)
+		return true
+	}
+	return false
+}
+
+// IsVecScratchBinaryUnionArmMatch restricts union arm matching so scratch views, byte views, and nominal vec math types
+// only match compatible arms (preventing spurious cross-arm diagnostics between ScratchSpan<T> and GC Span<T>).
+func (c *Checker) IsVecScratchBinaryUnionArmMatch(expectedArm, actual string) (matched bool, handled bool) {
+	expScratch := types.IsScratchType(expectedArm)
+	actScratch := types.IsScratchType(actual)
+	if expScratch || actScratch {
+		if !expScratch || !actScratch {
+			return false, true
+		}
+		if expectedArm == "ScratchArena" || actual == "ScratchArena" {
+			return expectedArm == actual, true
+		}
+		_, _, ok1 := types.IsDirectScratchSpanType(expectedArm)
+		_, _, ok2 := types.IsDirectScratchSpanType(actual)
+		return ok1 && ok2, true
+	}
+	if prelude.IsByteViewType(expectedArm) || prelude.IsByteViewType(actual) {
+		return expectedArm == actual || (expectedArm == "ByteWriter" && actual == "ByteReader"), true
+	}
+	if types.IsVecMathType(expectedArm) {
+		return expectedArm == actual, true
+	}
+	if types.IsVecMathType(actual) {
+		if pTD := c.typeByID[expectedArm]; pTD != nil {
+			return c.BuiltinHasStructuralShape(actual, pTD), true
+		}
+		return expectedArm == actual, true
+	}
+	return false, false
+}
+
+// CheckVecScratchBinarySingleArm enforces exact nominal/capability rules for single-arm E1/E2 types.
+func (c *Checker) CheckVecScratchBinarySingleArm(expected, actual string, sf *ast.SourceFile, node *ast.Node, depth int) bool {
+	// 1. ScratchArena & ScratchSpan<T> / ReadScratchSpan<T>
+	if expected == "ScratchArena" || actual == "ScratchArena" {
+		if expected != actual && actual != "never" {
+			c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
+				fmt.Sprintf("cannot convert '%s' to '%s'", actual, expected), sf, node)
+		}
+		return true
+	}
+	if e1, mut1, ok1 := types.IsDirectScratchSpanType(expected); ok1 {
+		if e2, mut2, ok2 := types.IsDirectScratchSpanType(actual); ok2 {
+			if mut1 && !mut2 {
+				c.host.AddError("r01-span-readonly", "r01-spans", "types",
+					fmt.Sprintf("cannot assign read-only scratch span '%s' to mutable target '%s'", actual, expected), sf, node)
+				return true
+			}
+			if mut1 {
+				c.CheckMutableSlotInvariant(e1, e2, sf, node, depth)
+			} else {
+				c.CheckScalarCompatDepth(e1, e2, sf, node, depth+1)
+			}
+			return true
+		}
+		if actual != "never" {
+			c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
+				fmt.Sprintf("cannot assign non-scratch type '%s' to scratch span '%s'", actual, expected), sf, node)
+		}
+		return true
+	}
+	if _, _, ok2 := types.IsDirectScratchSpanType(actual); ok2 {
+		c.host.AddError("r03-scratch-escape", "r03-scratch", "semantic",
+			fmt.Sprintf("non-escaping scratch type '%s' cannot be converted to '%s'", actual, expected), sf, node)
+		return true
+	}
+
+	// 2. ByteReader & ByteWriter (nominal non-escaping binary cursor views)
+	if prelude.IsByteViewType(expected) || prelude.IsByteViewType(actual) {
+		if expected == actual || actual == "never" {
+			return true
+		}
+		if expected == "ByteWriter" && actual == "ByteReader" {
+			c.host.AddError("r01-span-readonly", "r01-spans", "types",
+				"cannot assign read-only 'ByteReader' to mutable 'ByteWriter'", sf, node)
+			return true
+		}
+		c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
+			fmt.Sprintf("cannot convert '%s' to '%s'", actual, expected), sf, node)
+		return true
+	}
+
+	// 3. Nominal value-plane math types: Vec2f, Vec3f, Vec4f, Quatf, Mat4f
+	if types.IsVecMathType(expected) {
+		if actual != expected && actual != "never" {
+			c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
+				fmt.Sprintf("cannot convert '%s' to nominal value-plane math type '%s'", actual, expected), sf, node)
+		}
+		return true
+	}
+	if types.IsVecMathType(actual) {
+		if expected == actual || expected == "unknown" || c.IsEmptyOrTopObject(expected) {
+			return true
+		}
+		if c.typeByID[expected] != nil {
+			// Delegate to assignability's builtin-vs-TypeDecl check (rejects nominal class/value/component and mutable properties).
+			return false
+		}
+		c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
+			fmt.Sprintf("cannot convert value-plane math type '%s' to '%s'", actual, expected), sf, node)
+		return true
+	}
+
+	return false
+}
+
+// CheckVecScratchBinaryCast validates `as` casts involving scratch views, byte views, and nominal SIMD math types.
+func (c *Checker) CheckVecScratchBinaryCast(targetType, actual string, sf *ast.SourceFile, node *ast.Node) bool {
+	if types.ScratchTypeHasAny(actual) && targetType != "never" && !types.ScratchTypeHasAny(targetType) {
+		c.host.AddError("r03-scratch-escape", "r03-scratch", "semantic",
+			fmt.Sprintf("'as %s' cannot widen or erase non-escaping scratch type '%s'", targetType, actual), sf, node)
+		return true
+	}
+	if len(types.SplitUnionTopLevel(targetType)) > 1 || len(types.SplitUnionTopLevel(actual)) > 1 {
+		return false
+	}
+	if types.IsScratchType(targetType) || types.IsScratchType(actual) ||
+		prelude.IsByteViewType(targetType) || prelude.IsByteViewType(actual) ||
+		types.IsVecMathType(targetType) || types.IsVecMathType(actual) {
+		return c.CheckVecScratchBinarySingleArm(targetType, actual, sf, node, 0)
+	}
+	return false
+}
+
+// CanVecScratchBinaryOverlap reports whether two non-scalar types involving E1/E2 builtins can overlap at runtime.
+func (c *Checker) CanVecScratchBinaryOverlap(a, b string) (overlap bool, handled bool) {
+	if types.IsScratchType(a) || types.IsScratchType(b) {
+		if !types.IsScratchType(a) || !types.IsScratchType(b) {
+			return false, true
+		}
+		if a == "ScratchArena" || b == "ScratchArena" {
+			return a == b, true
+		}
+		e1, _, ok1 := types.IsDirectScratchSpanType(a)
+		e2, _, ok2 := types.IsDirectScratchSpanType(b)
+		return ok1 && ok2 && e1 == e2, true
+	}
+	if prelude.IsByteViewType(a) || prelude.IsByteViewType(b) {
+		return a == b, true
+	}
+	if types.IsVecMathType(a) || types.IsVecMathType(b) {
+		if a == b {
+			return true, true
+		}
+		if types.IsVecMathType(a) && c.typeByID[b] != nil {
+			return c.BuiltinHasStructuralShape(a, c.typeByID[b]), true
+		}
+		if types.IsVecMathType(b) && c.typeByID[a] != nil {
+			return c.BuiltinHasStructuralShape(b, c.typeByID[a]), true
+		}
+		return false, true
+	}
+	return false, false
+}
+
+// IsVecScratchBinarySubtype implements structural/nominal subtyping for E1/E2 builtins.
+func (c *Checker) IsVecScratchBinarySubtype(superT, subT string, depth int) (isSub bool, handled bool) {
+	if types.IsScratchType(superT) || types.IsScratchType(subT) {
+		if !types.IsScratchType(superT) || !types.IsScratchType(subT) {
+			return false, true
+		}
+		if superT == "ScratchArena" || subT == "ScratchArena" {
+			return superT == subT, true
+		}
+		e1, mut1, ok1 := types.IsDirectScratchSpanType(superT)
+		e2, mut2, ok2 := types.IsDirectScratchSpanType(subT)
+		if !ok1 || !ok2 || (mut1 && !mut2) {
+			return false, true
+		}
+		return c.isTsCovariantSubtype(e1, e2, depth+1), true
+	}
+	if prelude.IsByteViewType(superT) || prelude.IsByteViewType(subT) {
+		return superT == subT, true
+	}
+	if types.IsVecMathType(superT) {
+		return superT == subT, true
+	}
+	if types.IsVecMathType(subT) {
+		if superT == subT {
+			return true, true
+		}
+		if td1 := c.typeByID[superT]; td1 != nil && td1.Kind != "class" && td1.Kind != "value" && td1.Kind != "component" {
+			return c.BuiltinHasStructuralShape(subT, td1), true
+		}
+		return false, true
+	}
+	return false, false
+}
+
+// IsVecScratchBinaryUnsafeDowncast reports whether casting `ap` to `tp` is an unsafe downcast for E1/E2 builtins.
+func (c *Checker) IsVecScratchBinaryUnsafeDowncast(tp, ap string, depth int) (unsafe bool, handled bool) {
+	if types.IsScratchType(tp) {
+		if tp == ap {
+			return false, true
+		}
+		if e1, mut1, ok1 := types.IsDirectScratchSpanType(tp); ok1 {
+			if e2, mut2, ok2 := types.IsDirectScratchSpanType(ap); ok2 {
+				if mut1 && !mut2 {
+					return true, true
+				}
+				return e1 != e2 && c.IsUnsafeScalarDowncast(e1, e2, depth+1), true
+			}
+		}
+		return true, true
+	}
+	if prelude.IsByteViewType(tp) || types.IsVecMathType(tp) {
+		return ap != tp, true
+	}
+	return false, false
+}
+
+// VecScratchBinaryHasDeepMutableSurface reports mutability for E1/E2 builtin types under DeepReadonly checks.
+func VecScratchBinaryHasDeepMutableSurface(ty string) (hasMut bool, handled bool) {
+	if types.IsVecMathType(ty) || ty == "ByteReader" {
+		return false, true
+	}
+	if ty == "ByteWriter" || ty == "ScratchArena" {
+		return true, true
+	}
+	if _, isMut, ok := types.IsDirectScratchSpanType(ty); ok {
+		return isMut, true
+	}
+	return false, false
+}

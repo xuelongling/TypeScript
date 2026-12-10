@@ -386,7 +386,7 @@ func (c *hirCompiler) makeDeepReadonlyType(t string, depth int) string {
 	if strings.HasPrefix(t, "ro:deep:") {
 		return t
 	}
-	if prelude.ScalarTypes[t] || t == "string" || t == "void" || t == "null" || t == "undefined" || t == "never" || t == "unknown" || t == "StringView" {
+	if prelude.ScalarTypes[t] || t == "string" || t == "void" || t == "null" || t == "undefined" || t == "never" || t == "unknown" || t == "StringView" || t == "ByteReader" || prelude.IsVecMathType(t) {
 		return t
 	}
 	if _, ok := types.ParseGenericArg(t, "Handle"); ok {
@@ -434,6 +434,12 @@ func (c *hirCompiler) makeDeepReadonlyType(t string, depth int) string {
 	}
 	if el, ok := types.ParseGenericArg(t, "ReadSpan"); ok {
 		return "ReadSpan<" + c.makeDeepReadonlyType(el, depth+1) + ">"
+	}
+	if el, ok := types.ParseGenericArg(t, "ScratchSpan"); ok {
+		return "ReadScratchSpan<" + c.makeDeepReadonlyType(el, depth+1) + ">"
+	}
+	if el, ok := types.ParseGenericArg(t, "ReadScratchSpan"); ok {
+		return "ReadScratchSpan<" + c.makeDeepReadonlyType(el, depth+1) + ">"
 	}
 	if el, ok := types.ParseGenericArg(t, "StorageBuffer"); ok {
 		return "StorageReadBuffer<" + c.makeDeepReadonlyType(el, depth+1) + ">"

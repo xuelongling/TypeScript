@@ -27,6 +27,10 @@ func (c *Checker) CheckScalarCompatDepth(expected, actual string, sf *ast.Source
 		c.compatFallbackNode = node
 	}
 	defer func() { c.compatFallbackNode = prevFallback }()
+	// Non-escaping ScratchArena / ScratchSpan<T> / ReadScratchSpan<T> can NEVER be widened or erased into a non-scratch type.
+	if c.CheckVecScratchBinaryErasure(expected, actual, sf, node) {
+		return
+	}
 	// Non-escaping ReadSpan<T> / Span<T> can NEVER be widened or erased into a non-span type (`unknown`, `{}`, etc.).
 	if types.SpanTypeHasAny(actual) && expected != "never" && !types.SpanTypeHasAny(expected) {
 		c.host.AddError("r01-span-escape", "r01-spans", "semantic",
@@ -140,25 +144,29 @@ func (c *Checker) CheckScalarCompatDepth(expected, actual string, sf *ast.Source
 				continue
 			}
 			matched := false
-			for _, wrap := range types.SingleArgContainers {
-				if _, ok1 := types.ParseGenericArg(p, wrap); ok1 {
-					if _, ok2 := types.ParseGenericArg(actual, wrap); ok2 {
-						matched = true
-						break
+			if m, handled := c.IsVecScratchBinaryUnionArmMatch(p, actual); handled {
+				matched = m
+			} else {
+				for _, wrap := range types.SingleArgContainers {
+					if _, ok1 := types.ParseGenericArg(p, wrap); ok1 {
+						if _, ok2 := types.ParseGenericArg(actual, wrap); ok2 {
+							matched = true
+							break
+						}
 					}
 				}
-			}
-			if !matched {
-				if _, ok1 := types.ExtractPromiseElem(p); ok1 {
-					if _, ok2 := types.ExtractPromiseElem(actual); ok2 {
-						matched = true
+				if !matched {
+					if _, ok1 := types.ExtractPromiseElem(p); ok1 {
+						if _, ok2 := types.ExtractPromiseElem(actual); ok2 {
+							matched = true
+						}
 					}
 				}
-			}
-			if !matched {
-				if _, ok1 := types.ExtractIndexableElem(p); ok1 {
-					if _, _, isTup2 := types.ParseTupleOrEmpty(actual); isTup2 || len(types.ExtractIndexableElems(actual)) > 0 {
-						matched = true
+				if !matched {
+					if _, ok1 := types.ExtractIndexableElem(p); ok1 {
+						if _, _, isTup2 := types.ParseTupleOrEmpty(actual); isTup2 || len(types.ExtractIndexableElems(actual)) > 0 {
+							matched = true
+						}
 					}
 				}
 			}
@@ -286,6 +294,10 @@ func (c *Checker) CheckScalarCompatDepth(expected, actual string, sf *ast.Source
 				fmt.Sprintf("cannot convert 'string' to '%s'", expected), sf, node)
 			return
 		}
+	}
+	// 3.6 E1 scratch views, E2 nominal value-plane SIMD math types, and binary codec views
+	if c.CheckVecScratchBinarySingleArm(expected, actual, sf, node, depth) {
+		return
 	}
 	// 4. Single-arg generic containers (`Array<T>`, `ReadonlyArray<T>`, `ReadSpan<T>`, `Span<T>`, `Set<T>`, `Handle<T>`, `Promise<T>`, `PromiseLike<T>`, GPU buffers)
 	for _, wrap := range types.SingleArgContainers {

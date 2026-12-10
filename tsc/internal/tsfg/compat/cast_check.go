@@ -192,6 +192,16 @@ func (c *Checker) checkAsReadonlyStrippingVisited(actCT, tgtCT *checker.Type, sf
 				"'as' cannot strip readonly immutability from ReadonlySet into mutable Set", sf, node)
 			return
 		}
+		if actCT.Symbol().Name == "ReadScratchSpan" && tgtCT.Symbol().Name == "ScratchSpan" {
+			c.host.AddError("r01-span-readonly", "r01-spans", "types",
+				"'as' cannot strip readonly immutability from ReadScratchSpan into mutable ScratchSpan", sf, node)
+			return
+		}
+		if actCT.Symbol().Name == "ByteReader" && tgtCT.Symbol().Name == "ByteWriter" {
+			c.host.AddError("r01-span-readonly", "r01-spans", "types",
+				"'as' cannot strip readonly immutability from ByteReader into mutable ByteWriter", sf, node)
+			return
+		}
 	}
 	// Recurse into generic array/tuple/span/container element type arguments (`ReadSpan<readonly i8[]> as ReadSpan<i8[]>`, etc.)
 	actArgs := c.check.TSFGTypeArguments(actCT)
@@ -296,6 +306,9 @@ func (c *Checker) typeHasDeepMutableSurface(ty string, depth int, visited map[st
 	}
 	if prelude.ScalarTypes[ty] || ty == "string" || ty == "void" || ty == "null" || ty == "undefined" || ty == "never" || ty == "StringView" {
 		return false
+	}
+	if hasMut, handled := VecScratchBinaryHasDeepMutableSurface(ty); handled {
+		return hasMut
 	}
 	if _, ok := types.ParseGenericArg(ty, "Handle"); ok {
 		return false
@@ -591,6 +604,10 @@ func (c *Checker) isReadonlyEscalationArmDepth(tp, ap string, depth int) bool {
 
 func (c *Checker) CheckAsNonScalarCast(targetType, actual string, sf *ast.SourceFile, node *ast.Node) {
 	if targetType == "" || actual == "" || targetType == actual || actual == "never" {
+		return
+	}
+	// E1/E2 scratch views, binary views, and nominal SIMD math cast rules.
+	if c.CheckVecScratchBinaryCast(targetType, actual, sf, node) {
 		return
 	}
 	// Non-escaping ReadSpan<T> / Span<T> can NEVER be cast or erased into a non-span type (`unknown`, `{}`, etc.).

@@ -743,9 +743,10 @@ func (c *hirCompiler) prescanAllCaptures() {
 			return false
 		}
 		switch n.Kind {
-		case ast.KindFunctionDeclaration, ast.KindFunctionExpression, ast.KindArrowFunction,
-			ast.KindMethodDeclaration, ast.KindConstructor, ast.KindGetAccessor, ast.KindSetAccessor:
+		case ast.KindFunctionDeclaration, ast.KindMethodDeclaration, ast.KindConstructor, ast.KindGetAccessor, ast.KindSetAccessor:
 			return true
+		case ast.KindFunctionExpression, ast.KindArrowFunction:
+			return !c.isWithScratchInlineCallback(n)
 		}
 		return false
 	}
@@ -849,6 +850,8 @@ func (c *hirCompiler) prescanAllCaptures() {
 					}
 				}
 				registerBinding(n.AsVariableDeclaration().Name(), curFn, loopOwner)
+			case ast.KindParameter:
+				registerBinding(n.AsParameterDeclaration().Name(), curFn, nil)
 			case ast.KindCatchClause:
 				if vd := n.AsCatchClause().VariableDeclaration; vd != nil {
 					registerBinding(vd.AsVariableDeclaration().Name(), curFn, nil)

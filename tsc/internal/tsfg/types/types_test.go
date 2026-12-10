@@ -87,3 +87,31 @@ func TestNormalizeTypeText(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestScratchVecAndByteViewHelpers(t *testing.T) {
+	t.Parallel()
+	if el, isMut, ok := IsDirectScratchSpanType("ScratchSpan<f32>"); !ok || !isMut || el != "f32" {
+		t.Fatalf("ScratchSpan<f32> = (%q, %v, %v)", el, isMut, ok)
+	}
+	if el, isMut, ok := IsDirectScratchSpanType("ReadScratchSpan<u8>"); !ok || isMut || el != "u8" {
+		t.Fatalf("ReadScratchSpan<u8> = (%q, %v, %v)", el, isMut, ok)
+	}
+	if !IsReadOnlyIndexableType("ReadScratchSpan<u8>") || IsReadOnlyIndexableType("ScratchSpan<u8>") {
+		t.Fatalf("ReadScratchSpan/ScratchSpan readonly indexable mismatch")
+	}
+	if el, ok := ExtractIndexableElem("ScratchSpan<i32>"); !ok || el != "i32" {
+		t.Fatalf("ExtractIndexableElem(ScratchSpan<i32>) = (%q, %v)", el, ok)
+	}
+	if SpanTypeHasAny("ScratchSpan<f32>") || !ScratchTypeHasAny("ScratchSpan<f32>|undefined") || !ScratchTypeHasAny("ScratchArena") {
+		t.Fatalf("ScratchTypeHasAny/SpanTypeHasAny separation mismatch")
+	}
+	if el, isMut, ok := IsDirectSpanType("ByteReader"); !ok || isMut || el != "u8" {
+		t.Fatalf("ByteReader IsDirectSpanType = (%q, %v, %v)", el, isMut, ok)
+	}
+	if el, isMut, ok := IsDirectSpanType("ByteWriter"); !ok || !isMut || el != "u8" {
+		t.Fatalf("ByteWriter IsDirectSpanType = (%q, %v, %v)", el, isMut, ok)
+	}
+	if !IsKnownBuiltinContainer("Vec3f") || !IsKnownBuiltinContainer("Mat4f") || !IsKnownBuiltinContainer("ScratchArena") || !IsKnownBuiltinContainer("ByteReader") {
+		t.Fatalf("IsKnownBuiltinContainer missing E1/E2 builtins")
+	}
+}

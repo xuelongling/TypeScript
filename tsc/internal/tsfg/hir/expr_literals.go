@@ -669,6 +669,11 @@ func (c *hirCompiler) lowerObjectLiteral(node *ast.Node, expectedType string, sc
 					if arm == "" || arm == "never" || arm == "null" || arm == "undefined" {
 						continue
 					}
+					if types.ScratchTypeHasAny(arm) {
+						c.addError("r03-scratch-escape", "r03-scratch", "semantic",
+							fmt.Sprintf("cannot spread non-escaping scratch type '%s' into an object literal", arm), sf, p)
+						continue
+					}
 					if types.SpanTypeHasAny(arm) {
 						c.addError("r01-span-escape", "r01-spans", "types",
 							fmt.Sprintf("cannot spread non-escaping borrow view '%s' into an object literal", arm), sf, p)

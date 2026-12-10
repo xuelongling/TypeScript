@@ -86,9 +86,12 @@ type hirFnBuild struct {
 	capBySym     map[*ast.Symbol]schema.Capture
 	closureSeq   int
 	tempSeq      int
-	tempDecls    []schema.Stmt
-	effects      map[string]bool
-	directCalls  map[string]bool
+	tempDecls       []schema.Stmt
+	inlineStmtBuf   *[]schema.Stmt
+	scratchRetStack []*scratchReturnCtx
+	scratchScopeSeq int
+	effects         map[string]bool
+	directCalls     map[string]bool
 }
 
 type hirCompiler struct {

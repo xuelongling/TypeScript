@@ -45,6 +45,12 @@ func (c *hirCompiler) resolveElemAccessType(baseType string, constIdx int, hasCo
 		} else if elem, ok := types.ParseGenericArg(arm, "Span"); ok {
 			isIndexed = true
 			armElems = append(armElems, elem)
+		} else if elem, ok := types.ParseGenericArg(arm, "ReadScratchSpan"); ok {
+			isIndexed = true
+			armElems = append(armElems, elem)
+		} else if elem, ok := types.ParseGenericArg(arm, "ScratchSpan"); ok {
+			isIndexed = true
+			armElems = append(armElems, elem)
 		} else if elem, ok := types.ParseGenericArg(arm, "StorageReadBuffer"); ok {
 			isIndexed = true
 			armElems = append(armElems, elem)

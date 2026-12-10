@@ -1001,6 +1001,9 @@ func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, s
 			return &schema.Expr{Kind: "arr_op", Op: "length", Type: wrapOptType("u32"), Receiver: recv, Optional: optional, Span: sp}
 		}
 	}
+	if res, ok := c.tryLowerVecScratchPropAccess(baseType, prop, recv, optional, sp); ok {
+		return res
+	}
 	if prop == "byteLength" && baseType == "StringView" {
 		return &schema.Expr{Kind: "string_view", Op: "byte_length", Type: wrapOptType("u32"), Receiver: recv, Optional: optional, Span: sp}
 	}

@@ -520,7 +520,7 @@ func (ab *activeBorrowCtx) runForwardConflictCheck() {
 				lKey = lex.varKeyOfExpr(e.Left)
 				if e.Op == "=" && (isLocalOrOwnEnv || isOuterEnv) && spanVars[lKey] != nil {
 					isDirectSafeRebind := func(rhs *schema.Expr) bool {
-						if rhs == nil || (rhs.Kind != "read_span" && rhs.Kind != "mut_span" && rhs.Kind != "string_view") {
+						if rhs == nil || (rhs.Kind != "read_span" && rhs.Kind != "mut_span" && rhs.Kind != "string_view" && !(rhs.Kind == "byte_op" && (rhs.Op == "reader_new" || rhs.Op == "writer_new"))) {
 							return false
 						}
 						if exprMayThrow(rhs.Receiver) || exprMayThrow(rhs.Left) {
@@ -617,6 +617,41 @@ func (ab *activeBorrowCtx) runForwardConflictCheck() {
 				checkExpr(a, rem, initialized, tempBorrows, "")
 			}
 			checkActiveConflict("mut_borrow", exprOwners(e.Receiver), liveAfter, initialized, tempBorrows, "", e.Span)
+		case "byte_op":
+			if e.Op == "reader_new" || e.Op == "writer_new" {
+				checkExpr(e.Receiver, liveAfter, initialized, tempBorrows, "")
+				if e.Receiver != nil && !types.ScratchTypeHasAny(e.Receiver.Type) {
+					selfKey := ""
+					cur := e.Receiver
+					for cur != nil && (cur.Kind == "non_null" || cur.Kind == "cast") {
+						cur = cur.Left
+					}
+					if cur != nil && (cur.Kind == "local" || cur.Kind == "env_var") {
+						if k := lex.varKeyOfExpr(cur); spanVars[k] != nil {
+							selfKey = k
+						}
+					}
+					if e.Op == "writer_new" {
+						checkActiveConflict("mut_borrow", exprOwners(e.Receiver), liveAfter, initialized, tempBorrows, selfKey, e.Span)
+					} else {
+						checkActiveConflict("read_borrow", exprOwners(e.Receiver), liveAfter, initialized, tempBorrows, selfKey, e.Span)
+					}
+				}
+			} else {
+				liveForRecv := copyStringBoolMap(liveAfter)
+				for _, a := range e.Args {
+					liveForRecv = unionSets(liveForRecv, exprSpanUses(a))
+				}
+				checkExpr(e.Receiver, liveForRecv, initialized, tempBorrows, "")
+				recvUses := exprSpanUses(e.Receiver)
+				for i, a := range e.Args {
+					rem := unionSets(liveAfter, recvUses)
+					for j := i + 1; j < len(e.Args); j++ {
+						rem = unionSets(rem, exprSpanUses(e.Args[j]))
+					}
+					checkExpr(a, rem, initialized, tempBorrows, "")
+				}
+			}
 		case "arr_op":
 			liveForRecv := copyStringBoolMap(liveAfter)
 			for _, a := range e.Args {
@@ -779,7 +814,7 @@ func (ab *activeBorrowCtx) runForwardConflictCheck() {
 					checkActiveConflict("arr_access", exprOwners(e.Receiver), liveAfter, initialized, tempBorrows, "", e.Span)
 				}
 			}
-		case "prop_get", "opt_prop", "math_op", "str_op":
+		case "prop_get", "opt_prop", "math_op", "str_op", "vec_op", "scratch_op":
 			liveForRecv := copyStringBoolMap(liveAfter)
 			if e.Left != nil {
 				liveForRecv = unionSets(liveForRecv, exprSpanUses(e.Left))
@@ -1046,7 +1081,7 @@ func (ab *activeBorrowCtx) runForwardConflictCheck() {
 		}
 
 		isShortCircuit := e.Kind == "binary" && (e.Op == "||" || e.Op == "&&")
-		if types.SpanTypeHasAny(expectedType) && e.Kind != "read_span" && e.Kind != "mut_span" && e.Kind != "string_view" && e.Kind != "ternary" && e.Kind != "nullish" && !isShortCircuit && e.Kind != "seq" && e.Kind != "cast" && e.Kind != "non_null" {
+		if types.SpanTypeHasAny(expectedType) && e.Kind != "read_span" && e.Kind != "mut_span" && e.Kind != "string_view" && e.Kind != "byte_op" && e.Kind != "ternary" && e.Kind != "nullish" && !isShortCircuit && e.Kind != "seq" && e.Kind != "cast" && e.Kind != "non_null" {
 			isArr := hasAnyArrayLikeArm(e.Type)
 			_, isSpanExpr := exprSpanInfo(e, expectedType)
 			if isArr || isSpanExpr {
@@ -1096,7 +1131,7 @@ func (ab *activeBorrowCtx) runForwardConflictCheck() {
 			}
 		case "expr", "return", "throw":
 			checkExpr(st.Expr, la, initialized, nil, "")
-		case "block", "labeled":
+		case "block", "labeled", "scratch_scope":
 			checkStmts(st.Body, initialized)
 		case "if":
 			checkExpr(st.Cond, lac, initialized, nil, "")

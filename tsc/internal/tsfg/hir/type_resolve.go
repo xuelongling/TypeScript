@@ -710,8 +710,8 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 			if prelude.ScalarTypes[refName] {
 				return refName
 			}
-			if refName == "StringView" {
-				return "StringView"
+			if refName == "StringView" || refName == "ScratchArena" || prelude.IsByteViewType(refName) || prelude.IsVecMathType(refName) {
+				return refName
 			}
 			if refName == "Object" {
 				return c.emptyObjectTypeID()
@@ -754,6 +754,14 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 			case "Span":
 				if len(typeArgs) == 1 {
 					return "Span<" + typeArgs[0] + ">"
+				}
+			case "ReadScratchSpan":
+				if len(typeArgs) == 1 {
+					return "ReadScratchSpan<" + typeArgs[0] + ">"
+				}
+			case "ScratchSpan":
+				if len(typeArgs) == 1 {
+					return "ScratchSpan<" + typeArgs[0] + ">"
 				}
 			case "Handle":
 				if len(typeArgs) == 1 {

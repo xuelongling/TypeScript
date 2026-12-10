@@ -582,7 +582,7 @@ func (c *hirCompiler) matchInferTypePatternWithAlias(pat *ast.Node, actual strin
 				if el, _, ok := types.ParseArrayLikeElem(actual); ok {
 					return c.matchInferTypePatternWithAlias(tr.TypeArguments.Nodes[0], el, subst, aliasEnv, out, contra, depth+1)
 				}
-			case "ReadSpan", "Span", "Set", "Handle", "Promise", "PromiseLike", "StorageReadBuffer", "StorageBuffer", "UniformBuffer":
+			case "ReadSpan", "Span", "ReadScratchSpan", "ScratchSpan", "Set", "Handle", "Promise", "PromiseLike", "StorageReadBuffer", "StorageBuffer", "UniformBuffer":
 				if el, ok := types.ParseGenericArg(actual, nm); ok {
 					return c.matchInferTypePatternWithAlias(tr.TypeArguments.Nodes[0], el, subst, aliasEnv, out, contra, depth+1)
 				}

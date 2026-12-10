@@ -275,6 +275,16 @@ func (c *Checker) checkFunctionActiveBorrows(
 			return out
 		case "read_span", "mut_span":
 			return exprOwners(e.Receiver)
+		case "byte_op":
+			if e.Op == "reader_new" || e.Op == "writer_new" {
+				if e.Receiver != nil && types.ScratchTypeHasAny(e.Receiver.Type) {
+					return map[string]bool{}
+				}
+				return exprOwners(e.Receiver)
+			}
+			out := map[string]bool{}
+			addHeapKeys(out, heapKeysOrAny(e.Type))
+			return out
 		case "string_view":
 			if types.SpanTypeHasAny(e.Type) {
 				return exprOwners(e.Left)
@@ -313,6 +323,14 @@ func (c *Checker) checkFunctionActiveBorrows(
 			return &spanBorrowInfo{owners: exprOwners(e.Receiver), isMut: false, span: e.Span}, true
 		case "mut_span":
 			return &spanBorrowInfo{owners: exprOwners(e.Receiver), isMut: true, span: e.Span}, true
+		case "byte_op":
+			if e.Op == "reader_new" || e.Op == "writer_new" {
+				owners := map[string]bool{}
+				if e.Receiver != nil && !types.ScratchTypeHasAny(e.Receiver.Type) {
+					owners = exprOwners(e.Receiver)
+				}
+				return &spanBorrowInfo{owners: owners, isMut: e.Op == "writer_new", span: e.Span}, true
+			}
 		case "string_view":
 			if types.SpanTypeHasAny(e.Type) {
 				return &spanBorrowInfo{owners: exprOwners(e.Left), isMut: false, span: e.Span}, true
@@ -726,7 +744,7 @@ func (c *Checker) checkFunctionActiveBorrows(
 		case "call", "method_call", "super_method", "call_indirect", "opt_call", "new", "super_ctor",
 			"arr_op", "map_op", "set_op", "str_op",
 			"prop_get", "prop_set", "opt_prop", "elem_get", "elem_set", "opt_elem",
-			"read_span", "mut_span", "string_view", "await", "yield":
+			"read_span", "mut_span", "string_view", "byte_op", "scratch_op", "await", "yield":
 			return true
 		case "binary":
 			if e.Op == "/" || e.Op == "%" || e.Op == "<<" || e.Op == ">>" || e.Op == ">>>" {
@@ -828,7 +846,7 @@ func (c *Checker) checkFunctionActiveBorrows(
 			live := withThrow(liveOut, st.Expr)
 			liveAfterStmt[st] = live
 			return unionSets(live, exprSpanUses(st.Expr))
-		case "block", "labeled":
+		case "block", "labeled", "scratch_scope":
 			subFlow := flow
 			if st.Label != "" {
 				subFlow = cloneLivenessFlow(flow)

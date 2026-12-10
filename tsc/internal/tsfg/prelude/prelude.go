@@ -174,6 +174,136 @@ interface Span<T> {
 declare function readSpan<T>(owner: ReadonlyArray<T>, start: u32, length: u32): ReadSpan<T>;
 declare function mutSpan<T>(owner: T[], start: u32, length: u32): Span<T>;
 
+// Stack/Frame Scratch Arena (E1 — zero-GC, non-escaping, fixed-width scalar elements only)
+interface ReadScratchSpan<T> {
+  readonly [n: number]: T;
+  readonly length: u32;
+  readonly __tsfgScratch: true;
+}
+interface ScratchSpan<T> {
+  [n: number]: T;
+  readonly length: u32;
+  readonly __tsfgScratch: true;
+  readonly __tsfgWritable: true;
+}
+interface ScratchArena {
+  allocSpan<T>(length: u32): ScratchSpan<T>;
+  allocReadSpan<T>(source: ReadSpan<T> | ReadScratchSpan<T> | ReadonlyArray<T>): ReadScratchSpan<T>;
+  readonly __tsfgScratchArena: true;
+}
+declare function withScratch<R>(body: (arena: ScratchArena) => R): R;
+
+// Value-plane SIMD math & binary codec types (E2 — zero-GC, pure value plane)
+interface Vec2f {
+  readonly x: f32;
+  readonly y: f32;
+  readonly __tsfgVecKind: "Vec2f";
+}
+interface Vec3f {
+  readonly x: f32;
+  readonly y: f32;
+  readonly z: f32;
+  readonly __tsfgVecKind: "Vec3f";
+}
+interface Vec4f {
+  readonly x: f32;
+  readonly y: f32;
+  readonly z: f32;
+  readonly w: f32;
+  readonly __tsfgVecKind: "Vec4f";
+}
+interface Quatf {
+  readonly x: f32;
+  readonly y: f32;
+  readonly z: f32;
+  readonly w: f32;
+  readonly __tsfgVecKind: "Quatf";
+}
+interface Mat4f {
+  readonly c0: Vec4f;
+  readonly c1: Vec4f;
+  readonly c2: Vec4f;
+  readonly c3: Vec4f;
+  readonly __tsfgVecKind: "Mat4f";
+}
+declare function vec2f(x: f32, y: f32): Vec2f;
+declare function vec3f(x: f32, y: f32, z: f32): Vec3f;
+declare function vec4f(x: f32, y: f32, z: f32, w: f32): Vec4f;
+declare function quatfIdentity(): Quatf;
+declare function quatfFromAxisAngle(axis: Vec3f, angleRad: f32): Quatf;
+declare function mat4fIdentity(): Mat4f;
+declare function mat4fPerspective(fovYRad: f32, aspect: f32, near: f32, far: f32): Mat4f;
+declare function mat4fTRS(translation: Vec3f, rotation: Quatf, scale: Vec3f): Mat4f;
+declare function vecAdd<V extends Vec2f | Vec3f | Vec4f>(a: V, b: V): V;
+declare function vecSub<V extends Vec2f | Vec3f | Vec4f>(a: V, b: V): V;
+declare function vecMul<V extends Vec2f | Vec3f | Vec4f>(a: V, b: V): V;
+declare function vecScale<V extends Vec2f | Vec3f | Vec4f>(v: V, s: f32): V;
+declare function vecDot<V extends Vec2f | Vec3f | Vec4f>(a: V, b: V): f32;
+declare function vecCross(a: Vec3f, b: Vec3f): Vec3f;
+declare function vecLength<V extends Vec2f | Vec3f | Vec4f>(v: V): f32;
+declare function vecLengthSq<V extends Vec2f | Vec3f | Vec4f>(v: V): f32;
+declare function vecNormalize<V extends Vec2f | Vec3f | Vec4f>(v: V): V;
+declare function vecLerp<V extends Vec2f | Vec3f | Vec4f>(a: V, b: V, t: f32): V;
+declare function vecClamp<V extends Vec2f | Vec3f | Vec4f>(v: V, min: V, max: V): V;
+declare function quatMul(a: Quatf, b: Quatf): Quatf;
+declare function quatSlerp(a: Quatf, b: Quatf, t: f32): Quatf;
+declare function quatRotateVec3(q: Quatf, v: Vec3f): Vec3f;
+declare function mat4Mul(a: Mat4f, b: Mat4f): Mat4f;
+declare function mat4Transpose(m: Mat4f): Mat4f;
+declare function mat4TransformVec4(m: Mat4f, v: Vec4f): Vec4f;
+
+interface ByteReader {
+  readonly offset: u32;
+  readonly remaining: u32;
+  seek(offset: u32): void;
+  readU8(): u8;
+  readI8(): i8;
+  readU16LE(): u16;
+  readU16BE(): u16;
+  readI16LE(): i16;
+  readI16BE(): i16;
+  readI32LE(): i32;
+  readI32BE(): i32;
+  readU32LE(): u32;
+  readU32BE(): u32;
+  readI64LE(): i64;
+  readI64BE(): i64;
+  readU64LE(): u64;
+  readU64BE(): u64;
+  readF32LE(): f32;
+  readF32BE(): f32;
+  readF64LE(): f64;
+  readF64BE(): f64;
+  readonly __tsfgByteReader: true;
+}
+interface ByteWriter {
+  readonly offset: u32;
+  readonly remaining: u32;
+  seek(offset: u32): void;
+  writeU8(value: u8): void;
+  writeI8(value: i8): void;
+  writeU16LE(value: u16): void;
+  writeU16BE(value: u16): void;
+  writeI16LE(value: i16): void;
+  writeI16BE(value: i16): void;
+  writeI32LE(value: i32): void;
+  writeI32BE(value: i32): void;
+  writeU32LE(value: u32): void;
+  writeU32BE(value: u32): void;
+  writeI64LE(value: i64): void;
+  writeI64BE(value: i64): void;
+  writeU64LE(value: u64): void;
+  writeU64BE(value: u64): void;
+  writeF32LE(value: f32): void;
+  writeF32BE(value: f32): void;
+  writeF64LE(value: f64): void;
+  writeF64BE(value: f64): void;
+  readonly __tsfgByteWriter: true;
+  readonly __tsfgWritable: true;
+}
+declare function byteReader(view: ReadSpan<u8> | ReadScratchSpan<u8>): ByteReader;
+declare function byteWriter(view: Span<u8> | ScratchSpan<u8>): ByteWriter;
+
 interface Handle<T> {
   readonly index: u32;
   readonly generation: u32;
@@ -326,11 +456,12 @@ declare const console: {
 interface Read<T> { readonly __tsfgEcsRead?: T; }
 interface Write<T> { readonly __tsfgEcsWrite?: T; }
 type DeepReadonly<T> =
-  T extends number | string | boolean | bigint | symbol | void | null | undefined | Handle<unknown> | StringView ? T :
+  T extends number | string | boolean | bigint | symbol | void | null | undefined | Handle<unknown> | StringView | Vec2f | Vec3f | Vec4f | Quatf | Mat4f | ByteReader ? T :
   T extends (...args: infer A) => infer R ? (...args: A) => DeepReadonly<R> :
   T extends readonly unknown[] ? { readonly [P in keyof T]: DeepReadonly<T[P]> } :
   T extends ReadonlyMap<infer K, infer V> ? ReadonlyMap<DeepReadonly<K>, DeepReadonly<V>> :
   T extends ReadonlySet<infer V> ? ReadonlySet<DeepReadonly<V>> :
+  T extends ReadScratchSpan<infer V> ? ReadScratchSpan<DeepReadonly<V>> :
   T extends ReadSpan<infer V> ? ReadSpan<DeepReadonly<V>> :
   T extends StorageReadBuffer<infer V> ? StorageReadBuffer<DeepReadonly<V>> :
   { readonly [P in keyof T]: DeepReadonly<T[P]> };
@@ -433,6 +564,30 @@ var FloatScalars = map[string]bool{
 	"f16": true,
 	"f32": true,
 	"f64": true,
+}
+
+// VecMathTypes lists the nominal built-in SIMD value-plane math types (E2).
+var VecMathTypes = map[string]bool{
+	"Vec2f": true,
+	"Vec3f": true,
+	"Vec4f": true,
+	"Quatf": true,
+	"Mat4f": true,
+}
+
+// IsVecMathType reports whether name is one of Vec2f, Vec3f, Vec4f, Quatf, or Mat4f.
+func IsVecMathType(name string) bool {
+	return VecMathTypes[name]
+}
+
+// IsScratchTypeName reports whether name is ScratchArena, ScratchSpan, or ReadScratchSpan.
+func IsScratchTypeName(name string) bool {
+	return name == "ScratchArena" || name == "ScratchSpan" || name == "ReadScratchSpan"
+}
+
+// IsByteViewType reports whether name is ByteReader or ByteWriter.
+func IsByteViewType(name string) bool {
+	return name == "ByteReader" || name == "ByteWriter"
 }
 
 type ConvSpec struct {

@@ -1084,6 +1084,11 @@ func (c *Checker) computeInterproceduralBorrowSummaries(summaries map[string]*fn
 									case "read_span", "mut_span":
 										collectSpanSrcs(ex.Receiver)
 										return
+									case "byte_op":
+										if ex.Op == "reader_new" || ex.Op == "writer_new" {
+											collectSpanSrcs(ex.Receiver)
+										}
+										return
 									case "string_view":
 										if types.SpanTypeHasAny(ex.Type) {
 											collectSpanSrcs(ex.Left)
@@ -1145,6 +1150,12 @@ func (c *Checker) computeInterproceduralBorrowSummaries(summaries map[string]*fn
 					markBorrowOp(e.Receiver, true)
 				case "read_span":
 					markBorrowOp(e.Receiver, false)
+				case "byte_op":
+					if e.Op == "writer_new" {
+						markBorrowOp(e.Receiver, true)
+					} else if e.Op == "reader_new" {
+						markBorrowOp(e.Receiver, false)
+					}
 				case "map_op":
 					if e.Op == "set" {
 						for _, a := range e.Args {
