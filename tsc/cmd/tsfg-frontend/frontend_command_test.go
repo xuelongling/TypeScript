@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -13,7 +14,9 @@ import (
 	"testing"
 
 	"github.com/microsoft/typescript-go/internal/json"
+	"github.com/microsoft/typescript-go/internal/tsfg/binhir"
 	"github.com/microsoft/typescript-go/internal/tsfg/daemon"
+	"github.com/microsoft/typescript-go/internal/tsfg/lsp"
 	"github.com/microsoft/typescript-go/internal/tsfg/modulegraph"
 	"github.com/microsoft/typescript-go/internal/tsfg/prelude"
 )
@@ -65,7 +68,7 @@ func TestFrontendCommandRejectsInvalidAndLegacyArgvBeforeIO(t *testing.T) {
 			cancel()
 			streams := &frontendCommandUnusedIO{}
 			err := runFrontendCommand(ctx, args, streams, streams)
-			if err == nil || !strings.HasPrefix(err.Error(), "tsfg-frontend requires --tsfg-hir-v1, --tsfg-lsp-v1 [--serve], --tsfg-prelude-v1, --tsfg-module-graph-v1") || streams.reads != 0 || streams.writes != 0 {
+			if err == nil || !strings.HasPrefix(err.Error(), "tsfg-frontend requires --tsfg-hir-v1") || streams.reads != 0 || streams.writes != 0 {
 				t.Fatalf("argv must fail before context/input/output: err=%v streams=%+v", err, streams)
 			}
 		})
@@ -209,5 +212,47 @@ func TestFrontendCommandDispatchesServeNative(t *testing.T) {
 	f2, err := daemon.ReadFrame(r)
 	if err != nil || f2.Op != daemon.OpShutdown || f2.Flags != 0 {
 		t.Fatalf("unexpected shutdown frame: %+v err=%v", f2, err)
+	}
+}
+
+func TestFrontendCommandDispatchesTsfgHirBinV2(t *testing.T) {
+	t.Parallel()
+	req := tsfgHirRequest{
+		RootFile: "/src/main.ts",
+		Files:    []inputFile{{Path: "/src/main.ts", Content: "export function answer(): i32 { return 42; }"}},
+	}
+	var input bytes.Buffer
+	if err := json.NewLegacyEncoder(&input).Encode(req); err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	if err := runFrontendCommand(t.Context(), []string{"--tsfg-hir-bin-v2"}, &input, &output); err != nil {
+		t.Fatal(err)
+	}
+	raw := output.Bytes()
+	if len(raw) < binhir.HeaderBytes || string(raw[:8]) != binhir.Magic {
+		t.Fatalf("expected TSFGHIR2 binary output, got %d bytes magic=%q", len(raw), string(raw[:min(len(raw), 8)]))
+	}
+}
+
+func TestFrontendCommandDispatchesNativeLsp(t *testing.T) {
+	t.Parallel()
+	var input bytes.Buffer
+	_ = lsp.WriteContentLengthFrame(&input, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{}})
+	_ = lsp.WriteContentLengthFrame(&input, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": map[string]any{}})
+	_ = lsp.WriteContentLengthFrame(&input, map[string]any{"jsonrpc": "2.0", "method": "exit", "params": map[string]any{}})
+
+	var output bytes.Buffer
+	if err := runFrontendCommand(t.Context(), []string{"--lsp"}, &input, &output); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(bytes.NewReader(output.Bytes()))
+	raw, err := lsp.ReadContentLengthFrame(br)
+	if err != nil {
+		t.Fatalf("read initialize reply: %v", err)
+	}
+	var initReply map[string]any
+	if err := json.Unmarshal(raw, &initReply); err != nil || initReply["result"] == nil {
+		t.Fatalf("unexpected native --lsp initialize reply: %s err=%v", string(raw), err)
 	}
 }

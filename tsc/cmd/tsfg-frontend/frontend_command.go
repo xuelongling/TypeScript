@@ -1,7 +1,7 @@
 // Copyright xuelongling. Licensed under the Apache License, Version 2.0.
 // SPDX-License-Identifier: Apache-2.0
 
-// Command selection for tsfg-frontend unified CLI modes (--tsfg-hir-v1, --tsfg-lsp-v1, --tsfg-prelude-v1, --tsfg-module-graph-v1, --serve-native).
+// Command selection for tsfg-frontend unified CLI modes (--tsfg-hir-v1, --tsfg-hir-bin-v2, --tsfg-lsp-v1, --lsp, --tsfg-prelude-v1, --tsfg-module-graph-v1, --serve-native).
 package main
 
 import (
@@ -21,11 +21,17 @@ func runFrontendCommand(ctx context.Context, args []string, input io.Reader, out
 	if len(args) == 1 && args[0] == "--tsfg-hir-v1" {
 		return hir.RunV1(ctx, input, output)
 	}
+	if len(args) == 1 && args[0] == "--tsfg-hir-bin-v2" {
+		return daemon.RunHirBinV2(ctx, input, output)
+	}
 	if len(args) == 1 && args[0] == "--tsfg-lsp-v1" {
 		return lsp.RunV1(ctx, input, output, false)
 	}
 	if len(args) == 2 && args[0] == "--tsfg-lsp-v1" && args[1] == "--serve" {
 		return lsp.RunV1(ctx, input, output, true)
+	}
+	if len(args) == 1 && args[0] == "--lsp" {
+		return lsp.RunStdioLsp(ctx, input, output)
 	}
 	if len(args) == 1 && args[0] == "--tsfg-prelude-v1" {
 		_, err := io.WriteString(output, prelude.Source())
@@ -44,5 +50,5 @@ func runFrontendCommand(ctx context.Context, args []string, input io.Reader, out
 		}
 		return daemon.RunServeNative(ctx, addr, input, output)
 	}
-	return errors.New("tsfg-frontend requires --tsfg-hir-v1, --tsfg-lsp-v1 [--serve], --tsfg-prelude-v1, --tsfg-module-graph-v1, or --serve-native")
+	return errors.New("tsfg-frontend requires --tsfg-hir-v1, --tsfg-hir-bin-v2, --tsfg-lsp-v1 [--serve], --lsp, --tsfg-prelude-v1, --tsfg-module-graph-v1, or --serve-native")
 }

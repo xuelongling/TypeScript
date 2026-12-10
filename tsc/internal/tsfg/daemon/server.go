@@ -13,6 +13,8 @@ import (
 	"sync"
 
 	"github.com/microsoft/typescript-go/internal/json"
+	"github.com/microsoft/typescript-go/internal/tsfg/binhir"
+	"github.com/microsoft/typescript-go/internal/tsfg/hir"
 	"github.com/microsoft/typescript-go/internal/tsfg/schema"
 )
 
@@ -25,11 +27,56 @@ type Server struct {
 	BinHirEncoder BinHirEncoder
 }
 
-// NewServer constructs a native daemon Server backed by the process-default Engine.
+// NewServer constructs a native daemon Server backed by the process-default Engine and TSFGHIR2 encoder.
 func NewServer() *Server {
 	return &Server{
-		Engine: NewEngine(),
+		Engine:        NewEngine(),
+		BinHirEncoder: binhir.EncodeResponse,
 	}
+}
+
+// RunHirBinV2 runs the one-shot `--tsfg-hir-bin-v2` CLI mode: reads a JSON CompileRequest (or schema.Request)
+// from input, compiles via the unified cached engine, and writes raw TSFGHIR2 binary bytes to output.
+func RunHirBinV2(ctx context.Context, input io.Reader, output io.Writer) error {
+	raw, err := io.ReadAll(io.LimitReader(input, int64(hir.MaxHirRequestBytes)+1))
+	if err != nil {
+		return writeBinHirError(output, "r01-d-input", "r01-input-boundary", "input", fmt.Sprintf("failed to read stdin: %v", err))
+	}
+	if len(raw) > hir.MaxHirRequestBytes {
+		return writeBinHirError(output, "r01-d-input", "r01-input-boundary", "input", fmt.Sprintf("request exceeds maximum size of %d bytes", hir.MaxHirRequestBytes))
+	}
+	var req CompileRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return writeBinHirError(output, "r01-d-input", "r01-input-boundary", "input", fmt.Sprintf("invalid JSON request: %v", err))
+	}
+	eng := NewEngine()
+	resp := eng.CompileUnified(ctx, req, 0)
+	encoded, err := binhir.EncodeResponse(schema.Response{
+		Status:      resp.Status,
+		Program:     resp.Program,
+		Diagnostics: resp.Diagnostics,
+	})
+	if err != nil {
+		return err
+	}
+	return writeAll(output, encoded)
+}
+
+func writeBinHirError(output io.Writer, code, ruleID, phase, message string) error {
+	encoded, err := binhir.EncodeResponse(schema.Response{
+		Status: "error",
+		Diagnostics: []schema.Diagnostic{{
+			Code:     code,
+			RuleID:   ruleID,
+			Phase:    phase,
+			Severity: "error",
+			Message:  message,
+		}},
+	})
+	if err != nil {
+		return err
+	}
+	return writeAll(output, encoded)
 }
 
 // RunServeNative runs `--serve-native` over stdio (`listenAddr == ""`) or a local pipe/socket (`listenAddr != ""`).

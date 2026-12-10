@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/microsoft/typescript-go/internal/json"
+	"github.com/microsoft/typescript-go/internal/tsfg/binhir"
 	"github.com/microsoft/typescript-go/internal/tsfg/daemon"
 	"github.com/microsoft/typescript-go/internal/tsfg/schema"
 )
@@ -310,6 +311,35 @@ func TestWarmIncrementalLatencyAndConcurrentRaceSafety(t *testing.T) {
 	if !isRaceEnabled() && median >= 5*time.Millisecond {
 		t.Fatalf("warm incremental single-module median latency %v exceeded 5ms target (min=%v max=%v, GOMAXPROCS=%d)",
 			median, minD, maxD, runtime.GOMAXPROCS(0))
+	}
+}
+
+func TestServeNativeCompileHirBinOp(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	mainPath := filepath.Join(dir, "main.ts")
+	if err := os.WriteFile(mainPath, []byte("export function add(a: i32, b: i32): i32 { return a + b; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv := daemon.NewServer()
+	reqBytes, err := json.Marshal(daemon.CompileRequest{ProjectRoot: dir, RootFile: mainPath}, json.Deterministic(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var in bytes.Buffer
+	_ = daemon.WriteFrame(&in, daemon.OpCompileHirBin, 0, reqBytes)
+	_ = daemon.WriteFrame(&in, daemon.OpShutdown, 0, nil)
+	var out bytes.Buffer
+	if err := srv.ServeStream(t.Context(), &in, &out); err != nil {
+		t.Fatal(err)
+	}
+	r := bytes.NewReader(out.Bytes())
+	f1, err := daemon.ReadFrame(r)
+	if err != nil || f1.Op != daemon.OpCompileHirBin || f1.Flags&daemon.FlagError != 0 {
+		t.Fatalf("expected clean OpCompileHirBin response, got frame=%+v err=%v", f1, err)
+	}
+	if len(f1.Payload) < binhir.HeaderBytes || string(f1.Payload[:8]) != binhir.Magic {
+		t.Fatalf("expected TSFGHIR2 magic in payload, got len=%d", len(f1.Payload))
 	}
 }
 
