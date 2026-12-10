@@ -13,7 +13,7 @@ import (
 // SingleArgContainers lists built-in single-parameter container types.
 var SingleArgContainers = []string{
 	"Array", "ReadonlyArray", "ReadSpan", "Span", "ReadScratchSpan", "ScratchSpan", "Set", "ReadonlySet",
-	"StorageReadBuffer", "StorageBuffer", "UniformBuffer", "Handle", "Promise", "PromiseLike",
+	"StorageReadBuffer", "StorageBuffer", "UniformBuffer", "WorkgroupShared", "Handle", "Promise", "PromiseLike",
 }
 
 // TwoArgContainers lists built-in two-parameter container types.
@@ -368,7 +368,7 @@ func IsReadOnlyIndexableType(t string) bool {
 
 // IsKnownBuiltinContainer reports whether t is a known built-in container, value-plane builtin, view, string, or tuple.
 func IsKnownBuiltinContainer(t string) bool {
-	if t == "string" || t == "StringView" || t == "ScratchArena" || prelude.IsByteViewType(t) || prelude.IsVecMathType(t) {
+	if t == "string" || t == "StringView" || t == "ScratchArena" || t == "CommandBuffer" || prelude.IsByteViewType(t) || prelude.IsVecMathType(t) {
 		return true
 	}
 	for _, wrap := range SingleArgContainers {
@@ -417,9 +417,9 @@ func ExtractPromiseElem(t string) (string, bool) {
 	return ParseGenericArg(t, "PromiseLike")
 }
 
-// ExtractIndexableElem extracts element type from Array, ReadonlyArray, Span, ReadSpan, ScratchSpan, ReadScratchSpan, StorageBuffer, StorageReadBuffer.
+// ExtractIndexableElem extracts element type from Array, ReadonlyArray, Span, ReadSpan, ScratchSpan, ReadScratchSpan, StorageBuffer, StorageReadBuffer, WorkgroupShared.
 func ExtractIndexableElem(t string) (string, bool) {
-	for _, wrap := range []string{"Array", "ReadonlyArray", "Span", "ReadSpan", "ScratchSpan", "ReadScratchSpan", "StorageBuffer", "StorageReadBuffer"} {
+	for _, wrap := range []string{"Array", "ReadonlyArray", "Span", "ReadSpan", "ScratchSpan", "ReadScratchSpan", "StorageBuffer", "StorageReadBuffer", "WorkgroupShared"} {
 		if el, ok := ParseGenericArg(t, wrap); ok {
 			return el, true
 		}
@@ -529,6 +529,42 @@ func ByteViewTypeHasAny(ty string) bool {
 // IsVecMathType reports whether t is a built-in value-plane math type (Vec2f..Mat4f).
 func IsVecMathType(t string) bool {
 	return prelude.IsVecMathType(t)
+}
+
+// IsCommandBufferType reports whether a single non-union type is CommandBuffer.
+func IsCommandBufferType(t string) bool {
+	return t == "CommandBuffer"
+}
+
+// CommandBufferTypeHasAny reports whether any union arm of ty is CommandBuffer.
+func CommandBufferTypeHasAny(ty string) bool {
+	for _, arm := range SplitUnionTopLevel(ty) {
+		if IsCommandBufferType(arm) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsDirectWorkgroupSharedType extracts element type T from WorkgroupShared<T>.
+func IsDirectWorkgroupSharedType(t string) (string, bool) {
+	return ParseGenericArg(t, "WorkgroupShared")
+}
+
+// IsWorkgroupSharedType reports whether a single non-union type is WorkgroupShared<T>.
+func IsWorkgroupSharedType(t string) bool {
+	_, ok := IsDirectWorkgroupSharedType(t)
+	return ok
+}
+
+// WorkgroupSharedTypeHasAny reports whether any union arm of ty is WorkgroupShared<T>.
+func WorkgroupSharedTypeHasAny(ty string) bool {
+	for _, arm := range SplitUnionTopLevel(ty) {
+		if IsWorkgroupSharedType(arm) {
+			return true
+		}
+	}
+	return false
 }
 
 // SpanTypeIsMut reports whether any arm of ty is a mutable Span<T>.

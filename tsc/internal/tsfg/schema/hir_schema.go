@@ -112,11 +112,20 @@ type EcsQueryParam struct {
 	Access      string `json:"access"` // "read" | "write"
 }
 
+type EcsFilterComponent struct {
+	Component   string `json:"component"`
+	ComponentID string `json:"componentId,omitempty"`
+}
+
 type EcsSystem struct {
-	Name        string          `json:"name"`
-	QueryParam  string          `json:"queryParam"`
-	Accesses    []EcsQueryParam `json:"accesses"`
-	ScalarParam []Param         `json:"scalarParams,omitempty"`
+	Name              string               `json:"name"`
+	QueryParam        string               `json:"queryParam"`
+	CommandParam      string               `json:"commandParam,omitempty"`
+	Accesses          []EcsQueryParam      `json:"accesses"`
+	WithComponents    []EcsFilterComponent `json:"withComponents,omitempty"`
+	WithoutComponents []EcsFilterComponent `json:"withoutComponents,omitempty"`
+	ChangedComponents []EcsFilterComponent `json:"changedComponents,omitempty"`
+	ScalarParam       []Param              `json:"scalarParams,omitempty"`
 }
 
 type GpuBinding struct {
@@ -127,10 +136,21 @@ type GpuBinding struct {
 	ElementType  string `json:"elementType"`
 }
 
+type GpuWorkgroupShared struct {
+	Name        string `json:"name,omitempty"`
+	ElementType string `json:"elementType"`
+	Count       int    `json:"count"`
+	ByteSize    int    `json:"byteSize"`
+	Span        Span   `json:"span"`
+}
+
 type GpuKernel struct {
-	Name          string       `json:"name"`
-	WorkgroupSize int          `json:"workgroupSize"`
-	Bindings      []GpuBinding `json:"bindings"`
+	Name             string               `json:"name"`
+	WorkgroupSize    int                  `json:"workgroupSize"`
+	WorkgroupDims    []int                `json:"workgroupDims,omitempty"`
+	Bindings         []GpuBinding         `json:"bindings"`
+	SharedBuffers    []GpuWorkgroupShared `json:"sharedBuffers,omitempty"`
+	TotalSharedBytes int                  `json:"totalSharedBytes,omitempty"`
 }
 
 type Function struct {
@@ -200,7 +220,7 @@ type ObjProp struct {
 }
 
 type Expr struct {
-	Kind       string    `json:"kind"` // "int_lit"|"float_lit"|"bool_lit"|"str_lit"|"undef"|"null"|"this"|"local"|"env_var"|"global"|"fn_ref"|"binary"|"unary"|"assign"|"ternary"|"call"|"call_indirect"|"method_call"|"super_ctor"|"super_method"|"new"|"prop_get"|"prop_set"|"elem_get"|"elem_set"|"array_lit"|"object_lit"|"tuple_lit"|"closure"|"typeof"|"instanceof"|"cast"|"non_null"|"opt_prop"|"opt_elem"|"opt_call"|"nullish"|"convert"|"read_span"|"mut_span"|"string_view"|"math_op"|"str_op"|"arr_op"|"map_op"|"set_op"|"gpu_builtin"|"seq"|"spread"
+	Kind       string    `json:"kind"` // "int_lit"|"float_lit"|"bool_lit"|"str_lit"|"undef"|"null"|"this"|"local"|"env_var"|"global"|"fn_ref"|"binary"|"unary"|"assign"|"ternary"|"call"|"call_indirect"|"method_call"|"super_ctor"|"super_method"|"new"|"prop_get"|"prop_set"|"elem_get"|"elem_set"|"array_lit"|"object_lit"|"tuple_lit"|"closure"|"typeof"|"instanceof"|"cast"|"non_null"|"opt_prop"|"opt_elem"|"opt_call"|"nullish"|"convert"|"read_span"|"mut_span"|"string_view"|"math_op"|"str_op"|"arr_op"|"map_op"|"set_op"|"vec_op"|"byte_op"|"scratch_op"|"ecs_cmd"|"gpu_builtin"|"gpu_shared"|"gpu_atomic"|"seq"|"spread"
 	Type       string    `json:"type"`
 	Op         string    `json:"op,omitempty"`
 	Name       string    `json:"name,omitempty"`

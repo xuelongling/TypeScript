@@ -452,9 +452,12 @@ declare const console: {
   assert(cond?: boolean, ...args: unknown[]): void;
 };
 
-// ECS Query & Component access markers (R10)
+// ECS Query & Component access markers (R10 + E5)
 interface Read<T> { readonly __tsfgEcsRead?: T; }
 interface Write<T> { readonly __tsfgEcsWrite?: T; }
+interface With<T> { readonly __tsfgEcsFilter: "with"; readonly __tsfgEcsWith?: T; }
+interface Without<T> { readonly __tsfgEcsFilter: "without"; readonly __tsfgEcsWithout?: T; }
+interface Changed<T> { readonly __tsfgEcsFilter: "changed"; readonly __tsfgEcsChanged?: T; }
 type DeepReadonly<T> =
   T extends number | string | boolean | bigint | symbol | void | null | undefined | Handle<unknown> | StringView | Vec2f | Vec3f | Vec4f | Quatf | Mat4f | ByteReader ? T :
   T extends (...args: infer A) => infer R ? (...args: A) => DeepReadonly<R> :
@@ -466,9 +469,21 @@ type DeepReadonly<T> =
   T extends StorageReadBuffer<infer V> ? StorageReadBuffer<DeepReadonly<V>> :
   { readonly [P in keyof T]: DeepReadonly<T[P]> };
 type UnwrapAccess<A> = A extends Read<infer T> ? DeepReadonly<T> : A extends Write<infer T> ? T : A;
-type QueryRow<T extends readonly unknown[]> = { [K in keyof T]: UnwrapAccess<T[K]> };
+type QueryRow<T extends readonly unknown[]> =
+  T extends readonly [infer Head, ...infer Tail]
+    ? Head extends With<unknown> | Without<unknown> | Changed<unknown>
+      ? QueryRow<Tail>
+      : [UnwrapAccess<Head>, ...QueryRow<Tail>]
+    : [];
 interface Query<T extends readonly unknown[]> {
   [Symbol.iterator](): Iterator<QueryRow<T>>;
+}
+interface CommandBuffer {
+  spawn(...components: readonly unknown[]): Handle<unknown>;
+  despawn(entity: Handle<unknown>): void;
+  addComponent<T>(entity: Handle<unknown>, component: T): void;
+  removeComponent<T>(entity: Handle<unknown>): void;
+  readonly __tsfgCommandBuffer: true;
 }
 type Readonly<T> = { readonly [P in keyof T]: T[P] };
 type Partial<T> = { [P in keyof T]?: T[P] };
@@ -480,7 +495,7 @@ type Exclude<T, U> = T extends U ? never : T;
 type Extract<T, U> = T extends U ? T : never;
 type NonNullable<T> = T & {};
 
-// GPU Compute Kernel resource views (R11)
+// GPU Compute Kernel resource views (R11 + E6)
 interface StorageReadBuffer<T> {
   readonly [index: number]: T;
   readonly length: u32;
@@ -492,6 +507,12 @@ interface StorageBuffer<T> {
 }
 interface UniformBuffer<T> {
   readonly value: T;
+}
+interface WorkgroupShared<T> {
+  [index: number]: T;
+  readonly length: u32;
+  readonly __tsfgWorkgroupShared: true;
+  readonly __tsfgWritable: true;
 }
 
 // Minimal Promise surface so async/await parses & typechecks cleanly before tsfg's kernel/async legality errors fire
@@ -510,6 +531,24 @@ interface Promise<T> {
 declare function gpuGlobalInvocationIdX(): u32;
 declare function gpuGlobalInvocationIdY(): u32;
 declare function gpuGlobalInvocationIdZ(): u32;
+declare function gpuLocalInvocationIdX(): u32;
+declare function gpuLocalInvocationIdY(): u32;
+declare function gpuLocalInvocationIdZ(): u32;
+declare function gpuWorkgroupIdX(): u32;
+declare function gpuWorkgroupIdY(): u32;
+declare function gpuWorkgroupIdZ(): u32;
+declare function gpuLocalInvocationIndex(): u32;
+declare function declareWorkgroupShared<T>(count: u32): WorkgroupShared<T>;
+declare function gpuWorkgroupBarrier(): void;
+declare function gpuAtomicAdd<T extends i32 | u32>(target: StorageBuffer<T> | WorkgroupShared<T>, index: u32, value: T): T;
+declare function gpuAtomicSub<T extends i32 | u32>(target: StorageBuffer<T> | WorkgroupShared<T>, index: u32, value: T): T;
+declare function gpuAtomicMin<T extends i32 | u32>(target: StorageBuffer<T> | WorkgroupShared<T>, index: u32, value: T): T;
+declare function gpuAtomicMax<T extends i32 | u32>(target: StorageBuffer<T> | WorkgroupShared<T>, index: u32, value: T): T;
+declare function gpuAtomicAnd<T extends i32 | u32>(target: StorageBuffer<T> | WorkgroupShared<T>, index: u32, value: T): T;
+declare function gpuAtomicOr<T extends i32 | u32>(target: StorageBuffer<T> | WorkgroupShared<T>, index: u32, value: T): T;
+declare function gpuAtomicXor<T extends i32 | u32>(target: StorageBuffer<T> | WorkgroupShared<T>, index: u32, value: T): T;
+declare function gpuAtomicExchange<T extends i32 | u32>(target: StorageBuffer<T> | WorkgroupShared<T>, index: u32, value: T): T;
+declare function gpuAtomicCompareExchange<T extends i32 | u32>(target: StorageBuffer<T> | WorkgroupShared<T>, index: u32, expected: T, desired: T): T;
 
 // Compile-time Markers (R01 Section 2.4, R04, R10, R11)
 interface ClassDecoratorContext<C = unknown> {
@@ -524,7 +563,7 @@ declare function tsfgComponent<C>(Target: C, context?: ClassDecoratorContext<C>)
 declare function abi(Target: unknown, context?: unknown): void;
 declare function system(Target: unknown, context?: unknown): void;
 declare function gpu_kernel(optionsOrTarget?: unknown, context?: unknown): void;
-declare function gpu_kernel(options: { readonly workgroupSize?: u32 }): (Target: unknown, context?: unknown) => void;
+declare function gpu_kernel(options: { readonly workgroupSize?: u32 | readonly [u32, u32, u32] }): (Target: unknown, context?: unknown) => void;
 declare function no_alloc<F>(target: F, context?: unknown): void;
 declare function no_gc<F>(target: F, context?: unknown): void;
 declare function no_host_io<F>(target: F, context?: unknown): void;
@@ -588,6 +627,36 @@ func IsScratchTypeName(name string) bool {
 // IsByteViewType reports whether name is ByteReader or ByteWriter.
 func IsByteViewType(name string) bool {
 	return name == "ByteReader" || name == "ByteWriter"
+}
+
+// GpuAtomicFuncs lists the 9 E6 32-bit integer GPU atomic intrinsics.
+var GpuAtomicFuncs = map[string]bool{
+	"gpuAtomicAdd":             true,
+	"gpuAtomicSub":             true,
+	"gpuAtomicMin":             true,
+	"gpuAtomicMax":             true,
+	"gpuAtomicAnd":             true,
+	"gpuAtomicOr":              true,
+	"gpuAtomicXor":             true,
+	"gpuAtomicExchange":        true,
+	"gpuAtomicCompareExchange": true,
+}
+
+// IsGpuAtomicFunc reports whether name is one of the 9 E6 GPU atomic built-ins.
+func IsGpuAtomicFunc(name string) bool {
+	return GpuAtomicFuncs[name]
+}
+
+// IsGpuIndexBuiltin reports whether name is a built-in GPU invocation/workgroup index intrinsic.
+func IsGpuIndexBuiltin(name string) bool {
+	switch name {
+	case "gpuGlobalInvocationIdX", "gpuGlobalInvocationIdY", "gpuGlobalInvocationIdZ",
+		"gpuLocalInvocationIdX", "gpuLocalInvocationIdY", "gpuLocalInvocationIdZ",
+		"gpuWorkgroupIdX", "gpuWorkgroupIdY", "gpuWorkgroupIdZ",
+		"gpuLocalInvocationIndex":
+		return true
+	}
+	return false
 }
 
 type ConvSpec struct {

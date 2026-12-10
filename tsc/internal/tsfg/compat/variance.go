@@ -186,9 +186,9 @@ func (c *Checker) typeNodeContainsMutableContainer(tn *ast.Node, tpSet map[strin
 			return false
 		}
 		switch nm {
-		case "Array", "Span", "ScratchSpan", "StorageBuffer", "Set", "Map", "Record":
+		case "Array", "Span", "ScratchSpan", "StorageBuffer", "WorkgroupShared", "Set", "Map", "Record":
 			return true
-		case "ReadonlyArray", "ReadSpan", "ReadScratchSpan", "StorageReadBuffer", "UniformBuffer", "Handle", "Promise", "PromiseLike", "Readonly", "NonNullable":
+		case "ReadonlyArray", "ReadSpan", "ReadScratchSpan", "StorageReadBuffer", "UniformBuffer", "Handle", "Promise", "PromiseLike", "Readonly", "NonNullable", "With", "Without", "Changed":
 			if tr.TypeArguments != nil {
 				for _, a := range tr.TypeArguments.Nodes {
 					if c.typeNodeContainsMutableContainer(a, tpSet, depth+1) {
@@ -685,7 +685,7 @@ func (c *Checker) collectInvariantlyFixedTypeParams(tn *ast.Node, curTPs map[str
 		// `ReadSpan`, `StorageReadBuffer`, `UniformBuffer`, `Handle`, `Promise`, `PromiseLike`, `Read`, `Query`,
 		// `Readonly`, `Partial`, `Required`, etc.) are NOT invariant and MUST NOT fix type parameters!
 		switch nm {
-		case "Array", "Span", "Set", "Map", "StorageBuffer", "Write":
+		case "Array", "Span", "ScratchSpan", "Set", "Map", "StorageBuffer", "WorkgroupShared", "Write":
 			if tr.TypeArguments != nil {
 				for _, arg := range tr.TypeArguments.Nodes {
 					c.collectInvariantlyFixedTypeParams(arg, curTPs, fixed, true, depth+1)

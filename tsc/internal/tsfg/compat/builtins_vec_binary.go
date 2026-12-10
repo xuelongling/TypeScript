@@ -57,6 +57,12 @@ func ResolveVecOrBinaryBuiltinField(actualType, name string) (string, bool, bool
 		}
 		return "", false, false
 	}
+	if _, ok := types.IsDirectWorkgroupSharedType(actualType); ok {
+		if name == "length" {
+			return "u32", true, true
+		}
+		return "", false, false
+	}
 	return "", false, false
 }
 
@@ -95,6 +101,18 @@ func ResolveVecOrBinaryBuiltinMethod(actualType, name string) ([]string, string,
 			return nil, "f32", true
 		case "readF64LE", "readF64BE":
 			return nil, "f64", true
+		}
+		return nil, "", false
+	case "CommandBuffer":
+		switch name {
+		case "spawn":
+			return nil, "Handle<unknown>", true
+		case "despawn":
+			return []string{"Handle<unknown>"}, "void", true
+		case "addComponent":
+			return nil, "void", true
+		case "removeComponent":
+			return []string{"Handle<unknown>"}, "void", true
 		}
 		return nil, "", false
 	case "ByteWriter":
@@ -140,6 +158,26 @@ func (c *Checker) CheckVecScratchBinaryErasure(expected, actual string, sf *ast.
 			fmt.Sprintf("cannot assign non-scratch type '%s' to scratch type '%s'", actual, expected), sf, node)
 		return true
 	}
+	if types.CommandBufferTypeHasAny(actual) && expected != "never" && !types.CommandBufferTypeHasAny(expected) {
+		c.host.AddError("r10-cmdbuf-escape", "r01-kernel", "semantic",
+			fmt.Sprintf("non-escaping CommandBuffer '%s' cannot be widened or converted to '%s'", actual, expected), sf, node)
+		return true
+	}
+	if types.IsCommandBufferType(expected) && !types.CommandBufferTypeHasAny(actual) && actual != "never" && len(types.SplitUnionTopLevel(actual)) == 1 {
+		c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
+			fmt.Sprintf("cannot assign '%s' to CommandBuffer", actual), sf, node)
+		return true
+	}
+	if types.WorkgroupSharedTypeHasAny(actual) && expected != "never" && !types.WorkgroupSharedTypeHasAny(expected) {
+		c.host.AddError("r11-gpu-illegal-effect", "r01-gpu", "semantic",
+			fmt.Sprintf("non-escaping WorkgroupShared view '%s' cannot be widened or converted to '%s'", actual, expected), sf, node)
+		return true
+	}
+	if types.IsWorkgroupSharedType(expected) && !types.WorkgroupSharedTypeHasAny(actual) && actual != "never" && len(types.SplitUnionTopLevel(actual)) == 1 {
+		c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
+			fmt.Sprintf("cannot assign '%s' to WorkgroupShared type '%s'", actual, expected), sf, node)
+		return true
+	}
 	return false
 }
 
@@ -161,6 +199,12 @@ func (c *Checker) IsVecScratchBinaryUnionArmMatch(expectedArm, actual string) (m
 	}
 	if prelude.IsByteViewType(expectedArm) || prelude.IsByteViewType(actual) {
 		return expectedArm == actual || (expectedArm == "ByteWriter" && actual == "ByteReader"), true
+	}
+	if types.IsCommandBufferType(expectedArm) || types.IsCommandBufferType(actual) {
+		return expectedArm == actual, true
+	}
+	if types.IsWorkgroupSharedType(expectedArm) || types.IsWorkgroupSharedType(actual) {
+		return types.IsWorkgroupSharedType(expectedArm) && types.IsWorkgroupSharedType(actual), true
 	}
 	if types.IsVecMathType(expectedArm) {
 		return expectedArm == actual, true
@@ -246,6 +290,39 @@ func (c *Checker) CheckVecScratchBinarySingleArm(expected, actual string, sf *as
 		return true
 	}
 
+	// 4. ECS CommandBuffer (nominal non-escaping @system context handle)
+	if types.IsCommandBufferType(expected) || types.IsCommandBufferType(actual) {
+		if expected == actual || actual == "never" {
+			return true
+		}
+		if types.IsCommandBufferType(actual) {
+			c.host.AddError("r10-cmdbuf-escape", "r01-kernel", "semantic",
+				fmt.Sprintf("non-escaping CommandBuffer cannot be converted to '%s'", expected), sf, node)
+			return true
+		}
+		c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
+			fmt.Sprintf("cannot convert '%s' to CommandBuffer", actual), sf, node)
+		return true
+	}
+
+	// 5. GPU WorkgroupShared<T> (nominal non-escaping workgroup shared buffer)
+	if e1, ok1 := types.IsDirectWorkgroupSharedType(expected); ok1 {
+		if e2, ok2 := types.IsDirectWorkgroupSharedType(actual); ok2 {
+			c.CheckMutableSlotInvariant(e1, e2, sf, node, depth)
+			return true
+		}
+		if actual != "never" {
+			c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
+				fmt.Sprintf("cannot assign '%s' to WorkgroupShared '%s'", actual, expected), sf, node)
+		}
+		return true
+	}
+	if _, ok2 := types.IsDirectWorkgroupSharedType(actual); ok2 {
+		c.host.AddError("r11-gpu-illegal-effect", "r01-gpu", "semantic",
+			fmt.Sprintf("non-escaping WorkgroupShared view '%s' cannot be converted to '%s'", actual, expected), sf, node)
+		return true
+	}
+
 	return false
 }
 
@@ -256,12 +333,24 @@ func (c *Checker) CheckVecScratchBinaryCast(targetType, actual string, sf *ast.S
 			fmt.Sprintf("'as %s' cannot widen or erase non-escaping scratch type '%s'", targetType, actual), sf, node)
 		return true
 	}
+	if types.CommandBufferTypeHasAny(actual) && targetType != "never" && !types.CommandBufferTypeHasAny(targetType) {
+		c.host.AddError("r10-cmdbuf-escape", "r01-kernel", "semantic",
+			fmt.Sprintf("'as %s' cannot widen or erase non-escaping CommandBuffer '%s'", targetType, actual), sf, node)
+		return true
+	}
+	if types.WorkgroupSharedTypeHasAny(actual) && targetType != "never" && !types.WorkgroupSharedTypeHasAny(targetType) {
+		c.host.AddError("r11-gpu-illegal-effect", "r01-gpu", "semantic",
+			fmt.Sprintf("'as %s' cannot widen or erase non-escaping WorkgroupShared view '%s'", targetType, actual), sf, node)
+		return true
+	}
 	if len(types.SplitUnionTopLevel(targetType)) > 1 || len(types.SplitUnionTopLevel(actual)) > 1 {
 		return false
 	}
 	if types.IsScratchType(targetType) || types.IsScratchType(actual) ||
 		prelude.IsByteViewType(targetType) || prelude.IsByteViewType(actual) ||
-		types.IsVecMathType(targetType) || types.IsVecMathType(actual) {
+		types.IsVecMathType(targetType) || types.IsVecMathType(actual) ||
+		types.IsCommandBufferType(targetType) || types.IsCommandBufferType(actual) ||
+		types.IsWorkgroupSharedType(targetType) || types.IsWorkgroupSharedType(actual) {
 		return c.CheckVecScratchBinarySingleArm(targetType, actual, sf, node, 0)
 	}
 	return false
@@ -282,6 +371,14 @@ func (c *Checker) CanVecScratchBinaryOverlap(a, b string) (overlap bool, handled
 	}
 	if prelude.IsByteViewType(a) || prelude.IsByteViewType(b) {
 		return a == b, true
+	}
+	if types.IsCommandBufferType(a) || types.IsCommandBufferType(b) {
+		return a == b, true
+	}
+	if types.IsWorkgroupSharedType(a) || types.IsWorkgroupSharedType(b) {
+		e1, ok1 := types.IsDirectWorkgroupSharedType(a)
+		e2, ok2 := types.IsDirectWorkgroupSharedType(b)
+		return ok1 && ok2 && e1 == e2, true
 	}
 	if types.IsVecMathType(a) || types.IsVecMathType(b) {
 		if a == b {
@@ -317,6 +414,14 @@ func (c *Checker) IsVecScratchBinarySubtype(superT, subT string, depth int) (isS
 	if prelude.IsByteViewType(superT) || prelude.IsByteViewType(subT) {
 		return superT == subT, true
 	}
+	if types.IsCommandBufferType(superT) || types.IsCommandBufferType(subT) {
+		return superT == subT, true
+	}
+	if types.IsWorkgroupSharedType(superT) || types.IsWorkgroupSharedType(subT) {
+		e1, ok1 := types.IsDirectWorkgroupSharedType(superT)
+		e2, ok2 := types.IsDirectWorkgroupSharedType(subT)
+		return ok1 && ok2 && e1 == e2, true
+	}
 	if types.IsVecMathType(superT) {
 		return superT == subT, true
 	}
@@ -348,8 +453,14 @@ func (c *Checker) IsVecScratchBinaryUnsafeDowncast(tp, ap string, depth int) (un
 		}
 		return true, true
 	}
-	if prelude.IsByteViewType(tp) || types.IsVecMathType(tp) {
+	if prelude.IsByteViewType(tp) || types.IsVecMathType(tp) || types.IsCommandBufferType(tp) {
 		return ap != tp, true
+	}
+	if e1, ok1 := types.IsDirectWorkgroupSharedType(tp); ok1 {
+		if e2, ok2 := types.IsDirectWorkgroupSharedType(ap); ok2 {
+			return e1 != e2, true
+		}
+		return true, true
 	}
 	return false, false
 }
@@ -359,7 +470,10 @@ func VecScratchBinaryHasDeepMutableSurface(ty string) (hasMut bool, handled bool
 	if types.IsVecMathType(ty) || ty == "ByteReader" {
 		return false, true
 	}
-	if ty == "ByteWriter" || ty == "ScratchArena" {
+	if ty == "ByteWriter" || ty == "ScratchArena" || ty == "CommandBuffer" {
+		return true, true
+	}
+	if _, ok := types.IsDirectWorkgroupSharedType(ty); ok {
 		return true, true
 	}
 	if _, isMut, ok := types.IsDirectScratchSpanType(ty); ok {

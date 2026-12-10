@@ -8,7 +8,6 @@ import (
 
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/checker"
-	"github.com/microsoft/typescript-go/internal/tsfg/compat"
 	"github.com/microsoft/typescript-go/internal/tsfg/prelude"
 	"github.com/microsoft/typescript-go/internal/tsfg/schema"
 	"github.com/microsoft/typescript-go/internal/tsfg/types"
@@ -367,7 +366,7 @@ func (c *hirCompiler) isManagedRefType(t string) bool {
 		if part == "" || part == "undefined" || part == "null" || part == "void" || part == "never" || part == "unknown" {
 			continue
 		}
-		if prelude.ScalarTypes[part] || part == "StringView" || part == "ScratchArena" || prelude.IsByteViewType(part) || prelude.IsVecMathType(part) {
+		if prelude.ScalarTypes[part] || part == "StringView" || part == "ScratchArena" || part == "CommandBuffer" || prelude.IsByteViewType(part) || prelude.IsVecMathType(part) {
 			continue
 		}
 		if part == "string" || part == "Function" || strings.HasPrefix(part, "Array<") || strings.HasPrefix(part, "ReadonlyArray<") ||
@@ -395,6 +394,12 @@ func (c *hirCompiler) isManagedRefType(t string) bool {
 			continue
 		}
 		if el, ok := types.ParseGenericArg(part, "ScratchSpan"); ok {
+			if c.isManagedRefType(el) {
+				return true
+			}
+			continue
+		}
+		if el, ok := types.ParseGenericArg(part, "WorkgroupShared"); ok {
 			if c.isManagedRefType(el) {
 				return true
 			}
@@ -814,78 +819,7 @@ func (c *hirCompiler) populateFuncHeader(sf *ast.SourceFile, stmt *ast.Node, hf 
 }
 
 func (c *hirCompiler) extractEcsSystemMeta(sf *ast.SourceFile, stmt *ast.Node, hf *schema.Function) {
-	fd := stmt.AsFunctionDeclaration()
-	sys := &schema.EcsSystem{Name: hf.Name}
-	seenAccess := map[string]string{}
-	queryCount := 0
-	for idx, p := range schema.RuntimeParamNodes(fd.Parameters) {
-		pd := p.AsParameterDeclaration()
-		pType := ""
-		if idx < len(hf.Params) {
-			pType = hf.Params[idx].Type
-		}
-		if queryInner, isQuery := types.ParseGenericArg(pType, "Query"); isQuery {
-			queryCount++
-			if queryCount > 1 {
-				c.addError("r10-kernel-illegal-effect", "r01-kernel", "types",
-					fmt.Sprintf("@system %s may declare at most one Query<...> parameter", hf.Name), sf, p)
-				continue
-			}
-			sys.QueryParam = paramName(pd)
-			elems := types.ParseTupleTypes(queryInner)
-			if len(elems) == 0 {
-				c.addError("r10-component-nonvalue", "r01-kernel", "types",
-					fmt.Sprintf("@system %s Query argument '%s' must be a tuple of Read<C>/Write<C> accesses", hf.Name, queryInner), sf, p)
-				continue
-			}
-			for ai, elem := range elems {
-				mode := ""
-				compType := ""
-				if ct, ok := types.ParseGenericArg(elem, "Read"); ok {
-					mode, compType = "read", ct
-				} else if ct, ok := types.ParseGenericArg(elem, "Write"); ok {
-					mode, compType = "write", ct
-				} else {
-					c.addError("r10-component-nonvalue", "r01-kernel", "types",
-						fmt.Sprintf("@system %s Query access '%s' must be Read<C> or Write<C>", hf.Name, elem), sf, p)
-					continue
-				}
-				compTD := c.typeByID[compType]
-				compKey := compType
-				canonicalName := compType
-				compID := ""
-				if compTD != nil {
-					compKey = compTD.ID
-					canonicalName = compTD.Name
-					compID = compTD.ID
-				}
-				if prevMode, dup := seenAccess[compKey]; dup && (prevMode == "write" || mode == "write") {
-					c.addError("r10-query-alias-conflict", "r01-kernel", "types",
-						fmt.Sprintf("@system %s aliases component '%s' with conflicting %s/%s access", hf.Name, canonicalName, prevMode, mode), sf, p)
-				}
-				seenAccess[compKey] = mode
-				if compTD == nil || (compTD.Kind != "component" && compTD.Kind != "value") {
-					c.addError("r10-component-nonvalue", "r01-kernel", "types",
-						fmt.Sprintf("@system %s Query component '%s' must be a @component or @value type", hf.Name, canonicalName), sf, p)
-				}
-				sys.Accesses = append(sys.Accesses, schema.EcsQueryParam{
-					ParamIndex:  ai,
-					Component:   canonicalName,
-					ComponentID: compID,
-					Access:      mode,
-				})
-			}
-			continue
-		}
-		if idx < len(hf.Params) {
-			if !c.isValuePlaneType(hf.Params[idx].Type) {
-				c.addError("r10-kernel-illegal-effect", "r01-kernel", "types",
-					fmt.Sprintf("@system %s parameter '%s' cannot have managed type '%s'", hf.Name, hf.Params[idx].Name, hf.Params[idx].Type), sf, p)
-			}
-			sys.ScalarParam = append(sys.ScalarParam, hf.Params[idx])
-		}
-	}
-	hf.EcsSystem = sys
+	c.extractEcsSystemMetaV2(sf, stmt, hf)
 }
 
 func (c *hirCompiler) intersectHirTypes(a, b string, depth int) string {
@@ -1109,181 +1043,5 @@ func (c *hirCompiler) checkValuePlaneLayoutCycles() {
 }
 
 func (c *hirCompiler) extractGpuKernelMeta(sf *ast.SourceFile, stmt *ast.Node, hf *schema.Function) {
-	wgSize := 64
-	invalidOpt := ""
-	seenGpuDec := false
-	for _, dec := range stmt.Decorators() {
-		expr := dec.AsDecorator().Expression
-		if expr == nil {
-			continue
-		}
-		var callee *ast.Node
-		var callExpr *ast.CallExpression
-		if expr.Kind == ast.KindIdentifier {
-			callee = expr
-		} else if expr.Kind == ast.KindCallExpression {
-			ce := expr.AsCallExpression()
-			if ce.Expression != nil && ce.Expression.Kind == ast.KindIdentifier {
-				callee = ce.Expression
-				callExpr = ce
-			}
-		}
-		if callee == nil || callee.Text() != "gpu_kernel" || !isOwnedPreludeSymbol(c.check, callee) {
-			continue
-		}
-		if seenGpuDec {
-			invalidOpt = fmt.Sprintf("@gpu_kernel %s duplicate @gpu_kernel decorator is not allowed", hf.Name)
-			break
-		}
-		seenGpuDec = true
-		if callExpr == nil {
-			continue
-		}
-		var argNodes []*ast.Node
-		if callExpr.Arguments != nil {
-			argNodes = callExpr.Arguments.Nodes
-		}
-		if len(argNodes) == 0 {
-			continue
-		}
-		if len(argNodes) > 1 {
-			invalidOpt = fmt.Sprintf("@gpu_kernel %s accepts at most 1 options object argument (got %d)", hf.Name, len(argNodes))
-			break
-		}
-		optNode := argNodes[0]
-		for optNode != nil && optNode.Kind == ast.KindParenthesizedExpression {
-			optNode = optNode.AsParenthesizedExpression().Expression
-		}
-		if optNode == nil || optNode.Kind != ast.KindObjectLiteralExpression {
-			wgSize = -1
-			break
-		}
-		seenWg := false
-		for _, prop := range optNode.AsObjectLiteralExpression().Properties.Nodes {
-			if prop.Kind != ast.KindPropertyAssignment {
-				invalidOpt = fmt.Sprintf("@gpu_kernel %s options only supports literal 'workgroupSize' property assignment", hf.Name)
-				wgSize = -1
-				break
-			}
-			pa := prop.AsPropertyAssignment()
-			pname, ok := schema.SafePropNameText(pa.Name())
-			if !ok || pname != "workgroupSize" {
-				invalidOpt = fmt.Sprintf("@gpu_kernel %s unsupported option '%s' (only 'workgroupSize' is allowed)", hf.Name, pname)
-				wgSize = -1
-				break
-			}
-			if seenWg {
-				invalidOpt = fmt.Sprintf("@gpu_kernel %s duplicate 'workgroupSize' option", hf.Name)
-				wgSize = -1
-				break
-			}
-			seenWg = true
-			initNode := pa.Initializer
-			validCast := true
-			var castTypes []string
-			for initNode != nil {
-				if initNode.Kind == ast.KindParenthesizedExpression {
-					initNode = initNode.AsParenthesizedExpression().Expression
-					continue
-				}
-				if initNode.Kind == ast.KindAsExpression {
-					ae := initNode.AsAsExpression()
-					castT := c.resolveTypeNode(ae.Type, nil, 0)
-					if _, isInt := prelude.IntScalars[castT]; !isInt {
-						validCast = false
-						break
-					}
-					castTypes = append(castTypes, castT)
-					initNode = ae.Expression
-					continue
-				}
-				if initNode.Kind == ast.KindTypeAssertionExpression {
-					ta := initNode.AsTypeAssertion()
-					castT := c.resolveTypeNode(ta.Type, nil, 0)
-					if _, isInt := prelude.IntScalars[castT]; !isInt {
-						validCast = false
-						break
-					}
-					castTypes = append(castTypes, castT)
-					initNode = ta.Expression
-					continue
-				}
-				break
-			}
-			if validCast && initNode != nil && initNode.Kind == ast.KindNumericLiteral {
-				for i := 0; i+1 < len(castTypes); i++ {
-					if castTypes[i] != castTypes[i+1] {
-						c.addError("r01-d-scalar-type", "r01-conversions", "types",
-							fmt.Sprintf("chained 'as %s' cast cannot launder scalar '%s'; use an explicit conversion call", castTypes[i], castTypes[i+1]), sf, pa.Initializer)
-					}
-				}
-				rawTok := schema.TrimmedNodeText(sf, initNode)
-				if v, ok := compat.ParseExactIntLiteral(rawTok, false); ok && v.IsInt64() {
-					for _, ct := range castTypes {
-						if !compat.CheckIntLiteralInRange(v, ct) {
-							c.addError("r01-d-integer-range", "r01-numeric-literals", "types",
-								fmt.Sprintf("integer literal '%s' (negated=false) out of range for %s", rawTok, ct), sf, pa.Initializer)
-						}
-					}
-					wgSize = int(v.Int64())
-				} else {
-					wgSize = -1
-				}
-			} else {
-				wgSize = -1
-			}
-		}
-		if invalidOpt != "" {
-			break
-		}
-	}
-	if invalidOpt != "" {
-		c.addError("r11-gpu-invalid-workgroup", "r01-gpu", "types", invalidOpt, sf, stmt)
-	} else if wgSize <= 0 || wgSize > 1024 {
-		c.addError("r11-gpu-invalid-workgroup", "r01-gpu", "types",
-			fmt.Sprintf("@gpu_kernel %s workgroupSize must be an integer in 1..1024 (got %d)", hf.Name, wgSize), sf, stmt)
-	}
-	gk := &schema.GpuKernel{
-		Name:          hf.Name,
-		WorkgroupSize: wgSize,
-	}
-	for i, p := range hf.Params {
-		if elem, ok := types.ParseGenericArg(p.Type, "StorageReadBuffer"); ok {
-			if !c.isValuePlaneType(elem) {
-				c.addError("r11-gpu-illegal-effect", "r01-gpu", "types",
-					fmt.Sprintf("@gpu_kernel %s StorageReadBuffer<%s> requires a value-plane element type", hf.Name, elem), sf, stmt)
-			}
-			gk.Bindings = append(gk.Bindings, schema.GpuBinding{
-				ParamIndex: i, Name: p.Name, Binding: len(gk.Bindings),
-				AddressSpace: "storage_readonly", ElementType: elem,
-			})
-		} else if elem, ok := types.ParseGenericArg(p.Type, "StorageBuffer"); ok {
-			if !c.isValuePlaneType(elem) {
-				c.addError("r11-gpu-illegal-effect", "r01-gpu", "types",
-					fmt.Sprintf("@gpu_kernel %s StorageBuffer<%s> requires a value-plane element type", hf.Name, elem), sf, stmt)
-			}
-			gk.Bindings = append(gk.Bindings, schema.GpuBinding{
-				ParamIndex: i, Name: p.Name, Binding: len(gk.Bindings),
-				AddressSpace: "storage_readwrite", ElementType: elem,
-			})
-		} else if elem, ok := types.ParseGenericArg(p.Type, "UniformBuffer"); ok {
-			if !c.isValuePlaneType(elem) {
-				c.addError("r11-gpu-illegal-effect", "r01-gpu", "types",
-					fmt.Sprintf("@gpu_kernel %s UniformBuffer<%s> requires a value-plane element type", hf.Name, elem), sf, stmt)
-			}
-			gk.Bindings = append(gk.Bindings, schema.GpuBinding{
-				ParamIndex: i, Name: p.Name, Binding: len(gk.Bindings),
-				AddressSpace: "uniform", ElementType: elem,
-			})
-		} else if c.isValuePlaneType(p.Type) {
-			gk.Bindings = append(gk.Bindings, schema.GpuBinding{
-				ParamIndex: i, Name: p.Name, Binding: len(gk.Bindings),
-				AddressSpace: "uniform", ElementType: p.Type,
-			})
-		} else {
-			c.addError("r11-gpu-illegal-effect", "r01-gpu", "types",
-				fmt.Sprintf("@gpu_kernel %s parameter '%s' cannot have managed type '%s'", hf.Name, p.Name, p.Type), sf, stmt)
-		}
-	}
-	hf.GpuKernel = gk
+	c.extractGpuKernelMetaV2(sf, stmt, hf)
 }

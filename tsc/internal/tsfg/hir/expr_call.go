@@ -114,6 +114,9 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 		if res, ok := c.tryLowerVecScratchDirectCall(cname, ce, expectedType, scope, sp); ok {
 			return res
 		}
+		if res, ok := c.tryLowerEcsGpuV2DirectCall(cname, ce, expectedType, scope, sp); ok {
+			return res
+		}
 		switch cname {
 		case "readSpan", "mutSpan":
 			if ce.Arguments != nil && len(ce.Arguments.Nodes) == 3 {
@@ -589,6 +592,10 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 
 		// E1 ScratchArena and E2 ByteReader/ByteWriter method calls
 		if res, ok := c.tryLowerVecScratchMethodCall(baseType, mname, recv, ce, isOpt, scope, sp); ok {
+			return res
+		}
+		// E5 CommandBuffer method calls
+		if res, ok := c.tryLowerEcsGpuV2MethodCall(baseType, mname, recv, ce, isOpt, scope, sp); ok {
 			return res
 		}
 

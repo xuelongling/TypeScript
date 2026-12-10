@@ -132,7 +132,7 @@ func (c *hirCompiler) requiresValueBox(srcTy, targetTy string) bool {
 // isManagedHeapRefType reports whether a value of type ty may hold a GC-managed heap reference.
 func (c *hirCompiler) isManagedHeapRefType(ty string) bool {
 	if ty == "" || ty == "void" || ty == "never" || ty == "null" || ty == "undefined" ||
-		ty == "bool" || ty == "boolean" || ty == "StringView" || ty == "ScratchArena" ||
+		ty == "bool" || ty == "boolean" || ty == "StringView" || ty == "ScratchArena" || ty == "CommandBuffer" ||
 		prelude.ScalarTypes[ty] || prelude.IsVecMathType(ty) || prelude.IsByteViewType(ty) {
 		return false
 	}
@@ -156,7 +156,7 @@ func (c *hirCompiler) isManagedHeapRefType(ty string) bool {
 		strings.HasPrefix(clean, "ScratchSpan<") || strings.HasPrefix(clean, "ReadScratchSpan<") ||
 		strings.HasPrefix(clean, "Handle<") || strings.HasPrefix(clean, "Query<") ||
 		strings.HasPrefix(clean, "StorageBuffer<") || strings.HasPrefix(clean, "StorageReadBuffer<") ||
-		strings.HasPrefix(clean, "UniformBuffer<") {
+		strings.HasPrefix(clean, "UniformBuffer<") || strings.HasPrefix(clean, "WorkgroupShared<") {
 		return false
 	}
 	if strings.HasPrefix(clean, "Array<") || strings.HasPrefix(clean, "ReadonlyArray<") ||
@@ -262,6 +262,18 @@ func (c *hirCompiler) resolveContainerElemTypes(recvType string, idxExpr *schema
 			continue
 		}
 		if el, ok := types.ParseGenericArg(clean, "ReadScratchSpan"); ok {
+			out = append(out, el)
+			continue
+		}
+		if el, ok := types.ParseGenericArg(clean, "WorkgroupShared"); ok {
+			out = append(out, el)
+			continue
+		}
+		if el, ok := types.ParseGenericArg(clean, "StorageBuffer"); ok {
+			out = append(out, el)
+			continue
+		}
+		if el, ok := types.ParseGenericArg(clean, "StorageReadBuffer"); ok {
 			out = append(out, el)
 			continue
 		}

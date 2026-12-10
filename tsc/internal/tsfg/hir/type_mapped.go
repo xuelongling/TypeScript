@@ -905,7 +905,7 @@ func (c *hirCompiler) resolveCheckerType(t *checker.Type, checkerSubst map[*chec
 		}
 		if c.isPreludeSymbol(sym) {
 			switch sym.Name {
-			case "StringView", "ScratchArena", "ByteReader", "ByteWriter", "Vec2f", "Vec3f", "Vec4f", "Quatf", "Mat4f":
+			case "StringView", "ScratchArena", "CommandBuffer", "ByteReader", "ByteWriter", "Vec2f", "Vec3f", "Vec4f", "Quatf", "Mat4f":
 				return sym.Name
 			case "Error":
 				return c.ensureBuiltinErrorType(sym).ID
@@ -946,7 +946,7 @@ func (c *hirCompiler) resolveCheckerType(t *checker.Type, checkerSubst map[*chec
 				if len(args) == 1 {
 					return sym.Name + "<" + c.resolveCheckerType(args[0], checkerSubst, depth+1) + ">"
 				}
-			case "StorageReadBuffer", "StorageBuffer", "UniformBuffer", "Promise", "PromiseLike":
+			case "StorageReadBuffer", "StorageBuffer", "UniformBuffer", "WorkgroupShared", "Promise", "PromiseLike", "Query", "Read", "Write", "With", "Without", "Changed":
 				args := c.check.TSFGTypeArguments(t)
 				if len(args) == 1 {
 					return sym.Name + "<" + c.resolveCheckerType(args[0], checkerSubst, depth+1) + ">"

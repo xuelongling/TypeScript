@@ -55,6 +55,19 @@ func TestSourceAndPathHelpers(t *testing.T) {
 		"interface ByteWriter",
 		"declare function byteReader(view: ReadSpan<u8> | ReadScratchSpan<u8>): ByteReader;",
 		"declare function byteWriter(view: Span<u8> | ScratchSpan<u8>): ByteWriter;",
+		"interface With<T>",
+		"interface Without<T>",
+		"interface Changed<T>",
+		"interface CommandBuffer",
+		"interface WorkgroupShared<T>",
+		"declare function gpuLocalInvocationIdX(): u32;",
+		"declare function gpuWorkgroupIdX(): u32;",
+		"declare function gpuLocalInvocationIndex(): u32;",
+		"declare function declareWorkgroupShared<T>(count: u32): WorkgroupShared<T>;",
+		"declare function gpuWorkgroupBarrier(): void;",
+		"declare function gpuAtomicAdd<T extends i32 | u32>",
+		"declare function gpuAtomicCompareExchange<T extends i32 | u32>",
+		"readonly workgroupSize?: u32 | readonly [u32, u32, u32]",
 	} {
 		if !strings.Contains(src, want) {
 			t.Errorf("Source() missing expected declaration %q", want)
@@ -68,6 +81,12 @@ func TestSourceAndPathHelpers(t *testing.T) {
 	}
 	if !IsByteViewType("ByteReader") || !IsByteViewType("ByteWriter") || IsByteViewType("StringView") {
 		t.Fatalf("IsByteViewType checks failed")
+	}
+	if !IsGpuAtomicFunc("gpuAtomicAdd") || !IsGpuAtomicFunc("gpuAtomicCompareExchange") || IsGpuAtomicFunc("gpuWorkgroupBarrier") {
+		t.Fatalf("IsGpuAtomicFunc checks failed")
+	}
+	if !IsGpuIndexBuiltin("gpuLocalInvocationIdX") || !IsGpuIndexBuiltin("gpuWorkgroupIdZ") || !IsGpuIndexBuiltin("gpuLocalInvocationIndex") || IsGpuIndexBuiltin("gpuWorkgroupBarrier") {
+		t.Fatalf("IsGpuIndexBuiltin checks failed")
 	}
 	if !IsPath(Path) || !IsPath("C:"+Path) || IsPath("/src/main.ts") {
 		t.Fatalf("IsPath checks failed")

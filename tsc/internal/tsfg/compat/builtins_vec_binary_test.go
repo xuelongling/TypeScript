@@ -89,6 +89,15 @@ func TestVecScratchBinaryBuiltinMembers(t *testing.T) {
 	if _, _, ok := ResolveBuiltinMethod("ByteReader", "writeU8"); ok {
 		t.Fatalf("ByteReader.writeU8 should not exist")
 	}
+	if ty, ro, ok := ResolveBuiltinField("WorkgroupShared<u32>", "length"); !ok || !ro || ty != "u32" {
+		t.Fatalf("WorkgroupShared.length = (%q, %v, %v)", ty, ro, ok)
+	}
+	if _, rt, ok := ResolveBuiltinMethod("CommandBuffer", "spawn"); !ok || rt != "Handle<unknown>" {
+		t.Fatalf("CommandBuffer.spawn = (%q, %v)", rt, ok)
+	}
+	if ps, rt, ok := ResolveBuiltinMethod("CommandBuffer", "despawn"); !ok || !reflect.DeepEqual(ps, []string{"Handle<unknown>"}) || rt != "void" {
+		t.Fatalf("CommandBuffer.despawn = (%v, %q, %v)", ps, rt, ok)
+	}
 }
 
 func TestVecScratchBinaryAssignabilityAndCasts(t *testing.T) {
@@ -143,6 +152,15 @@ func TestVecScratchBinaryAssignabilityAndCasts(t *testing.T) {
 		{"byte_writer_to_reader_rejected", "ByteReader", "ByteWriter", "r01-d-scalar-type"},
 		{"byte_reader_to_readspan_rejected", "ReadSpan<u8>", "ByteReader", "r01-d-scalar-type"},
 		{"scratch_elem_mismatch", "ScratchSpan<f32>", "ScratchSpan<i32>", "r01-d-scalar-type"},
+		{"cmdbuf_same_ok", "CommandBuffer", "CommandBuffer", ""},
+		{"cmdbuf_to_unknown_rejected", "unknown", "CommandBuffer", "r10-cmdbuf-escape"},
+		{"plain_to_cmdbuf_rejected", "CommandBuffer", plainVecLike.ID, "r01-d-scalar-type"},
+		{"shared_same_ok", "WorkgroupShared<u32>", "WorkgroupShared<u32>", ""},
+		{"shared_elem_invariant_rejected", "WorkgroupShared<f32>", "WorkgroupShared<u32>", "r01-d-scalar-type"},
+		{"shared_to_storage_rejected", "StorageBuffer<u32>", "WorkgroupShared<u32>", "r11-gpu-illegal-effect"},
+		{"shared_to_unknown_rejected", "unknown", "WorkgroupShared<u32>", "r11-gpu-illegal-effect"},
+		{"shared_to_atomic_union_ok", "StorageBuffer<u32>|WorkgroupShared<u32>", "WorkgroupShared<u32>", ""},
+		{"storage_to_shared_rejected", "WorkgroupShared<u32>", "StorageBuffer<u32>", "r01-d-scalar-type"},
 	}
 
 	for _, tc := range cases {
@@ -176,5 +194,15 @@ func TestVecScratchBinaryAssignabilityAndCasts(t *testing.T) {
 	chk.CheckAsNonScalarCast("ScratchSpan<u8>", "ReadScratchSpan<u8>", nil, nil)
 	if len(host.diags) == 0 || host.diags[0].Code != "r01-span-readonly" {
 		t.Fatalf("expected r01-span-readonly for ReadScratchSpan as ScratchSpan, got %+v", host.diags)
+	}
+	host.diags = nil
+	chk.CheckAsNonScalarCast("unknown", "CommandBuffer", nil, nil)
+	if len(host.diags) == 0 || host.diags[0].Code != "r10-cmdbuf-escape" {
+		t.Fatalf("expected r10-cmdbuf-escape for CommandBuffer as unknown, got %+v", host.diags)
+	}
+	host.diags = nil
+	chk.CheckAsNonScalarCast("unknown", "WorkgroupShared<u32>", nil, nil)
+	if len(host.diags) == 0 || host.diags[0].Code != "r11-gpu-illegal-effect" {
+		t.Fatalf("expected r11-gpu-illegal-effect for WorkgroupShared as unknown, got %+v", host.diags)
 	}
 }

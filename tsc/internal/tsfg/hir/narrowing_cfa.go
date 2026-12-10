@@ -417,7 +417,7 @@ func (c *hirCompiler) narrowUnionTypeByCFA(baseType string, recvNode *ast.Node, 
 						}
 					}
 				}
-			case "Map", "Set", "ReadSpan", "Span", "Handle", "StorageBuffer", "StorageReadBuffer", "UniformBuffer", "Promise", "PromiseLike":
+			case "Map", "Set", "ReadSpan", "Span", "Handle", "StorageBuffer", "StorageReadBuffer", "UniformBuffer", "WorkgroupShared", "Promise", "PromiseLike":
 				pref := sym.Name + "<"
 				for _, p := range parts {
 					if strings.HasPrefix(p, pref) {

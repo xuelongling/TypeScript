@@ -550,6 +550,9 @@ func (c *Checker) CheckSpanBorrowSafety() {
 
 	// Enforce E1 ScratchArena/ScratchSpan element & escape safety and E2 ByteReader/ByteWriter active-borrow tracking.
 	c.checkScratchAndByteViewSafety(summaries, transitiveCaptures)
+
+	// Enforce E5 CommandBuffer (r10-cmdbuf-escape) and E6 WorkgroupShared (r11-gpu-illegal-effect) non-escape safety.
+	c.checkEcsAndGpuResourceEscapes(summaries, transitiveCaptures)
 }
 
 func (c *Checker) checkEcsQueryRowEscapes(hf *schema.Function, transitiveCaptures map[string][]schema.Capture) {

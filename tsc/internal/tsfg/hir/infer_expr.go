@@ -570,6 +570,9 @@ func (c *hirCompiler) inferExprHirType(node *ast.Node, scope *hirScope) string {
 				if rt, ok := c.inferVecScratchDirectCallType(cname, ce, scope); ok {
 					return wrapCallOpt(rt)
 				}
+				if rt, ok := c.inferEcsGpuV2DirectCallType(cname, ce, scope); ok {
+					return wrapCallOpt(rt)
+				}
 				switch cname {
 				case "readSpan", "mutSpan":
 					if ce.Arguments != nil && len(ce.Arguments.Nodes) >= 1 {
@@ -877,6 +880,9 @@ func (c *hirCompiler) inferExprHirType(node *ast.Node, scope *hirScope) string {
 				// 3. Instance method calls (`b.get()`, `b.pair(x)`, `arr.map(...)`, `map.get(...)`, `sv.byteAt(...)`)
 				recvT := c.narrowUnionTypeByCFA(types.RemoveNullishUnion(c.inferExprHirType(pa.Expression, scope)), pa.Expression, fb.typeSubst, fb.checkerSubst)
 				if rt, ok := c.inferVecScratchMethodCallType(recvT, mname, ce, scope); ok {
+					return wrapCallOpt(rt)
+				}
+				if rt, ok := c.inferEcsGpuV2MethodCallType(recvT, mname, ce, scope); ok {
 					return wrapCallOpt(rt)
 				}
 				if _, elem, _, ok := extractAllArrayElemUnion(recvT); ok {

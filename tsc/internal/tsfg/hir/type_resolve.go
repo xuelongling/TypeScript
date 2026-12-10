@@ -710,7 +710,7 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 			if prelude.ScalarTypes[refName] {
 				return refName
 			}
-			if refName == "StringView" || refName == "ScratchArena" || prelude.IsByteViewType(refName) || prelude.IsVecMathType(refName) {
+			if refName == "StringView" || refName == "ScratchArena" || refName == "CommandBuffer" || prelude.IsByteViewType(refName) || prelude.IsVecMathType(refName) {
 				return refName
 			}
 			if refName == "Object" {
@@ -837,7 +837,7 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 						}
 					}
 				}
-			case "StorageReadBuffer", "StorageBuffer", "UniformBuffer":
+			case "StorageReadBuffer", "StorageBuffer", "UniformBuffer", "WorkgroupShared":
 				if len(typeArgs) == 1 {
 					return refName + "<" + typeArgs[0] + ">"
 				}
@@ -845,7 +845,7 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 				if len(typeArgs) == 1 {
 					return "Query<" + typeArgs[0] + ">"
 				}
-			case "Read", "Write":
+			case "Read", "Write", "With", "Without", "Changed":
 				if len(typeArgs) == 1 {
 					return refName + "<" + typeArgs[0] + ">"
 				}

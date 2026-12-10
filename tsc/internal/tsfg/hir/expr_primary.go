@@ -891,9 +891,12 @@ func (c *hirCompiler) lowerIdentifierWithSym(sym *ast.Symbol, name string, node 
 		if _, ok := prelude.ConversionFuncs[n]; ok {
 			return true
 		}
+		if prelude.IsGpuIndexBuiltin(n) || prelude.IsGpuAtomicFunc(n) {
+			return true
+		}
 		switch n {
 		case "readSpan", "mutSpan", "stringView", "stringViewLossy", "stringFromUtf8", "stringViewToString",
-			"gpuGlobalInvocationIdX", "gpuGlobalInvocationIdY", "gpuGlobalInvocationIdZ",
+			"declareWorkgroupShared", "gpuWorkgroupBarrier",
 			"isNaN", "isFinite", "assertNever":
 			return true
 		}
