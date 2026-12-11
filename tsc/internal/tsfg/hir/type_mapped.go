@@ -905,6 +905,8 @@ func (c *hirCompiler) resolveCheckerType(t *checker.Type, checkerSubst map[*chec
 		}
 		if c.isPreludeSymbol(sym) {
 			switch sym.Name {
+			case "ScratchByteWriter":
+				return "ByteWriter"
 			case "StringView", "ScratchArena", "CommandBuffer", "ByteReader", "ByteWriter", "Vec2f", "Vec3f", "Vec4f", "Quatf", "Mat4f":
 				return sym.Name
 			case "Error":

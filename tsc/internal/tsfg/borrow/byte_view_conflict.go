@@ -4,6 +4,7 @@ package borrow
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/microsoft/typescript-go/internal/tsfg/prelude"
 	"github.com/microsoft/typescript-go/internal/tsfg/schema"
@@ -519,6 +520,19 @@ func (c *Checker) checkFunctionByteViewConflicts(
 					rem = unionStringBoolMaps(rem, exprBVUses(e.Args[j]))
 				}
 				checkExpr(a, rem, initialized, temps)
+			}
+			return
+		case "scratch_op":
+			liveForRecv := copyStringBoolMap(liveAfter)
+			for _, a := range e.Args {
+				liveForRecv = unionStringBoolMaps(liveForRecv, exprBVUses(a))
+			}
+			checkExpr(e.Receiver, liveForRecv, initialized, temps)
+			for _, a := range e.Args {
+				checkExpr(a, liveAfter, initialized, temps)
+			}
+			if strings.HasPrefix(e.Op, "write_") && e.Receiver != nil && isByteBufferType(e.Receiver.Type) {
+				checkBVConflict("buf_write", exprBufOwners(e.Receiver), liveAfter, initialized, temps, "", e.Span)
 			}
 			return
 		case "elem_set":

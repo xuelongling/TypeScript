@@ -710,6 +710,9 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 			if prelude.ScalarTypes[refName] {
 				return refName
 			}
+			if refName == "ScratchByteWriter" {
+				return "ByteWriter"
+			}
 			if refName == "StringView" || refName == "ScratchArena" || refName == "CommandBuffer" || prelude.IsByteViewType(refName) || prelude.IsVecMathType(refName) {
 				return refName
 			}

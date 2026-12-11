@@ -298,11 +298,22 @@ interface ByteWriter {
   writeF32BE(value: f32): void;
   writeF64LE(value: f64): void;
   writeF64BE(value: f64): void;
+  writeUtf8(value: string): u32;
+  reset(): void;
   readonly __tsfgByteWriter: true;
   readonly __tsfgWritable: true;
 }
+type ScratchByteWriter = ByteWriter;
 declare function byteReader(view: ReadSpan<u8> | ReadScratchSpan<u8>): ByteReader;
 declare function byteWriter(view: Span<u8> | ScratchSpan<u8>): ByteWriter;
+declare function scratchByteWriter(view: ScratchSpan<u8>): ScratchByteWriter;
+declare function scratchWriteU8(span: ScratchSpan<u8>, offset: u32, val: u8): u32;
+declare function scratchWriteU16LE(span: ScratchSpan<u8>, offset: u32, val: u16): u32;
+declare function scratchWriteU32LE(span: ScratchSpan<u8>, offset: u32, val: u32): u32;
+declare function scratchWriteU64LE(span: ScratchSpan<u8>, offset: u32, val: u64): u32;
+declare function scratchWriteF32LE(span: ScratchSpan<u8>, offset: u32, val: f32): u32;
+declare function scratchWriteF64LE(span: ScratchSpan<u8>, offset: u32, val: f64): u32;
+declare function scratchWriteUtf8(span: ScratchSpan<u8>, offset: u32, s: string): u32;
 
 interface Handle<T> {
   readonly index: u32;

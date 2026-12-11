@@ -255,7 +255,7 @@ func (c *hirCompiler) tryLowerVecScratchDirectCall(cname string, ce *ast.CallExp
 		return c.lowerWithScratchCall(ce, argNodes[0], expectedType, scope, sp), true
 	}
 
-	// 2. E2 Binary codec constructors `byteReader` / `byteWriter`
+	// 2. E2 Binary codec constructors `byteReader` / `byteWriter` / `scratchByteWriter`
 	if cname == "byteReader" && len(argNodes) == 1 {
 		view := c.lowerExpr(argNodes[0], "ReadScratchSpan<u8>|ReadSpan<u8>", scope)
 		c.checkScalarCompat("ReadScratchSpan<u8>|ReadSpan<u8>", view.Type, sf, argNodes[0])
@@ -277,6 +277,37 @@ func (c *hirCompiler) tryLowerVecScratchDirectCall(cname string, ce *ast.CallExp
 			Type:      "ByteWriter",
 			OwnerType: view.Type,
 			Receiver:  view,
+			Span:      sp,
+		}, true
+	}
+	if cname == "scratchByteWriter" && len(argNodes) == 1 {
+		view := c.lowerExpr(argNodes[0], "ScratchSpan<u8>", scope)
+		c.checkScalarCompat("ScratchSpan<u8>", view.Type, sf, argNodes[0])
+		return &schema.Expr{
+			Kind:      "byte_op",
+			Op:        "writer_new",
+			Type:      "ByteWriter",
+			OwnerType: view.Type,
+			Receiver:  view,
+			Span:      sp,
+		}, true
+	}
+
+	// 2b. Fast zero-alloc binary write intrinsics on `ScratchSpan<u8>`
+	if opName, valType, ok := scratchWriteIntrinsicSpec(cname); ok && len(argNodes) == 3 {
+		spanExpr := c.lowerExpr(argNodes[0], "ScratchSpan<u8>", scope)
+		c.checkScalarCompat("ScratchSpan<u8>", spanExpr.Type, sf, argNodes[0])
+		offExpr := c.lowerExpr(argNodes[1], "u32", scope)
+		c.checkScalarCompat("u32", offExpr.Type, sf, argNodes[1])
+		valExpr := c.lowerExpr(argNodes[2], valType, scope)
+		c.checkScalarCompat(valType, valExpr.Type, sf, argNodes[2])
+		return &schema.Expr{
+			Kind:      "scratch_op",
+			Op:        opName,
+			Type:      "u32",
+			OwnerType: "u8",
+			Receiver:  spanExpr,
+			Args:      []*schema.Expr{offExpr, valExpr},
 			Span:      sp,
 		}, true
 	}
@@ -518,6 +549,27 @@ func (c *hirCompiler) lowerWithScratchCall(ce *ast.CallExpression, bodyArg *ast.
 
 func isPolyVecKind(t string) bool {
 	return t == "Vec2f" || t == "Vec3f" || t == "Vec4f"
+}
+
+func scratchWriteIntrinsicSpec(cname string) (opName string, valType string, ok bool) {
+	switch cname {
+	case "scratchWriteU8":
+		return "write_u8", "u8", true
+	case "scratchWriteU16LE":
+		return "write_u16_le", "u16", true
+	case "scratchWriteU32LE":
+		return "write_u32_le", "u32", true
+	case "scratchWriteU64LE":
+		return "write_u64_le", "u64", true
+	case "scratchWriteF32LE":
+		return "write_f32_le", "f32", true
+	case "scratchWriteF64LE":
+		return "write_f64_le", "f64", true
+	case "scratchWriteUtf8":
+		return "write_utf8", "string", true
+	default:
+		return "", "", false
+	}
 }
 
 func (c *hirCompiler) tryLowerVecMathCall(cname string, argNodes []*ast.Node, scope *hirScope, sp schema.Span) (*schema.Expr, bool) {
@@ -931,8 +983,10 @@ func (c *hirCompiler) inferVecScratchDirectCallType(cname string, ce *ast.CallEx
 		return "void", true
 	case "byteReader":
 		return "ByteReader", true
-	case "byteWriter":
+	case "byteWriter", "scratchByteWriter":
 		return "ByteWriter", true
+	case "scratchWriteU8", "scratchWriteU16LE", "scratchWriteU32LE", "scratchWriteU64LE", "scratchWriteF32LE", "scratchWriteF64LE", "scratchWriteUtf8":
+		return "u32", true
 	case "vec2f":
 		return "Vec2f", true
 	case "vec3f", "vecCross", "quatRotateVec3":

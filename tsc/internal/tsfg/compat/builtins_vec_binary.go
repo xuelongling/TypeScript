@@ -139,6 +139,10 @@ func ResolveVecOrBinaryBuiltinMethod(actualType, name string) ([]string, string,
 			return []string{"f32"}, "void", true
 		case "writeF64LE", "writeF64BE":
 			return []string{"f64"}, "void", true
+		case "writeUtf8":
+			return []string{"string"}, "u32", true
+		case "reset":
+			return nil, "void", true
 		}
 		return nil, "", false
 	}

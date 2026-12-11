@@ -854,3 +854,139 @@ export function f(box: Box): u32 {
 		})
 	}
 }
+
+func TestScratchByteWriterAndScratchWriteIntrinsics(t *testing.T) {
+	t.Parallel()
+	src := strings.Join([]string{
+		`function writeHeader(w: ScratchByteWriter, label: string): u32 {`,
+		`  w.writeU8(1 as u8);`,
+		`  w.writeU16LE(0x1234 as u16);`,
+		`  w.writeU32LE(0xDEADBEEF as u32);`,
+		`  w.writeU64LE(42 as u64);`,
+		`  w.writeF32LE(1.5 as f32);`,
+		`  w.writeF64LE(2.25 as f64);`,
+		`  const n: u32 = w.writeUtf8(label);`,
+		`  return n;`,
+		`}`,
+		`@no_alloc`,
+		`@no_gc`,
+		`export function encodeWriter(label: string): u32 {`,
+		`  return withScratch((arena) => {`,
+		`    const buf = arena.allocSpan<u8>(64 as u32);`,
+		`    const w: ScratchByteWriter = scratchByteWriter(buf);`,
+		`    const n = writeHeader(w, label);`,
+		`    const off = w.offset;`,
+		`    const rem = w.remaining;`,
+		`    w.reset();`,
+		`    return (off + n + rem - w.remaining) as u32;`,
+		`  });`,
+		`}`,
+		`@no_alloc`,
+		`@no_gc`,
+		`export function encodeStateless(label: string): u32 {`,
+		`  return withScratch((arena) => {`,
+		`    const buf = arena.allocSpan<u8>(64 as u32);`,
+		`    let off: u32 = 0 as u32;`,
+		`    off = scratchWriteU8(buf, off, 7 as u8);`,
+		`    off = scratchWriteU16LE(buf, off, 513 as u16);`,
+		`    off = scratchWriteU32LE(buf, off, 1024 as u32);`,
+		`    off = scratchWriteU64LE(buf, off, 99999 as u64);`,
+		`    off = scratchWriteF32LE(buf, off, 3.5 as f32);`,
+		`    off = scratchWriteF64LE(buf, off, 6.25 as f64);`,
+		`    const utf8Len: u32 = scratchWriteUtf8(buf, off, label);`,
+		`    return (off + utf8Len) as u32;`,
+		`  });`,
+		`}`,
+	}, "\n")
+
+	resp := compileTestFiles(t, "/main.ts", map[string]string{"/main.ts": src})
+	if len(resp.Diagnostics) > 0 {
+		t.Fatalf("expected 0 diagnostics for ScratchByteWriter & scratchWrite*, got %+v", resp.Diagnostics)
+	}
+
+	seenOps := map[string]bool{}
+	for _, fn := range resp.Program.Functions {
+		schema.WalkStmts(fn.Body, nil, func(e *schema.Expr) {
+			if e.Kind == "byte_op" || e.Kind == "scratch_op" {
+				seenOps[e.Kind+":"+e.Op] = true
+			}
+		})
+	}
+	for _, want := range []string{
+		"byte_op:writer_new",
+		"byte_op:writeUtf8",
+		"byte_op:reset",
+		"byte_op:offset",
+		"byte_op:remaining",
+		"scratch_op:write_u8",
+		"scratch_op:write_u16_le",
+		"scratch_op:write_u32_le",
+		"scratch_op:write_u64_le",
+		"scratch_op:write_f32_le",
+		"scratch_op:write_f64_le",
+		"scratch_op:write_utf8",
+	} {
+		if !seenOps[want] {
+			t.Fatalf("expected HIR op %q, got %+v", want, seenOps)
+		}
+	}
+
+	negCases := []struct {
+		name     string
+		src      string
+		wantCode string
+	}{
+		{
+			name: "scratch_byte_writer_rejects_readonly_scratch_span",
+			src: `export function f(xs: u8[]): u32 {
+  return withScratch((arena) => {
+    const rs = arena.allocReadSpan<u8>(xs);
+    const w = scratchByteWriter(rs);
+    return w.offset;
+  });
+}`,
+			wantCode: "r01-span-readonly",
+		},
+		{
+			name: "scratch_write_rejects_readonly_scratch_span",
+			src: `export function f(xs: u8[]): u32 {
+  return withScratch((arena) => {
+    const rs = arena.allocReadSpan<u8>(xs);
+    return scratchWriteU32LE(rs, 0 as u32, 1 as u32);
+  });
+}`,
+			wantCode: "r01-span-readonly",
+		},
+		{
+			name: "scratch_write_conflicts_with_live_scratch_byte_writer",
+			src: `export function f(): u32 {
+  return withScratch((arena) => {
+    const s = arena.allocSpan<u8>(16 as u32);
+    const w = scratchByteWriter(s);
+    const n = scratchWriteU8(s, 0 as u32, 1 as u8);
+    w.writeU8(2 as u8);
+    return n + w.offset;
+  });
+}`,
+			wantCode: "r01-span-borrow-conflict",
+		},
+		{
+			name: "scratch_byte_writer_cannot_escape_with_scratch",
+			src: `export function f(): ScratchByteWriter {
+  return withScratch((arena) => {
+    const s = arena.allocSpan<u8>(16 as u32);
+    return scratchByteWriter(s);
+  });
+}`,
+			wantCode: "r03-scratch-escape",
+		},
+	}
+	for _, tc := range negCases {
+		t.Run(tc.name, func(t *testing.T) {
+			negResp := compileTestFiles(t, "/main.ts", map[string]string{"/main.ts": tc.src})
+			if !hasDiagCode(negResp.Diagnostics, tc.wantCode) {
+				t.Fatalf("case %s: expected diagnostic %q, got %+v", tc.name, tc.wantCode, negResp.Diagnostics)
+			}
+		})
+	}
+}
