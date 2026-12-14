@@ -35,25 +35,6 @@ func isFunctionGuardMarker(name string) bool {
 	return false
 }
 
-func extractFunctionMarkers(decs []string) []string {
-	if len(decs) == 0 {
-		return nil
-	}
-	seen := map[string]bool{}
-	var out []string
-	for _, d := range decs {
-		if isFunctionGuardMarker(d) && !seen[d] {
-			seen[d] = true
-			out = append(out, d)
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	sort.Strings(out)
-	return out
-}
-
 func hasFunctionMarker(hf *schema.Function, marker string) bool {
 	return hf != nil && slices.Contains(hf.Markers, marker)
 }

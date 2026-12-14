@@ -524,7 +524,7 @@ func (c *hirCompiler) monomorphizeFunctionWithSlot(sym *ast.Symbol, decl *ast.No
 			Name:       specName,
 			Kind:       "function",
 			ModulePath: sf.FileName(),
-			Markers:    extractFunctionMarkers(fDecs),
+			Markers:    extractFunctionMarkersForNode(c.check, decl, fDecs),
 			Span:       schema.NodeSpan(sf, decl),
 		}
 		if isAmbDecl {
@@ -597,11 +597,8 @@ func (c *hirCompiler) monomorphizeFunctionWithSlot(sym *ast.Symbol, decl *ast.No
 			return fnID
 		}
 		c.monoFnCache[key] = fnID
-		var mMarkers []string
-		if schema.HasStaticModifier(decl) {
-			mDecs, _ := extractOwnedDecorators(c.check, decl)
-			mMarkers = extractFunctionMarkers(mDecs)
-		}
+		mDecs, _ := extractOwnedDecorators(c.check, decl)
+		mMarkers := extractFunctionMarkersForNode(c.check, decl, mDecs)
 		hf := &schema.Function{
 			ID:         fnID,
 			Name:       ownerName + "#" + mname,

@@ -177,6 +177,29 @@ func (c *hirCompiler) hasDiags() bool {
 	return len(c.diags) > 0 || len(c.rootDiags) > 0 || len(c.otherDiags) > 0
 }
 
+func isErrorDiag(d schema.Diagnostic) bool {
+	return d.Severity == "" || d.Severity == "error"
+}
+
+func (c *hirCompiler) hasErrorDiags() bool {
+	for _, d := range c.diags {
+		if isErrorDiag(d) {
+			return true
+		}
+	}
+	for _, d := range c.rootDiags {
+		if isErrorDiag(d) {
+			return true
+		}
+	}
+	for _, d := range c.otherDiags {
+		if isErrorDiag(d) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *hirCompiler) diagCount() int {
 	if c.speculativeDepth > 0 {
 		return c.speculativeErrors
@@ -1100,8 +1123,8 @@ func extractOwnedDecorators(check *checker.Checker, node *ast.Node) ([]string, m
 			continue
 		}
 		name := callee.Text()
-		if isCall && name != "gpu_kernel" {
-			continue // only @gpu_kernel accepts call arguments
+		if isCall && name != "gpu_kernel" && name != "interpreted" {
+			continue // only @gpu_kernel and @interpreted accept call arguments
 		}
 		if name == "tsfgValue" {
 			name = "value"
@@ -1140,11 +1163,14 @@ func (c *hirCompiler) validateNodeDecorators(sf *ast.SourceFile, node *ast.Node,
 		if callee == nil || !isOwnedPreludeSymbol(c.check, callee) {
 			dText := schema.TrimmedNodeText(sf, dec)
 			c.addError("r01-unsupported-decorator", "r01-decorators", "types",
-				fmt.Sprintf("unsupported or shadowed decorator '%s'; only tsfg prelude decorators (@value, @component, @system, @gpu_kernel, @abi, @no_alloc, @no_gc, @no_host_io, @must_use) are supported", dText), sf, dec)
-		} else if isCall && callee.Text() != "gpu_kernel" {
+				fmt.Sprintf("unsupported or shadowed decorator '%s'; only tsfg prelude decorators (@value, @component, @system, @gpu_kernel, @abi, @no_alloc, @no_gc, @no_host_io, @must_use, @interpreted) are supported", dText), sf, dec)
+		} else if isCall && callee.Text() != "gpu_kernel" && callee.Text() != "interpreted" {
 			c.addError("r01-unsupported-decorator", "r01-decorators", "types",
 				fmt.Sprintf("decorator '@%s' does not accept call arguments", callee.Text()), sf, dec)
 		}
+	}
+	if hasDecorator(names, MarkerInterpreted) {
+		c.validateInterpretedDecorator(sf, node)
 	}
 	switch targetKind {
 	case "class":
@@ -1166,10 +1192,18 @@ func (c *hirCompiler) validateNodeDecorators(sf *ast.SourceFile, node *ast.Node,
 					fmt.Sprintf("@%s can only decorate top-level functions or static methods, not classes", fnMarker), sf, node)
 			}
 		}
+		if hasDecorator(names, MarkerInterpreted) {
+			c.addError("r01-unsupported-decorator", "r01-decorators", "types",
+				"@interpreted can only decorate top-level functions or methods, not classes", sf, node)
+		}
 	case "function":
 		if hasDecorator(names, "system") && hasDecorator(names, "gpu_kernel") {
 			c.addError("r01-conflicting-decorators", "r01-decorators", "types",
 				"a function cannot combine both @system and @gpu_kernel decorators", sf, node)
+		}
+		if hasDecorator(names, "gpu_kernel") && hasDecorator(names, MarkerInterpreted) {
+			c.addError("TSFG-ERR-CONFLICTING-TIER", "r01-tier-execution", "types",
+				"a function cannot combine both @gpu_kernel and @interpreted decorators (GPU SPIR-V kernels cannot execute in the VM interpreter)", sf, node)
 		}
 		if hasDecorator(names, "value") || hasDecorator(names, "component") {
 			c.addError("r01-unsupported-decorator", "r01-decorators", "types",
@@ -1177,15 +1211,23 @@ func (c *hirCompiler) validateNodeDecorators(sf *ast.SourceFile, node *ast.Node,
 		}
 	case "member":
 		if len(names) > 0 {
-			isStaticMethod := node.Kind == ast.KindMethodDeclaration && schema.HasStaticModifier(node)
-			if !isStaticMethod {
+			isMethod := node.Kind == ast.KindMethodDeclaration
+			isStaticMethod := isMethod && schema.HasStaticModifier(node)
+			if !isMethod {
 				c.addError("r01-unsupported-decorator", "r01-decorators", "types",
-					"tsfg compile-time decorators are only supported on top-level functions, classes, and static methods (not instance members or fields)", sf, node)
+					"tsfg compile-time decorators are only supported on top-level functions, classes, and methods (not fields or accessors)", sf, node)
+			} else if isStaticMethod {
+				for _, dname := range names {
+					if !isFunctionGuardMarker(dname) && dname != MarkerInterpreted {
+						c.addError("r01-unsupported-decorator", "r01-decorators", "types",
+							fmt.Sprintf("decorator '@%s' is not supported on static methods; only @no_alloc, @no_gc, @no_host_io, @must_use, and @interpreted are allowed", dname), sf, node)
+					}
+				}
 			} else {
 				for _, dname := range names {
-					if !isFunctionGuardMarker(dname) {
+					if dname != MarkerInterpreted {
 						c.addError("r01-unsupported-decorator", "r01-decorators", "types",
-							fmt.Sprintf("decorator '@%s' is not supported on static methods; only @no_alloc, @no_gc, @no_host_io, and @must_use are allowed", dname), sf, node)
+							fmt.Sprintf("decorator '@%s' is not supported on instance methods; only @interpreted is allowed on instance methods", dname), sf, node)
 					}
 				}
 			}

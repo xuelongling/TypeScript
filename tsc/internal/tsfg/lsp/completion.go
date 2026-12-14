@@ -117,6 +117,7 @@ var tsfgLspBuiltinCompletions = []CompletionItem{
 	{Label: "@no_gc", Kind: 14, Detail: "Forbid heap allocations, GC write barriers, and throws"},
 	{Label: "@no_host_io", Kind: 14, Detail: "Forbid console and host I/O calls (direct & transitive)"},
 	{Label: "@must_use", Kind: 14, Detail: "Require callers to use return value (or void discard)"},
+	{Label: "@interpreted", Kind: 14, Detail: "Force VM bytecode execution tier (@interpreted({ reason?, allowInHotLoop? }))"},
 	{Label: "assertNever", Kind: 3, Detail: "Exhaustiveness check trapping unreachable branch"},
 }
 

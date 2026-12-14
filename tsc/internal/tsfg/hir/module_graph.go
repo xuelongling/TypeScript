@@ -467,7 +467,7 @@ func (c *hirCompiler) indexStatements(sf *ast.SourceFile, stmts []*ast.Node, nsP
 								var markers []string
 								if kind == "static_method" {
 									mDecs, _ := extractOwnedDecorators(c.check, m)
-									markers = extractFunctionMarkers(mDecs)
+									markers = extractFunctionMarkersForNode(c.check, m, mDecs)
 								}
 								hf := &schema.Function{
 									ID:         fnID,
@@ -647,7 +647,7 @@ func (c *hirCompiler) indexStatements(sf *ast.SourceFile, stmts []*ast.Node, nsP
 				ModulePath: sf.FileName(),
 				Exported:   hasExportModifier(stmt) && nsPrefix == "" && !isPackageDepModulePath(sf.FileName()),
 				IsAbi:      hasDecorator(decs, "abi"),
-				Markers:    extractFunctionMarkers(decs),
+				Markers:    extractFunctionMarkersForNode(c.check, stmt, decs),
 				Span:       schema.NodeSpan(sf, stmt),
 			}
 			c.fnByID[fnID] = hf

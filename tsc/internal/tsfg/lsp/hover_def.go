@@ -10,9 +10,9 @@ import (
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/checker"
 	"github.com/microsoft/typescript-go/internal/compiler"
+	tsfghir "github.com/microsoft/typescript-go/internal/tsfg/hir"
 	"github.com/microsoft/typescript-go/internal/tsfg/prelude"
 	"github.com/microsoft/typescript-go/internal/tsfg/schema"
-	tsfghir "github.com/microsoft/typescript-go/internal/tsfg/hir"
 	tsfgtypes "github.com/microsoft/typescript-go/internal/tsfg/types"
 )
 
@@ -125,6 +125,9 @@ func lspHover(hir *tsfghir.Compiler, check *checker.Checker, sf *ast.SourceFile,
 			}
 			if lspHasDec(check, decl, "must_use") {
 				tags = append(tags, "@must_use")
+			}
+			if lspHasDec(check, decl, "interpreted") {
+				tags = append(tags, "@interpreted")
 			}
 			if len(tags) > 0 {
 				prefix = strings.Join(tags, " ") + " "
@@ -245,14 +248,27 @@ func lspHover(hir *tsfghir.Compiler, check *checker.Checker, sf *ast.SourceFile,
 	}
 
 	effectSummary := ""
-	if sym != nil && hir != nil {
+	tierSummary := ""
+	if sym != nil {
 		decl := sym.ValueDeclaration
 		if decl == nil && len(sym.Declarations) > 0 {
 			decl = sym.Declarations[0]
 		}
 		if decl != nil && (decl.Kind == ast.KindFunctionDeclaration || decl.Kind == ast.KindMethodDeclaration) {
-			if sum, ok := hir.LspFunctionEffectSummary(decl); ok && sum != "" {
-				effectSummary = sum
+			if hir != nil {
+				if sum, ok := hir.LspFunctionEffectSummary(decl); ok && sum != "" {
+					effectSummary = sum
+				}
+			}
+			if hasInterp, allowHot, reason := tsfghir.ExtractInterpretedOptions(check, decl); hasInterp {
+				parts := []string{"vm (@interpreted)"}
+				if allowHot {
+					parts = append(parts, "allowInHotLoop: true")
+				}
+				if reason != "" {
+					parts = append(parts, fmt.Sprintf("reason: %q", reason))
+				}
+				tierSummary = strings.Join(parts, "; ")
 			}
 		}
 	}
@@ -260,6 +276,9 @@ func lspHover(hir *tsfghir.Compiler, check *checker.Checker, sf *ast.SourceFile,
 	contents := "```ts\n" + detail + "\n```"
 	if effectSummary != "" {
 		contents += "\n\nEffects: " + effectSummary
+	}
+	if tierSummary != "" {
+		contents += "\n\nTier: " + tierSummary
 	}
 	r := lspRangeFromNode(sf, node)
 	return &Hover{
@@ -342,141 +361,141 @@ func lspDocumentSymbols(hir *tsfghir.Compiler, check *checker.Checker, sf *ast.S
 					})
 				}
 			case ast.KindClassDeclaration:
-			cd := stmt.AsClassDeclaration()
-			clsName := "default"
-			selNode := stmt
-			if cd.Name() != nil {
-				clsName = cd.Name().Text()
-				selNode = cd.Name()
-			} else if !schema.HasDefaultModifier(stmt) {
-				continue
-			}
-			sym := DocumentSymbol{
-				Name:           clsName,
-				Detail:         "class",
-				Kind:           5, // Class
-				Range:          lspRangeFromNode(sf, stmt),
-				SelectionRange: lspRangeFromNode(sf, selNode),
-			}
-			if cd.Members != nil {
-				for _, m := range cd.Members.Nodes {
-					switch m.Kind {
-					case ast.KindMethodDeclaration:
-						md := m.AsMethodDeclaration()
-						if md.Name() != nil {
+				cd := stmt.AsClassDeclaration()
+				clsName := "default"
+				selNode := stmt
+				if cd.Name() != nil {
+					clsName = cd.Name().Text()
+					selNode = cd.Name()
+				} else if !schema.HasDefaultModifier(stmt) {
+					continue
+				}
+				sym := DocumentSymbol{
+					Name:           clsName,
+					Detail:         "class",
+					Kind:           5, // Class
+					Range:          lspRangeFromNode(sf, stmt),
+					SelectionRange: lspRangeFromNode(sf, selNode),
+				}
+				if cd.Members != nil {
+					for _, m := range cd.Members.Nodes {
+						switch m.Kind {
+						case ast.KindMethodDeclaration:
+							md := m.AsMethodDeclaration()
+							if md.Name() != nil {
+								sym.Children = append(sym.Children, DocumentSymbol{
+									Name:           lspPropNameText(md.Name()),
+									Kind:           6, // Method
+									Range:          lspRangeFromNode(sf, m),
+									SelectionRange: lspRangeFromNode(sf, md.Name()),
+								})
+							}
+						case ast.KindPropertyDeclaration:
+							pd := m.AsPropertyDeclaration()
+							if pd.Name() != nil {
+								sym.Children = append(sym.Children, DocumentSymbol{
+									Name:           lspPropNameText(pd.Name()),
+									Kind:           7, // Property
+									Range:          lspRangeFromNode(sf, m),
+									SelectionRange: lspRangeFromNode(sf, pd.Name()),
+								})
+							}
+						case ast.KindGetAccessor:
+							ga := m.AsGetAccessorDeclaration()
+							if ga.Name() != nil {
+								sym.Children = append(sym.Children, DocumentSymbol{
+									Name:           lspPropNameText(ga.Name()),
+									Detail:         "get",
+									Kind:           7, // Property
+									Range:          lspRangeFromNode(sf, m),
+									SelectionRange: lspRangeFromNode(sf, ga.Name()),
+								})
+							}
+						case ast.KindSetAccessor:
+							sa := m.AsSetAccessorDeclaration()
+							if sa.Name() != nil {
+								sym.Children = append(sym.Children, DocumentSymbol{
+									Name:           lspPropNameText(sa.Name()),
+									Detail:         "set",
+									Kind:           7, // Property
+									Range:          lspRangeFromNode(sf, m),
+									SelectionRange: lspRangeFromNode(sf, sa.Name()),
+								})
+							}
+						case ast.KindConstructor:
 							sym.Children = append(sym.Children, DocumentSymbol{
-								Name:           lspPropNameText(md.Name()),
-								Kind:           6, // Method
+								Name:           "constructor",
+								Kind:           9, // Constructor
 								Range:          lspRangeFromNode(sf, m),
-								SelectionRange: lspRangeFromNode(sf, md.Name()),
+								SelectionRange: lspRangeFromNode(sf, m),
 							})
 						}
-					case ast.KindPropertyDeclaration:
-						pd := m.AsPropertyDeclaration()
-						if pd.Name() != nil {
-							sym.Children = append(sym.Children, DocumentSymbol{
-								Name:           lspPropNameText(pd.Name()),
-								Kind:           7, // Property
-								Range:          lspRangeFromNode(sf, m),
-								SelectionRange: lspRangeFromNode(sf, pd.Name()),
-							})
-						}
-					case ast.KindGetAccessor:
-						ga := m.AsGetAccessorDeclaration()
-						if ga.Name() != nil {
-							sym.Children = append(sym.Children, DocumentSymbol{
-								Name:           lspPropNameText(ga.Name()),
-								Detail:         "get",
-								Kind:           7, // Property
-								Range:          lspRangeFromNode(sf, m),
-								SelectionRange: lspRangeFromNode(sf, ga.Name()),
-							})
-						}
-					case ast.KindSetAccessor:
-						sa := m.AsSetAccessorDeclaration()
-						if sa.Name() != nil {
-							sym.Children = append(sym.Children, DocumentSymbol{
-								Name:           lspPropNameText(sa.Name()),
-								Detail:         "set",
-								Kind:           7, // Property
-								Range:          lspRangeFromNode(sf, m),
-								SelectionRange: lspRangeFromNode(sf, sa.Name()),
-							})
-						}
-					case ast.KindConstructor:
-						sym.Children = append(sym.Children, DocumentSymbol{
-							Name:           "constructor",
-							Kind:           9, // Constructor
-							Range:          lspRangeFromNode(sf, m),
-							SelectionRange: lspRangeFromNode(sf, m),
-						})
 					}
 				}
-			}
-			out = append(out, sym)
-		case ast.KindInterfaceDeclaration:
-			id := stmt.AsInterfaceDeclaration()
-			if id.Name() != nil {
+				out = append(out, sym)
+			case ast.KindInterfaceDeclaration:
+				id := stmt.AsInterfaceDeclaration()
+				if id.Name() != nil {
+					out = append(out, DocumentSymbol{
+						Name:           id.Name().Text(),
+						Detail:         "interface",
+						Kind:           11, // Interface
+						Range:          lspRangeFromNode(sf, stmt),
+						SelectionRange: lspRangeFromNode(sf, id.Name()),
+					})
+				}
+			case ast.KindFunctionDeclaration:
+				fd := stmt.AsFunctionDeclaration()
+				fnName := "default"
+				selNode := stmt
+				if fd.Name() != nil {
+					fnName = fd.Name().Text()
+					selNode = fd.Name()
+				} else if !schema.HasDefaultModifier(stmt) {
+					continue
+				}
+				detail := lspFormatDeclOrCheckerType(hir, check, stmt, check.GetTypeAtLocation(stmt))
 				out = append(out, DocumentSymbol{
-					Name:           id.Name().Text(),
-					Detail:         "interface",
-					Kind:           11, // Interface
+					Name:           fnName,
+					Detail:         detail,
+					Kind:           12, // Function
 					Range:          lspRangeFromNode(sf, stmt),
-					SelectionRange: lspRangeFromNode(sf, id.Name()),
+					SelectionRange: lspRangeFromNode(sf, selNode),
 				})
-			}
-		case ast.KindFunctionDeclaration:
-			fd := stmt.AsFunctionDeclaration()
-			fnName := "default"
-			selNode := stmt
-			if fd.Name() != nil {
-				fnName = fd.Name().Text()
-				selNode = fd.Name()
-			} else if !schema.HasDefaultModifier(stmt) {
-				continue
-			}
-			detail := lspFormatDeclOrCheckerType(hir, check, stmt, check.GetTypeAtLocation(stmt))
-			out = append(out, DocumentSymbol{
-				Name:           fnName,
-				Detail:         detail,
-				Kind:           12, // Function
-				Range:          lspRangeFromNode(sf, stmt),
-				SelectionRange: lspRangeFromNode(sf, selNode),
-			})
-		case ast.KindExportAssignment:
-			out = append(out, DocumentSymbol{
-				Name:           "default",
-				Detail:         "export default",
-				Kind:           13, // Variable
-				Range:          lspRangeFromNode(sf, stmt),
-				SelectionRange: lspRangeFromNode(sf, stmt),
-			})
-		case ast.KindEnumDeclaration:
-			ed := stmt.AsEnumDeclaration()
-			if ed.Name() != nil {
+			case ast.KindExportAssignment:
 				out = append(out, DocumentSymbol{
-					Name:           ed.Name().Text(),
-					Detail:         "enum",
-					Kind:           10, // Enum
+					Name:           "default",
+					Detail:         "export default",
+					Kind:           13, // Variable
 					Range:          lspRangeFromNode(sf, stmt),
-					SelectionRange: lspRangeFromNode(sf, ed.Name()),
+					SelectionRange: lspRangeFromNode(sf, stmt),
 				})
-			}
-		case ast.KindVariableStatement:
-			vs := stmt.AsVariableStatement()
-			if vs.DeclarationList != nil {
-				for _, d := range vs.DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
-					vd := d.AsVariableDeclaration()
-					if vd.Name() != nil && vd.Name().Kind == ast.KindIdentifier {
-						out = append(out, DocumentSymbol{
-							Name:           vd.Name().Text(),
-							Kind:           13, // Variable
-							Range:          lspRangeFromNode(sf, d),
-							SelectionRange: lspRangeFromNode(sf, vd.Name()),
-						})
+			case ast.KindEnumDeclaration:
+				ed := stmt.AsEnumDeclaration()
+				if ed.Name() != nil {
+					out = append(out, DocumentSymbol{
+						Name:           ed.Name().Text(),
+						Detail:         "enum",
+						Kind:           10, // Enum
+						Range:          lspRangeFromNode(sf, stmt),
+						SelectionRange: lspRangeFromNode(sf, ed.Name()),
+					})
+				}
+			case ast.KindVariableStatement:
+				vs := stmt.AsVariableStatement()
+				if vs.DeclarationList != nil {
+					for _, d := range vs.DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+						vd := d.AsVariableDeclaration()
+						if vd.Name() != nil && vd.Name().Kind == ast.KindIdentifier {
+							out = append(out, DocumentSymbol{
+								Name:           vd.Name().Text(),
+								Kind:           13, // Variable
+								Range:          lspRangeFromNode(sf, d),
+								SelectionRange: lspRangeFromNode(sf, vd.Name()),
+							})
+						}
 					}
 				}
-			}
 			}
 		}
 		return out

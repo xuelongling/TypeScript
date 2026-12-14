@@ -479,9 +479,11 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *schema.Program {
 		}
 	}
 
-	// 2c. Enforce S2 static effect guards (@no_alloc, @no_gc, @no_host_io) and S5 @must_use return-value checks.
+	// 2c. Enforce S2 static effect guards (@no_alloc, @no_gc, @no_host_io), S5 @must_use return-value checks,
+	// and Phase 2 S4 @interpreted tier contracts (TSFG-ERR-CONFLICTING-TIER, TSFG-WARN-HOT-TIER-CROSSING).
 	c.enforceEffectGuardMarkers(directGuardHits)
 	c.checkMustUseIgnored()
+	c.checkInterpretedTierContracts(fieldIdx)
 
 	// 3. Topological module initialization order (dependencies before importers)
 	var initOrder []string

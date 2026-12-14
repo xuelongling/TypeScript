@@ -571,7 +571,7 @@ func verifyAndDecode(t *testing.T, data []byte) (schema.Response, uint64) {
 			Span:              getSpan(u32(binhir.SectFunctions, i, binhir.FunctionRecBytes, 112)),
 		})
 	}
-	return schema.Response{Status: "ok", Program: prog}, flags
+	return schema.Response{Status: "ok", Program: prog, Diagnostics: diags}, flags
 }
 
 func normalizeEmptySlices(p *schema.Program) {
@@ -922,5 +922,116 @@ export function main(x: i32): i32 {
 		if gotCalls[name] != target {
 			t.Fatalf("extern call %q: got target %q, want %q (all=%+v)", name, gotCalls[name], target, gotCalls)
 		}
+	}
+}
+
+func TestBinHirInterpretedMarkersAndWarningRoundTrip(t *testing.T) {
+	if binhir.FunctionRecBytes != 116 {
+		t.Fatalf("FunctionRecBytes must stay 116 for TSFGHIR2 wire compatibility, got %d", binhir.FunctionRecBytes)
+	}
+
+	// 1. Round-trip bare @interpreted, call-form @interpreted({ allowInHotLoop: true }),
+	//    static & instance methods, and warning diagnostic (TSFG-WARN-HOT-TIER-CROSSING) with status="ok".
+	src := `
+@component
+class Pos { x: f32 = 0.0 as f32; }
+
+@interpreted
+export function vmBare(x: f32): f32 { return x + (1.0 as f32); }
+
+@interpreted({ reason: "hotfix", allowInHotLoop: true })
+export function vmAllowHot(x: f32): f32 { return x * (2.0 as f32); }
+
+class Rules {
+  @interpreted({ reason: "dialogue" })
+  static step(x: i32): i32 { return x + (1 as i32); }
+  @interpreted({ allowInHotLoop: true })
+  run(x: i32): i32 { return x + (2 as i32); }
+}
+
+@system
+export function hotSys(q: Query<[Write<Pos>]>, dt: f32): void {
+  for (const [p] of q) {
+    p.x = p.x + vmBare(dt) + vmAllowHot(dt);
+  }
+}
+
+export function touch(r: Rules): i32 {
+  return Rules.step(1 as i32) + r.run(2 as i32);
+}
+`
+	resp := hir.CompileV1(t.Context(), schema.Request{
+		RootFile: "/src/main.ts",
+		Files:    []schema.InputFile{{Path: "/src/main.ts", Content: src}},
+	})
+	if resp.Status != "ok" || resp.Program == nil {
+		t.Fatalf("expected status=ok with warning, got status=%s diags=%+v", resp.Status, resp.Diagnostics)
+	}
+	if len(resp.Diagnostics) != 1 || resp.Diagnostics[0].Code != "TSFG-WARN-HOT-TIER-CROSSING" || resp.Diagnostics[0].Severity != "warning" {
+		t.Fatalf("expected single TSFG-WARN-HOT-TIER-CROSSING warning, got %+v", resp.Diagnostics)
+	}
+
+	bin, err := binhir.EncodeResponse(resp)
+	if err != nil {
+		t.Fatalf("EncodeResponse failed: %v", err)
+	}
+	decoded, flags := verifyAndDecode(t, bin)
+	if flags&binhir.FlagHasErrorDiags != 0 {
+		t.Fatalf("warning-only response must not set FlagHasErrorDiags (flags=%#x)", flags)
+	}
+	if decoded.Status != "ok" || decoded.Program == nil {
+		t.Fatalf("expected decoded ok program, got %+v", decoded)
+	}
+	if !reflect.DeepEqual(resp.Diagnostics, decoded.Diagnostics) {
+		t.Fatalf("warning diagnostics round-trip mismatch:\nwant=%+v\ngot =%+v", resp.Diagnostics, decoded.Diagnostics)
+	}
+	normalizeEmptySlices(resp.Program)
+	normalizeEmptySlices(decoded.Program)
+	if !reflect.DeepEqual(resp.Program, decoded.Program) {
+		t.Fatalf("program round-trip mismatch:\nwant=%+v\ngot =%+v", resp.Program, decoded.Program)
+	}
+
+	markersByName := map[string][]string{}
+	for _, fn := range decoded.Program.Functions {
+		markersByName[fn.Name] = fn.Markers
+	}
+	wantMarkers := map[string][]string{
+		"vmBare":     {"interpreted"},
+		"vmAllowHot": {"interpreted", "interpreted:allow_hot_loop"},
+		"Rules#step": {"interpreted"},
+		"Rules#run":  {"interpreted", "interpreted:allow_hot_loop"},
+	}
+	for name, want := range wantMarkers {
+		if !reflect.DeepEqual(markersByName[name], want) {
+			t.Errorf("decoded %q markers = %v, want %v", name, markersByName[name], want)
+		}
+	}
+
+	// 2. Round-trip TSFG-ERR-CONFLICTING-TIER error response (FlagHasErrorDiags == 1).
+	errResp := hir.CompileV1(t.Context(), schema.Request{
+		RootFile: "/src/bad.ts",
+		Files: []schema.InputFile{{
+			Path: "/src/bad.ts",
+			Content: `@gpu_kernel
+@interpreted
+export function conflict(out: StorageBuffer<f32>): void {
+  const i = gpuGlobalInvocationIdX();
+  out[i] = 1.0 as f32;
+}`,
+		}},
+	})
+	if errResp.Status != "error" {
+		t.Fatalf("expected error status for @gpu_kernel + @interpreted, got %+v", errResp)
+	}
+	errBin, err := binhir.EncodeResponse(errResp)
+	if err != nil {
+		t.Fatalf("EncodeResponse(error) failed: %v", err)
+	}
+	decErr, errFlags := verifyAndDecode(t, errBin)
+	if errFlags&binhir.FlagHasErrorDiags == 0 || decErr.Status != "error" {
+		t.Fatalf("expected FlagHasErrorDiags set on conflicting-tier error, flags=%#x resp=%+v", errFlags, decErr)
+	}
+	if len(decErr.Diagnostics) == 0 || decErr.Diagnostics[0].Code != "TSFG-ERR-CONFLICTING-TIER" {
+		t.Fatalf("expected TSFG-ERR-CONFLICTING-TIER after binary round-trip, got %+v", decErr.Diagnostics)
 	}
 }

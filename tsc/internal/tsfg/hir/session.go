@@ -1068,10 +1068,14 @@ func compileTsfgHirWithProgram(ctx context.Context, prog *compiler.Program, file
 	hirProg := c.finalizeProgram(rootPath)
 	if c.hasDiags() {
 		c.sortDiags()
-		if continueForLsp {
-			return schema.Response{Status: "error", Program: hirProg, Diagnostics: c.diags}
+		if c.hasErrorDiags() {
+			if continueForLsp {
+				return schema.Response{Status: "error", Program: hirProg, Diagnostics: c.diags}
+			}
+			return schema.Response{Status: "error", Diagnostics: c.diags}
 		}
-		return schema.Response{Status: "error", Diagnostics: c.diags}
+		hirProg.Diagnostics = c.diags
+		return schema.Response{Status: "ok", Program: hirProg, Diagnostics: c.diags}
 	}
 	return schema.Response{Status: "ok", Program: hirProg}
 }

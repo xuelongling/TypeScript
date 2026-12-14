@@ -2211,7 +2211,7 @@ func (c *Checker) isOwnedSystemDecorator(node, decorator *ast.Node) bool {
 	expr := decorator.AsDecorator().Expression
 	if expr.Kind == ast.KindCallExpression {
 		callee := expr.AsCallExpression().Expression
-		if callee == nil || callee.Kind != ast.KindIdentifier || callee.Text() != "gpu_kernel" {
+		if callee == nil || callee.Kind != ast.KindIdentifier || (callee.Text() != "gpu_kernel" && callee.Text() != "interpreted") {
 			return false
 		}
 		expr = callee

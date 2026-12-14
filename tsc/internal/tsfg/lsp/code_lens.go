@@ -97,6 +97,7 @@ func (w *Workspace) CollectCodeLenses(ctx context.Context, uri string) []CodeLen
 		effectsSummary := extractEffectsFromHover(hoverText)
 		isGpuKernel := strings.Contains(hoverText, "@gpu_kernel")
 		isEcsSystem := strings.Contains(hoverText, "@system")
+		isInterpreted := strings.Contains(hoverText, "@interpreted")
 
 		codeSet := map[string]bool{}
 		var hrCodes []string
@@ -119,6 +120,10 @@ func (w *Workspace) CollectCodeLenses(ctx context.Context, uri string) []CodeLen
 			hrStatus = fmt.Sprintf("hot-reload: incompatible (%s)", strings.Join(hrCodes, ", "))
 		} else if isGpuKernel {
 			hrStatus = "hot-reload: gpu-pipeline"
+		} else if isInterpreted && isEcsSystem {
+			hrStatus = "hot-reload: compatible (vm-interpreted, ecs-system)"
+		} else if isInterpreted {
+			hrStatus = "hot-reload: compatible (vm-interpreted)"
 		} else if isEcsSystem {
 			hrStatus = "hot-reload: compatible (ecs-system)"
 		}

@@ -1297,9 +1297,9 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 			}
 			fnID := fmt.Sprintf("%s:%s:%s#%s", prefix, sf.FileName(), td.Name, mname)
 			var markers []string
-			if kind == "static_method" {
+			if kind == "static_method" || kind == "method" {
 				mDecs, _ := extractOwnedDecorators(c.check, member)
-				markers = extractFunctionMarkers(mDecs)
+				markers = extractFunctionMarkersForNode(c.check, member, mDecs)
 			}
 			hf := &schema.Function{
 				ID:         fnID,

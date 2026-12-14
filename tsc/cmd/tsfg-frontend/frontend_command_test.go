@@ -7,9 +7,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -254,5 +256,114 @@ func TestFrontendCommandDispatchesNativeLsp(t *testing.T) {
 	var initReply map[string]any
 	if err := json.Unmarshal(raw, &initReply); err != nil || initReply["result"] == nil {
 		t.Fatalf("unexpected native --lsp initialize reply: %s err=%v", string(raw), err)
+	}
+}
+
+func TestFrontendCommandInterpretedTierAndPrelude(t *testing.T) {
+	t.Parallel()
+
+	// 1. --tsfg-prelude-v1 exposes @interpreted overloads
+	var preludeOut bytes.Buffer
+	if err := runFrontendCommand(t.Context(), []string{"--tsfg-prelude-v1"}, &frontendCommandUnusedIO{}, &preludeOut); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(preludeOut.String(), "declare function interpreted(options?: { readonly reason?: string; readonly allowInHotLoop?: boolean })") {
+		t.Fatalf("--tsfg-prelude-v1 missing @interpreted declaration")
+	}
+
+	// 2. --tsfg-hir-v1 returns status="ok", Program with Markers, and warning TSFG-WARN-HOT-TIER-CROSSING
+	warnReq := tsfgHirRequest{
+		RootFile: "/src/main.ts",
+		Files: []inputFile{{
+			Path: "/src/main.ts",
+			Content: `
+@component class Pos { x: f32 = 0.0 as f32; }
+@interpreted export function slow(v: f32): f32 { return v + (1.0 as f32); }
+@interpreted({ reason: "approved", allowInHotLoop: true })
+export function okHot(v: f32): f32 { return v * (2.0 as f32); }
+@system export function tick(q: Query<[Write<Pos>]>, dt: f32): void {
+  for (const [p] of q) { p.x = p.x + slow(dt) + okHot(dt); }
+}
+`,
+		}},
+	}
+	var hirIn, hirOut bytes.Buffer
+	if err := json.NewLegacyEncoder(&hirIn).Encode(warnReq); err != nil {
+		t.Fatal(err)
+	}
+	if err := runFrontendCommand(t.Context(), []string{"--tsfg-hir-v1"}, &hirIn, &hirOut); err != nil {
+		t.Fatal(err)
+	}
+	var hirResp tsfgHirResponse
+	if err := json.Unmarshal(hirOut.Bytes(), &hirResp); err != nil {
+		t.Fatalf("decode --tsfg-hir-v1 output: %v", err)
+	}
+	if hirResp.Status != "ok" || hirResp.Program == nil {
+		t.Fatalf("expected status=ok with Program for warning-only crossing, got status=%s diags=%+v", hirResp.Status, hirResp.Diagnostics)
+	}
+	if len(hirResp.Diagnostics) != 1 || hirResp.Diagnostics[0].Code != "TSFG-WARN-HOT-TIER-CROSSING" || hirResp.Diagnostics[0].Severity != "warning" {
+		t.Fatalf("expected single TSFG-WARN-HOT-TIER-CROSSING warning, got %+v", hirResp.Diagnostics)
+	}
+	markers := map[string][]string{}
+	for _, fn := range hirResp.Program.Functions {
+		markers[fn.Name] = fn.Markers
+	}
+	if !slices.Equal(markers["slow"], []string{"interpreted"}) {
+		t.Errorf("slow markers = %v, want [interpreted]", markers["slow"])
+	}
+	if !slices.Equal(markers["okHot"], []string{"interpreted", "interpreted:allow_hot_loop"}) {
+		t.Errorf("okHot markers = %v, want [interpreted interpreted:allow_hot_loop]", markers["okHot"])
+	}
+
+	// 3. --tsfg-hir-bin-v2 emits valid TSFGHIR2 with FlagHasErrorDiags == 0 for warning-only response
+	var binIn, binOut bytes.Buffer
+	if err := json.NewLegacyEncoder(&binIn).Encode(warnReq); err != nil {
+		t.Fatal(err)
+	}
+	if err := runFrontendCommand(t.Context(), []string{"--tsfg-hir-bin-v2"}, &binIn, &binOut); err != nil {
+		t.Fatal(err)
+	}
+	rawBin := binOut.Bytes()
+	if len(rawBin) < binhir.HeaderBytes || string(rawBin[:8]) != binhir.Magic {
+		t.Fatalf("invalid TSFGHIR2 header")
+	}
+	hdrFlags := binary.LittleEndian.Uint64(rawBin[56:64])
+	if hdrFlags&binhir.FlagHasErrorDiags != 0 {
+		t.Fatalf("warning-only TSFGHIR2 must keep FlagHasErrorDiags=0, got %#x", hdrFlags)
+	}
+
+	// 4. --tsfg-hir-v1 returns status="error" with TSFG-ERR-CONFLICTING-TIER on @gpu_kernel + @interpreted
+	errReq := tsfgHirRequest{
+		RootFile: "/src/bad.ts",
+		Files: []inputFile{{
+			Path: "/src/bad.ts",
+			Content: `@gpu_kernel
+@interpreted
+export function bad(out: StorageBuffer<f32>): void {
+  const i = gpuGlobalInvocationIdX();
+  out[i] = 1.0 as f32;
+}`,
+		}},
+	}
+	var errIn, errOut bytes.Buffer
+	if err := json.NewLegacyEncoder(&errIn).Encode(errReq); err != nil {
+		t.Fatal(err)
+	}
+	if err := runFrontendCommand(t.Context(), []string{"--tsfg-hir-v1"}, &errIn, &errOut); err != nil {
+		t.Fatal(err)
+	}
+	var errResp tsfgHirResponse
+	if err := json.Unmarshal(errOut.Bytes(), &errResp); err != nil {
+		t.Fatalf("decode error output: %v", err)
+	}
+	foundConflict := false
+	for _, d := range errResp.Diagnostics {
+		if d.Code == "TSFG-ERR-CONFLICTING-TIER" && d.Severity == "error" {
+			foundConflict = true
+			break
+		}
+	}
+	if errResp.Status != "error" || !foundConflict {
+		t.Fatalf("expected error with TSFG-ERR-CONFLICTING-TIER, got status=%s diags=%+v", errResp.Status, errResp.Diagnostics)
 	}
 }
