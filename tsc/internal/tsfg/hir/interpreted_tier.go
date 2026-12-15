@@ -179,12 +179,20 @@ func (c *hirCompiler) collectTierCallSites(
 		return nil
 	}
 	var sites []tierCallSite
-	var collectSubtree func(id string, out *[]*schema.TypeDecl)
-	collectSubtree = func(id string, out *[]*schema.TypeDecl) {
-		for _, ch := range childrenByBase[id] {
-			*out = append(*out, ch)
-			collectSubtree(ch.ID, out)
+	collectSubtree := func(baseID string, out *[]*schema.TypeDecl) {
+		visited := map[string]bool{baseID: true}
+		var walk func(id string)
+		walk = func(id string) {
+			for _, ch := range childrenByBase[id] {
+				if visited[ch.ID] {
+					continue
+				}
+				visited[ch.ID] = true
+				*out = append(*out, ch)
+				walk(ch.ID)
+			}
 		}
+		walk(baseID)
 	}
 	expandMemberTargets := func(ownerType, memberName string, mkinds []string, add func(string)) {
 		if ownerType == "" || memberName == "" {
@@ -205,7 +213,7 @@ func (c *hirCompiler) collectTierCallSites(
 						}
 					}
 				}
-			} else if td.Kind == "class" {
+			} else if td.Kind == "class" || td.Kind == "value" || td.Kind == "component" {
 				for _, mkind := range mkinds {
 					if ms := c.findMethod(td, memberName, mkind); ms != nil && ms.FunctionID != "" {
 						add(ms.FunctionID)
@@ -516,7 +524,7 @@ func (c *hirCompiler) checkInterpretedTierContracts(fieldIdx *tsfgFieldClosureIn
 								Span: sp,
 							})
 						}
-						break
+						continue
 					}
 					// Already entered VM tier; do not traverse further VM->VM edges as AOT->VM crossings.
 					continue

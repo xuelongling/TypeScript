@@ -2,9 +2,12 @@
 package hir
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/microsoft/typescript-go/internal/tsfg/schema"
 )
 
 func TestInterpretedDecoratorFormsAndMarkers(t *testing.T) {
@@ -529,4 +532,251 @@ func TestHotTierCrossingWarningsNegative(t *testing.T) {
 	if resp.Status != "ok" || len(resp.Diagnostics) > 0 {
 		t.Fatalf("expected zero diagnostics for negative cases, got status=%s diags=%+v", resp.Status, resp.Diagnostics)
 	}
+}
+
+func TestHotTierCrossingHardeningFixes(t *testing.T) {
+	t.Run("multiple_interpreted_callees_via_shared_aot_helper_and_polymorphic_dispatch", func(t *testing.T) {
+		src := strings.Join([]string{
+			`@interpreted`,
+			`function vmFirst(x: i32): i32 { return x + (1 as i32); }`,
+			`@interpreted`,
+			`function vmSecond(x: i32): i32 { return x + (2 as i32); }`,
+			`function sharedHelper(x: i32): i32 {`,
+			`  return vmFirst(x) + vmSecond(x);`,
+			`}`,
+			`interface TierRule { run(x: i32): i32; }`,
+			`class RuleAlpha implements TierRule {`,
+			`  @interpreted`,
+			`  run(x: i32): i32 { return x + (10 as i32); }`,
+			`}`,
+			`class RuleBeta implements TierRule {`,
+			`  @interpreted`,
+			`  run(x: i32): i32 { return x + (20 as i32); }`,
+			`}`,
+			`function dispatchRule(r: TierRule, x: i32): i32 {`,
+			`  return r.run(x);`,
+			`}`,
+			`@no_gc`,
+			`export function hotSharedHelper(n: i32): i32 {`,
+			`  let acc: i32 = 0 as i32;`,
+			`  for (let i: i32 = 0 as i32; i < n; i = i + (1 as i32)) {`,
+			`    acc = acc + sharedHelper(i);`,
+			`  }`,
+			`  return acc;`,
+			`}`,
+			`@no_gc`,
+			`export function hotPolyHelper(r: TierRule, n: i32): i32 {`,
+			`  let acc: i32 = 0 as i32;`,
+			`  for (let i: i32 = 0 as i32; i < n; i = i + (1 as i32)) {`,
+			`    acc = acc + dispatchRule(r, i);`,
+			`  }`,
+			`  return acc;`,
+			`}`,
+			`export function keepRules(): TierRule {`,
+			`  const a = new RuleAlpha();`,
+			`  const b = new RuleBeta();`,
+			`  if (a.run(0 as i32) > b.run(0 as i32)) { return a; }`,
+			`  return b;`,
+			`}`,
+		}, "\n")
+
+		resp := compileTestFiles(t, "/src/multi.ts", map[string]string{"/src/multi.ts": src})
+		if resp.Status != "ok" || resp.Program == nil {
+			t.Fatalf("expected status=ok with warnings, got status=%s diags=%+v", resp.Status, resp.Diagnostics)
+		}
+		var msgs []string
+		for _, d := range resp.Diagnostics {
+			if d.Code != "TSFG-WARN-HOT-TIER-CROSSING" || d.Severity != "warning" {
+				t.Fatalf("unexpected diagnostic: %+v", d)
+			}
+			msgs = append(msgs, d.Message)
+		}
+		if len(msgs) != 4 {
+			t.Fatalf("expected 4 TSFG-WARN-HOT-TIER-CROSSING warnings, got %d:\n%s", len(msgs), strings.Join(msgs, "\n"))
+		}
+		joined := strings.Join(msgs, "\n")
+		for _, want := range []string{
+			"hotSharedHelper -> sharedHelper -> vmFirst",
+			"hotSharedHelper -> sharedHelper -> vmSecond",
+			"hotPolyHelper -> dispatchRule -> RuleAlpha#run",
+			"hotPolyHelper -> dispatchRule -> RuleBeta#run",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("missing expected warning chain %q in:\n%s", want, joined)
+			}
+		}
+	})
+
+	t.Run("cyclic_class_inheritance_in_lsp_continue_mode", func(t *testing.T) {
+		src := strings.Join([]string{
+			`class CycA extends CycB {`,
+			`  @interpreted`,
+			`  step(x: i32): i32 { return x + (1 as i32); }`,
+			`}`,
+			`class CycB extends CycA {`,
+			`  @interpreted`,
+			`  step(x: i32): i32 { return x + (2 as i32); }`,
+			`}`,
+			`@no_gc`,
+			`export function hotCyclic(a: CycA, n: i32): i32 {`,
+			`  let acc: i32 = 0 as i32;`,
+			`  for (let i: i32 = 0 as i32; i < n; i = i + (1 as i32)) {`,
+			`    acc = acc + a.step(i);`,
+			`  }`,
+			`  return acc;`,
+			`}`,
+		}, "\n")
+
+		req := schema.Request{
+			RootFile: "/src/cycle.ts",
+			Files:    []schema.InputFile{{Path: "/src/cycle.ts", Content: src}},
+		}
+		prog, fileMap, initDiags := BuildProgram(req)
+		if len(initDiags) > 0 || prog == nil {
+			t.Fatalf("BuildProgram failed unexpectedly: prog=%v diags=%+v", prog, initDiags)
+		}
+		resp := CompileWithProgram(context.Background(), prog, fileMap, req, true)
+		if resp.Program == nil {
+			t.Fatalf("expected non-nil Program in continueForLsp mode, got diags=%+v", resp.Diagnostics)
+		}
+		if !hasDiagCode(resp.Diagnostics, "TSFG-WARN-HOT-TIER-CROSSING") {
+			t.Errorf("expected TSFG-WARN-HOT-TIER-CROSSING warning in continueForLsp mode, got diags=%+v", resp.Diagnostics)
+		}
+	})
+
+	t.Run("cyclic_base_class_graph_collect_subtree_guard", func(t *testing.T) {
+		typeA := &schema.TypeDecl{
+			ID:        "type:/src/cyc.ts:CycA",
+			Name:      "CycA",
+			Kind:      "class",
+			BaseClass: "type:/src/cyc.ts:CycB",
+		}
+		typeB := &schema.TypeDecl{
+			ID:        "type:/src/cyc.ts:CycB",
+			Name:      "CycB",
+			Kind:      "class",
+			BaseClass: "type:/src/cyc.ts:CycA",
+			Methods: []schema.MethodSlot{{
+				Name:       "step",
+				Kind:       "method",
+				FunctionID: "method:/src/cyc.ts:CycB#step",
+			}},
+		}
+		fnStep := &schema.Function{
+			ID:         "method:/src/cyc.ts:CycB#step",
+			Name:       "CycB#step",
+			Kind:       "method",
+			ModulePath: "/src/cyc.ts",
+			Markers:    []string{MarkerInterpreted},
+		}
+		fnHot := &schema.Function{
+			ID:         "fn:/src/cyc.ts:hotRoot",
+			Name:       "hotRoot",
+			Kind:       "function",
+			ModulePath: "/src/cyc.ts",
+			Markers:    []string{"no_gc"},
+			Span:       schema.Span{File: "/src/cyc.ts", Start: 0, End: 10},
+			Body: []schema.Stmt{{
+				Kind: "for",
+				Body: []schema.Stmt{{
+					Kind: "expr",
+					Expr: &schema.Expr{
+						Kind:      "method_call",
+						OwnerType: typeA.ID,
+						Name:      "step",
+						Span:      schema.Span{File: "/src/cyc.ts", Start: 20, End: 30},
+					},
+				}},
+			}},
+		}
+		c := &hirCompiler{
+			rootPath: "/src/cyc.ts",
+			types:    []*schema.TypeDecl{typeA, typeB},
+			typeByID: map[string]*schema.TypeDecl{
+				typeA.ID: typeA,
+				typeB.ID: typeB,
+			},
+			functions: []*schema.Function{fnStep, fnHot},
+			fnByID: map[string]*schema.Function{
+				fnStep.ID: fnStep,
+				fnHot.ID:  fnHot,
+			},
+		}
+		c.checkInterpretedTierContracts(nil)
+		c.sortDiags()
+
+		d, ok := findDiagByCode(c.diags, "TSFG-WARN-HOT-TIER-CROSSING")
+		if !ok {
+			t.Fatalf("expected TSFG-WARN-HOT-TIER-CROSSING on cyclic class graph, got diags=%+v", c.diags)
+		}
+		if !strings.Contains(d.Message, "hotRoot -> CycB#step") {
+			t.Errorf("expected warning chain hotRoot -> CycB#step, got %q", d.Message)
+		}
+	})
+
+	t.Run("value_class_union_interpreted_method_warning", func(t *testing.T) {
+		src := strings.Join([]string{
+			`@value`,
+			`class FastVal {`,
+			`  x: i32;`,
+			`  constructor(x: i32) { this.x = x; }`,
+			`  eval(v: i32): i32 { return this.x + v; }`,
+			`}`,
+			`@value`,
+			`class SlowVal {`,
+			`  x: i32;`,
+			`  constructor(x: i32) { this.x = x; }`,
+			`  @interpreted`,
+			`  eval(v: i32): i32 { return this.x + v; }`,
+			`}`,
+			`@value`,
+			`class SlowValTwo {`,
+			`  x: i32;`,
+			`  constructor(x: i32) { this.x = x; }`,
+			`  @interpreted`,
+			`  eval(v: i32): i32 { return this.x + v + (1 as i32); }`,
+			`}`,
+			`@no_gc`,
+			`export function hotValueUnion(v: FastVal | SlowVal, n: i32): i32 {`,
+			`  let acc: i32 = 0 as i32;`,
+			`  for (let i: i32 = 0 as i32; i < n; i = i + (1 as i32)) {`,
+			`    acc = acc + v.eval(i);`,
+			`  }`,
+			`  return acc;`,
+			`}`,
+			`@no_gc`,
+			`export function hotValueDualUnion(v: SlowVal | SlowValTwo, n: i32): i32 {`,
+			`  let acc: i32 = 0 as i32;`,
+			`  for (let i: i32 = 0 as i32; i < n; i = i + (1 as i32)) {`,
+			`    acc = acc + v.eval(i);`,
+			`  }`,
+			`  return acc;`,
+			`}`,
+		}, "\n")
+
+		resp := compileTestFiles(t, "/src/val_union.ts", map[string]string{"/src/val_union.ts": src})
+		if resp.Status != "ok" || resp.Program == nil {
+			t.Fatalf("expected status=ok with warnings, got status=%s diags=%+v", resp.Status, resp.Diagnostics)
+		}
+		var msgs []string
+		for _, d := range resp.Diagnostics {
+			if d.Code != "TSFG-WARN-HOT-TIER-CROSSING" || d.Severity != "warning" {
+				t.Fatalf("unexpected diagnostic: %+v", d)
+			}
+			msgs = append(msgs, d.Message)
+		}
+		if len(msgs) != 3 {
+			t.Fatalf("expected 3 TSFG-WARN-HOT-TIER-CROSSING warnings, got %d:\n%s", len(msgs), strings.Join(msgs, "\n"))
+		}
+		joined := strings.Join(msgs, "\n")
+		for _, want := range []string{
+			"hotValueUnion -> SlowVal#eval",
+			"hotValueDualUnion -> SlowVal#eval",
+			"hotValueDualUnion -> SlowValTwo#eval",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("missing expected warning chain %q in:\n%s", want, joined)
+			}
+		}
+	})
 }
