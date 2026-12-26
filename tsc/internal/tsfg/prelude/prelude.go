@@ -679,17 +679,17 @@ declare var BinaryCodec: BinaryCodec;
 interface Uint8ArrayView {
   [n: number]: u8;
   readonly length: u32;
-  readonly __tsfgTypedArrayView: "u8";
+  readonly __tsfgTypedArrayView?: "u8";
 }
 interface Int32ArrayView {
   [n: number]: i32;
   readonly length: u32;
-  readonly __tsfgTypedArrayView: "i32";
+  readonly __tsfgTypedArrayView?: "i32";
 }
 interface Float32ArrayView {
   [n: number]: f32;
   readonly length: u32;
-  readonly __tsfgTypedArrayView: "f32";
+  readonly __tsfgTypedArrayView?: "f32";
 }
 
 // P1-A: Deterministic transcendentals, fixed-point scalars/vectors & value-plane PRNGs
