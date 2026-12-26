@@ -2211,13 +2211,33 @@ func (c *Checker) isOwnedSystemDecorator(node, decorator *ast.Node) bool {
 	expr := decorator.AsDecorator().Expression
 	if expr.Kind == ast.KindCallExpression {
 		callee := expr.AsCallExpression().Expression
-		if callee == nil || callee.Kind != ast.KindIdentifier || (callee.Text() != "gpu_kernel" && callee.Text() != "interpreted") {
+		if callee == nil || callee.Kind != ast.KindIdentifier {
+			return false
+		}
+		switch callee.Text() {
+		case "gpu_kernel", "interpreted", "system", "stage", "on_add", "on_remove",
+			"hierarchy_propagate", "test_dual_tier", "max_fuel", "max_alloc_bytes", "property_test":
+		default:
 			return false
 		}
 		expr = callee
 	}
 	if expr.Kind != ast.KindIdentifier && expr.Kind != ast.KindPropertyAccessExpression {
 		return false
+	}
+	// Allow @component on a function declaration only when paired with @coroutine (Form B value-plane coroutine component).
+	if expr.Kind == ast.KindIdentifier && expr.Text() == "component" {
+		hasCoro := false
+		for _, other := range node.Decorators() {
+			oExpr := other.AsDecorator().Expression
+			if oExpr != nil && oExpr.Kind == ast.KindIdentifier && oExpr.Text() == "coroutine" {
+				hasCoro = true
+				break
+			}
+		}
+		if hasCoro {
+			return true
+		}
 	}
 	symbol := c.GetSymbolAtLocation(expr)
 	if symbol == nil {

@@ -14,11 +14,12 @@ import (
 var SingleArgContainers = []string{
 	"Array", "ReadonlyArray", "ReadSpan", "Span", "ReadScratchSpan", "ScratchSpan", "Set", "ReadonlySet",
 	"StorageReadBuffer", "StorageBuffer", "UniformBuffer", "WorkgroupShared", "Handle", "Promise", "PromiseLike",
+	"Lookup", "EventWriter", "EventReader", "Res", "ResMut", "DecodeResult",
 }
 
 // TwoArgContainers lists built-in two-parameter container types.
 var TwoArgContainers = []string{
-	"Map", "ReadonlyMap", "Record",
+	"Map", "ReadonlyMap", "Record", "FixedArray", "Pair", "CoroStep",
 }
 
 // UnwrapOuterParens strips balanced outer parentheses wrapping the entire expression.
@@ -417,12 +418,18 @@ func ExtractPromiseElem(t string) (string, bool) {
 	return ParseGenericArg(t, "PromiseLike")
 }
 
-// ExtractIndexableElem extracts element type from Array, ReadonlyArray, Span, ReadSpan, ScratchSpan, ReadScratchSpan, StorageBuffer, StorageReadBuffer, WorkgroupShared.
+// ExtractIndexableElem extracts element type from Array, ReadonlyArray, Span, ReadSpan, ScratchSpan, ReadScratchSpan, StorageBuffer, StorageReadBuffer, WorkgroupShared, FixedArray, or TypedArrayView.
 func ExtractIndexableElem(t string) (string, bool) {
 	for _, wrap := range []string{"Array", "ReadonlyArray", "Span", "ReadSpan", "ScratchSpan", "ReadScratchSpan", "StorageBuffer", "StorageReadBuffer", "WorkgroupShared"} {
 		if el, ok := ParseGenericArg(t, wrap); ok {
 			return el, true
 		}
+	}
+	if el, _, ok := ParseTwoGenericArgs(t, "FixedArray"); ok {
+		return el, true
+	}
+	if el, ok := prelude.TypedArrayViewElem(t); ok {
+		return el, true
 	}
 	return "", false
 }

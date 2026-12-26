@@ -395,6 +395,8 @@ func (c *hirCompiler) lowerExpr(node *ast.Node, expectedType string, scope *hirS
 			return t
 		}
 		return &schema.Expr{Kind: "await", Type: unwrapPromise(inner.Type, 0), Left: inner, Span: sp}
+	case ast.KindYieldExpression:
+		return c.lowerYieldExpr(node, expectedType, scope, sp)
 	case ast.KindIdentifier:
 		res := c.lowerIdentifier(node, scope, sp)
 		return c.maybeCoerceExplicitNumericLitBinding(node, res, expectedType, sp)

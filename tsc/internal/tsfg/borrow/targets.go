@@ -415,6 +415,9 @@ func (c *Checker) resolveCallTargets(e *schema.Expr) ([]string, bool) {
 	}
 	switch e.Kind {
 	case "call", "super_method":
+		if strings.HasPrefix(e.Target, "builtin:") {
+			return nil, false
+		}
 		if e.Target != "" && c.fnByID[e.Target] != nil && !strings.HasPrefix(e.Target, "extern:") {
 			return []string{e.Target}, false
 		}

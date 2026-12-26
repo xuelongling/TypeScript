@@ -39,7 +39,11 @@ func (e *encoder) encodeFunction(fn *schema.Function) error {
 	if fn.NeedsEnv {
 		flags |= FnFlagNeedsEnv
 	}
+	if fn.IsGenerator {
+		flags |= FnFlagGenerator
+	}
 
+	fnID := uint32(len(e.functions))
 	e.functions = append(e.functions, functionRec{
 		idStr:                e.intern(fn.ID),
 		nameStr:              e.intern(fn.Name),
@@ -71,6 +75,43 @@ func (e *encoder) encodeFunction(fn *schema.Function) error {
 		bodyCount:            bodyCount,
 		spanID:               e.encodeSpan(fn.Span),
 	})
+	if fn.FnMeta != nil {
+		m := fn.FnMeta
+		var mFlags uint32
+		if m.IsTest {
+			mFlags |= FnMetaIsTest
+		}
+		if m.TestDualTier {
+			mFlags |= FnMetaTestDualTier
+		}
+		if m.HasMaxFuel {
+			mFlags |= FnMetaHasMaxFuel
+		}
+		if m.HasMaxAllocBytes {
+			mFlags |= FnMetaHasMaxAllocBytes
+		}
+		if m.IsPropertyTest {
+			mFlags |= FnMetaIsPropertyTest
+		}
+		if m.RollbackSafe {
+			mFlags |= FnMetaRollbackSafe
+		}
+		if m.IsCoroutine {
+			mFlags |= FnMetaIsCoroutine
+		}
+		if m.IsValueCoroutine {
+			mFlags |= FnMetaIsValueCoroutine
+		}
+		if mFlags != 0 || m.MaxFuel != 0 || m.MaxAllocBytes != 0 || m.PropertyRuns != 0 {
+			e.fnMetas = append(e.fnMetas, fnMetaRec{
+				fnID:          fnID,
+				flags:         mFlags,
+				maxFuel:       m.MaxFuel,
+				maxAllocBytes: m.MaxAllocBytes,
+				propertyRuns:  m.PropertyRuns,
+			})
+		}
+	}
 	return nil
 }
 
@@ -310,6 +351,17 @@ func (e *encoder) encodeExpr(ex *schema.Expr, depth int) (uint32, error) {
 	}
 	if ex.Optional {
 		flags |= ExprFlagOptional
+	}
+	if ex.Delegate {
+		flags |= ExprFlagDelegate
+	}
+	if len(ex.TypeArgs) > 0 {
+		taFirst, taCount := e.encodeStrSlice(ex.TypeArgs)
+		e.exprTypeArgs = append(e.exprTypeArgs, exprTypeArgsRec{
+			exprID:        id,
+			typeArgsFirst: taFirst,
+			typeArgsCount: taCount,
+		})
 	}
 
 	e.exprs[id] = exprRec{

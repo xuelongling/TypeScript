@@ -482,7 +482,7 @@ export function narrowedAdd(x: i8 | undefined): i8 {
 			{"array_map_var_cb_mismatch", `export function f(xs: i8[]): f32[] { const cb = (x: f32): f32 => x; return xs.map(cb); }`, "r01-d-scalar-type"},
 			{"nested_wrapped_union_mismatch", `export function f(a: Array<Array<i32> | string>): Array<Array<f32> | string> { return a; }`, "r01-d-scalar-type"},
 			{"mono_class_implements_mismatch", `interface GenI { get(): f32; } class BadBox<T extends number> implements GenI { constructor(public v: T) {} get(): T { return this.v; } } export function f(): i8 { return new BadBox<i8>(1 as i8).get(); }`, "r01-d-scalar-type"},
-			{"generator_fn_rejected", `export function* gen() {}`, "r01-unsupported-generator"},
+			{"async_generator_fn_rejected", `export async function* gen() {}`, "r01-unsupported-async"},
 			{"abi_call_decorator_rejected", `@abi({ x: 1 }) export function f(): i32 { return 1; }`, "TS1206"},
 			{"value_call_decorator_rejected", `@value({ x: 1 }) export class Bad { x: i32 = 1; }`, "TS1238"},
 			{"multi_interface_extends_conflict", `interface I1 { m(x: i8): void; } interface I2 { m(x: f32): void; } interface Sub extends I1, I2 {} export class C implements Sub { m(x: i8): void {} }`, "TS2320"},

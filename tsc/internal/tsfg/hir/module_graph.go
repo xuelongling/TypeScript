@@ -635,20 +635,23 @@ func (c *hirCompiler) indexStatements(sf *ast.SourceFile, stmts []*ast.Node, nsP
 			}
 			fnID := fmt.Sprintf("fn:%s:%s", sf.FileName(), name)
 			kind := "function"
-			if hasDecorator(decs, "system") {
+			if isEcsSystemDecoratorSet(decs) {
 				kind = "ecs_system"
 			} else if hasDecorator(decs, "gpu_kernel") {
 				kind = "gpu_kernel"
 			}
+			isGen := fd.AsteriskToken != nil
 			hf := &schema.Function{
-				ID:         fnID,
-				Name:       name,
-				Kind:       kind,
-				ModulePath: sf.FileName(),
-				Exported:   hasExportModifier(stmt) && nsPrefix == "" && !isPackageDepModulePath(sf.FileName()),
-				IsAbi:      hasDecorator(decs, "abi"),
-				Markers:    extractFunctionMarkersForNode(c.check, stmt, decs),
-				Span:       schema.NodeSpan(sf, stmt),
+				ID:          fnID,
+				Name:        name,
+				Kind:        kind,
+				ModulePath:  sf.FileName(),
+				Exported:    hasExportModifier(stmt) && nsPrefix == "" && !isPackageDepModulePath(sf.FileName()),
+				IsAbi:       hasDecorator(decs, "abi"),
+				IsGenerator: isGen,
+				Markers:     extractFunctionMarkersForNode(c.check, stmt, decs),
+				FnMeta:      c.extractFunctionMeta(sf, stmt, decs, isGen),
+				Span:        schema.NodeSpan(sf, stmt),
 			}
 			c.fnByID[fnID] = hf
 			c.fnDeclByID[fnID] = stmt

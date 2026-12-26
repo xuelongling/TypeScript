@@ -304,9 +304,9 @@ func validateTsfgProhibitedAST(file *ast.SourceFile) []schema.Diagnostic {
 			}
 		case ast.KindFunctionDeclaration:
 			fd := n.AsFunctionDeclaration()
-			if fd.AsteriskToken != nil {
-				diags = append(diags, schema.MakeDiag("r01-unsupported-generator", "r01-functions", "syntax",
-					"generator functions (`function*`) are not supported in tsfg", file, n, 0))
+			if fd.AsteriskToken != nil && n.ModifierFlags()&ast.ModifierFlagsAsync != 0 {
+				diags = append(diags, schema.MakeDiag("r01-unsupported-async", "r01-functions", "syntax",
+					"async generator functions (`async function*`) are not supported in tsfg; use frame-driven `function*` coroutines", file, n, 0))
 			}
 			if fd.Body == nil {
 				if !schema.IsAmbientNode(n) {
@@ -418,9 +418,9 @@ func validateTsfgProhibitedAST(file *ast.SourceFile) []schema.Diagnostic {
 			}
 		case ast.KindFunctionExpression:
 			fe := n.AsFunctionExpression()
-			if fe.AsteriskToken != nil {
-				diags = append(diags, schema.MakeDiag("r01-unsupported-generator", "r01-functions", "syntax",
-					"generator function expressions (`function*`) are not supported in tsfg", file, n, 0))
+			if fe.AsteriskToken != nil && n.ModifierFlags()&ast.ModifierFlagsAsync != 0 {
+				diags = append(diags, schema.MakeDiag("r01-unsupported-async", "r01-functions", "syntax",
+					"async generator function expressions (`async function*`) are not supported in tsfg; use frame-driven `function*` coroutines", file, n, 0))
 			}
 			if fe.TypeParameters != nil && len(fe.TypeParameters.Nodes) > 0 {
 				diags = append(diags, schema.MakeDiag("r01-unsupported-generic-closure", "r01-generics", "lowering",
@@ -428,9 +428,9 @@ func validateTsfgProhibitedAST(file *ast.SourceFile) []schema.Diagnostic {
 			}
 		case ast.KindMethodDeclaration:
 			md := n.AsMethodDeclaration()
-			if md.AsteriskToken != nil {
-				diags = append(diags, schema.MakeDiag("r01-unsupported-generator", "r01-functions", "syntax",
-					"generator methods (`*method()`) are not supported in tsfg", file, n, 0))
+			if md.AsteriskToken != nil && n.ModifierFlags()&ast.ModifierFlagsAsync != 0 {
+				diags = append(diags, schema.MakeDiag("r01-unsupported-async", "r01-functions", "syntax",
+					"async generator methods (`async *method()`) are not supported in tsfg; use frame-driven `*method()` coroutines", file, n, 0))
 			}
 			if n.Parent != nil && n.Parent.Kind == ast.KindObjectLiteralExpression {
 				if md.TypeParameters != nil && len(md.TypeParameters.Nodes) > 0 {

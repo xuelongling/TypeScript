@@ -2229,7 +2229,10 @@ func (p *Program) TsfgPreludePath() string {
 
 // IsOwnedTsfgFunctionDecorator returns true if decl is one of the admitted
 // compile-time function markers (`system`, `gpu_kernel`, `abi`, `no_alloc`,
-// `no_gc`, `no_host_io`, `must_use`, `interpreted`) declared inside the program's owned prelude file.
+// `no_gc`, `no_host_io`, `must_use`, `interpreted`, `coroutine`, `stage`,
+// `on_add`, `on_remove`, `hierarchy_propagate`, `rollback_safe`, `test`,
+// `test_dual_tier`, `max_fuel`, `max_alloc_bytes`, `property_test`)
+// declared inside the program's owned prelude file.
 func (p *Program) IsOwnedTsfgFunctionDecorator(decl *ast.Node) bool {
 	if p.opts.OwnedSystemDeclarationPath == "" || decl == nil {
 		return false
@@ -2242,7 +2245,9 @@ func (p *Program) IsOwnedTsfgFunctionDecorator(decl *ast.Node) bool {
 		return false
 	}
 	switch decl.Name().Text() {
-	case "system", "gpu_kernel", "abi", "no_alloc", "no_gc", "no_host_io", "must_use", "interpreted":
+	case "system", "gpu_kernel", "abi", "no_alloc", "no_gc", "no_host_io", "must_use", "interpreted",
+		"coroutine", "stage", "on_add", "on_remove", "hierarchy_propagate", "rollback_safe",
+		"test", "test_dual_tier", "max_fuel", "max_alloc_bytes", "property_test":
 		return true
 	default:
 		return false

@@ -117,6 +117,9 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 		if res, ok := c.tryLowerEcsGpuV2DirectCall(cname, ce, expectedType, scope, sp); ok {
 			return res
 		}
+		if res, ok := c.tryLowerP0P1DirectCall(cname, ce, scope, sp); ok {
+			return res
+		}
 		switch cname {
 		case "readSpan", "mutSpan":
 			if ce.Arguments != nil && len(ce.Arguments.Nodes) == 3 {
@@ -366,6 +369,10 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 							}
 						}
 						return &schema.Expr{Kind: "seq", Op: "console." + mname, Type: "void", Args: args, Span: sp}
+					case "JsonCodec", "BinaryCodec":
+						if res, ok := c.tryLowerCodecCall(baseName, mname, ce, scope, sp); ok {
+							return res
+						}
 					}
 				}
 			}
@@ -596,6 +603,10 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 		}
 		// E5 CommandBuffer method calls
 		if res, ok := c.tryLowerEcsGpuV2MethodCall(baseType, mname, recv, ce, isOpt, scope, sp); ok {
+			return res
+		}
+		// P0-P1 Coroutine, Lookup, EventWriter, and PRNG method calls
+		if res, ok := c.tryLowerP0P1MethodCall(baseType, mname, recv, ce, isOpt, scope, sp); ok {
 			return res
 		}
 

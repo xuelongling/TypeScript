@@ -6203,9 +6203,43 @@ func (c *Checker) getIterationTypeOfGeneratorFunctionReturnType(typeKind Iterati
 	return iterationTypes.getType(typeKind)
 }
 
+func (c *Checker) tsfgCoroutineTypeArgs(t *Type) []*Type {
+	if t == nil || t.objectFlags&ObjectFlagsReference == 0 {
+		return nil
+	}
+	owner, ok := c.program.(interface{ TsfgPreludePath() string })
+	if !ok {
+		return nil
+	}
+	preludePath := owner.TsfgPreludePath()
+	if preludePath == "" {
+		return nil
+	}
+	target := t.Target()
+	if target == nil || target.symbol == nil || target.symbol.Name != "Coroutine" {
+		return nil
+	}
+	for _, decl := range target.symbol.Declarations {
+		sf := ast.GetSourceFileOfNode(decl)
+		if sf == nil || sf.FileName() != preludePath {
+			return nil
+		}
+	}
+	args := c.getTypeArguments(t)
+	if len(args) != 3 {
+		return nil
+	}
+	return args
+}
+
 func (c *Checker) getIterationTypesOfGeneratorFunctionReturnType(t *Type, isAsyncGenerator bool) IterationTypes {
 	if IsTypeAny(t) {
 		return IterationTypes{c.anyType, c.anyType, c.anyType}
+	}
+	if !isAsyncGenerator {
+		if args := c.tsfgCoroutineTypeArgs(t); args != nil {
+			return IterationTypes{yieldType: args[0], returnType: args[1], nextType: args[2]}
+		}
 	}
 	use := core.IfElse(isAsyncGenerator, IterationUseAsyncGeneratorReturnType, IterationUseGeneratorReturnType)
 	resolver := core.IfElse(isAsyncGenerator, c.asyncIterationTypesResolver, c.syncIterationTypesResolver)
@@ -6267,6 +6301,11 @@ func (c *Checker) getIterationTypesOfIterable(t *Type, use IterationUse, errorNo
 }
 
 func (c *Checker) getIterationTypesOfIterableWorker(t *Type, use IterationUse, errorNode *ast.Node, noCache bool) IterationTypes {
+	if use&IterationUseAllowsAsyncIterablesFlag == 0 {
+		if args := c.tsfgCoroutineTypeArgs(t); args != nil {
+			return IterationTypes{yieldType: args[0], returnType: args[1], nextType: args[2]}
+		}
+	}
 	if t.flags&TypeFlagsUnion != 0 {
 		allIterationTypes := make([]IterationTypes, 0, len(t.Types()))
 		for _, constituent := range t.Types() {
@@ -29551,6 +29590,9 @@ func (c *Checker) getContextualReturnType(functionDecl *ast.Node, contextFlags C
 }
 
 func (c *Checker) checkGeneratorInstantiationAssignabilityToReturnType(returnType *Type, functionFlags ast.FunctionFlags, errorNode *ast.Node) bool {
+	if functionFlags&ast.FunctionFlagsAsync == 0 && c.tsfgCoroutineTypeArgs(returnType) != nil {
+		return true
+	}
 	// Naively, one could check that Generator<any, any, any> is assignable to the return type annotation.
 	// However, that would not catch the error in the following case.
 	//

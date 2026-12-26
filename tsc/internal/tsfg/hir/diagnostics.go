@@ -1123,8 +1123,16 @@ func extractOwnedDecorators(check *checker.Checker, node *ast.Node) ([]string, m
 			continue
 		}
 		name := callee.Text()
-		if isCall && name != "gpu_kernel" && name != "interpreted" {
-			continue // only @gpu_kernel and @interpreted accept call arguments
+		if isCall && !isOwnedCallableDecorator(name) {
+			continue
+		}
+		if !isCall && !isP0P1BareDecorator(name) {
+			switch name {
+			case "value", "tsfgValue", "component", "tsfgComponent", "abi", "system", "gpu_kernel",
+				"no_alloc", "no_gc", "no_host_io", "must_use", "interpreted":
+			default:
+				continue
+			}
 		}
 		if name == "tsfgValue" {
 			name = "value"
@@ -1163,8 +1171,8 @@ func (c *hirCompiler) validateNodeDecorators(sf *ast.SourceFile, node *ast.Node,
 		if callee == nil || !isOwnedPreludeSymbol(c.check, callee) {
 			dText := schema.TrimmedNodeText(sf, dec)
 			c.addError("r01-unsupported-decorator", "r01-decorators", "types",
-				fmt.Sprintf("unsupported or shadowed decorator '%s'; only tsfg prelude decorators (@value, @component, @system, @gpu_kernel, @abi, @no_alloc, @no_gc, @no_host_io, @must_use, @interpreted) are supported", dText), sf, dec)
-		} else if isCall && callee.Text() != "gpu_kernel" && callee.Text() != "interpreted" {
+				fmt.Sprintf("unsupported or shadowed decorator '%s'; only tsfg prelude decorators are supported", dText), sf, dec)
+		} else if isCall && !isOwnedCallableDecorator(callee.Text()) {
 			c.addError("r01-unsupported-decorator", "r01-decorators", "types",
 				fmt.Sprintf("decorator '@%s' does not accept call arguments", callee.Text()), sf, dec)
 		}
@@ -1186,10 +1194,10 @@ func (c *hirCompiler) validateNodeDecorators(sf *ast.SourceFile, node *ast.Node,
 			c.addError("r11-gpu-illegal-effect", "r01-gpu", "types",
 				"@gpu_kernel can only decorate top-level functions, not classes", sf, node)
 		}
-		for _, fnMarker := range []string{"no_alloc", "no_gc", "no_host_io", "must_use"} {
+		for _, fnMarker := range []string{"no_alloc", "no_gc", "no_host_io", "must_use", "coroutine", "stage", "on_add", "on_remove", "hierarchy_propagate", "rollback_safe", "test", "test_dual_tier", "max_fuel", "max_alloc_bytes", "property_test"} {
 			if hasDecorator(names, fnMarker) {
 				c.addError("r01-unsupported-decorator", "r01-decorators", "types",
-					fmt.Sprintf("@%s can only decorate top-level functions or static methods, not classes", fnMarker), sf, node)
+					fmt.Sprintf("@%s can only decorate top-level functions or methods, not classes", fnMarker), sf, node)
 			}
 		}
 		if hasDecorator(names, MarkerInterpreted) {
@@ -1205,29 +1213,51 @@ func (c *hirCompiler) validateNodeDecorators(sf *ast.SourceFile, node *ast.Node,
 			c.addError("TSFG-ERR-CONFLICTING-TIER", "r01-tier-execution", "types",
 				"a function cannot combine both @gpu_kernel and @interpreted decorators (GPU SPIR-V kernels cannot execute in the VM interpreter)", sf, node)
 		}
-		if hasDecorator(names, "value") || hasDecorator(names, "component") {
+		if hasDecorator(names, "gpu_kernel") && hasDecorator(names, MarkerCoroutine) {
+			c.addError("r03-coro-gpu-forbidden", "r01-gpu", "types",
+				"a function cannot combine both @gpu_kernel and @coroutine decorators", sf, node)
+		}
+		if hasDecorator(names, "value") {
 			c.addError("r01-unsupported-decorator", "r01-decorators", "types",
-				"@value and @component can only decorate classes, not functions", sf, node)
+				"@value can only decorate classes, not functions", sf, node)
+		}
+		if hasDecorator(names, "component") && !hasDecorator(names, MarkerCoroutine) {
+			c.addError("r01-unsupported-decorator", "r01-decorators", "types",
+				"@component on a function requires @coroutine (use @component on classes or @coroutine @component on generators)", sf, node)
+		}
+		for _, netDec := range []string{"net_sync", "net_bits", "net_quantize"} {
+			if hasDecorator(names, netDec) {
+				c.addError("r01-unsupported-decorator", "r01-decorators", "types",
+					fmt.Sprintf("@%s can only decorate component fields or classes, not functions", netDec), sf, node)
+			}
 		}
 	case "member":
 		if len(names) > 0 {
 			isMethod := node.Kind == ast.KindMethodDeclaration
+			isProp := node.Kind == ast.KindPropertyDeclaration
 			isStaticMethod := isMethod && schema.HasStaticModifier(node)
-			if !isMethod {
+			if isProp {
+				for _, dname := range names {
+					if dname != "net_sync" && dname != "net_bits" && dname != "net_quantize" {
+						c.addError("r01-unsupported-decorator", "r01-decorators", "types",
+							fmt.Sprintf("decorator '@%s' is not supported on fields; only @net_sync, @net_bits, and @net_quantize are allowed", dname), sf, node)
+					}
+				}
+			} else if !isMethod {
 				c.addError("r01-unsupported-decorator", "r01-decorators", "types",
-					"tsfg compile-time decorators are only supported on top-level functions, classes, and methods (not fields or accessors)", sf, node)
+					"tsfg compile-time decorators are only supported on top-level functions, classes, methods, and component fields", sf, node)
 			} else if isStaticMethod {
 				for _, dname := range names {
-					if !isFunctionGuardMarker(dname) && dname != MarkerInterpreted {
+					if !isFunctionGuardMarker(dname) && dname != MarkerInterpreted && dname != MarkerCoroutine {
 						c.addError("r01-unsupported-decorator", "r01-decorators", "types",
-							fmt.Sprintf("decorator '@%s' is not supported on static methods; only @no_alloc, @no_gc, @no_host_io, @must_use, and @interpreted are allowed", dname), sf, node)
+							fmt.Sprintf("decorator '@%s' is not supported on static methods; only @no_alloc, @no_gc, @no_host_io, @must_use, @interpreted, and @coroutine are allowed", dname), sf, node)
 					}
 				}
 			} else {
 				for _, dname := range names {
-					if dname != MarkerInterpreted {
+					if dname != MarkerInterpreted && dname != MarkerCoroutine {
 						c.addError("r01-unsupported-decorator", "r01-decorators", "types",
-							fmt.Sprintf("decorator '@%s' is not supported on instance methods; only @interpreted is allowed on instance methods", dname), sf, node)
+							fmt.Sprintf("decorator '@%s' is not supported on instance methods; only @interpreted and @coroutine are allowed on instance methods", dname), sf, node)
 					}
 				}
 			}

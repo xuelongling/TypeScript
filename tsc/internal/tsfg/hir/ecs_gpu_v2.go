@@ -74,6 +74,7 @@ func (c *hirCompiler) extractEcsSystemMetaV2(sf *ast.SourceFile, stmt *ast.Node,
 						ComponentID: compID,
 						Access:      "read",
 					})
+					c.recordEcsPairIfPresent(ct, sys)
 					accessIdx++
 					continue
 				}
@@ -94,14 +95,17 @@ func (c *hirCompiler) extractEcsSystemMetaV2(sf *ast.SourceFile, stmt *ast.Node,
 						ComponentID: compID,
 						Access:      "write",
 					})
+					c.recordEcsPairIfPresent(ct, sys)
 					accessIdx++
 					continue
 				}
 				if ct, ok := types.ParseGenericArg(elem, "With"); ok {
 					compTD, compKey, canonicalName, compID := c.resolveEcsComponentRef(ct)
 					if compTD == nil || compTD.Kind != "component" {
-						c.addError("r10-component-nonvalue", "r01-kernel", "types",
-							fmt.Sprintf("@system %s With<%s> filter requires a @component type", hf.Name, canonicalName), sf, p)
+						if _, _, isPair := types.ParseTwoGenericArgs(ct, "Pair"); !isPair {
+							c.addError("r10-component-nonvalue", "r01-kernel", "types",
+								fmt.Sprintf("@system %s With<%s> filter requires a @component type", hf.Name, canonicalName), sf, p)
+						}
 					}
 					if !seenWith[compKey] {
 						seenWith[compKey] = true
@@ -110,13 +114,16 @@ func (c *hirCompiler) extractEcsSystemMetaV2(sf *ast.SourceFile, stmt *ast.Node,
 							ComponentID: compID,
 						})
 					}
+					c.recordEcsPairIfPresent(ct, sys)
 					continue
 				}
 				if ct, ok := types.ParseGenericArg(elem, "Without"); ok {
 					compTD, compKey, canonicalName, compID := c.resolveEcsComponentRef(ct)
 					if compTD == nil || compTD.Kind != "component" {
-						c.addError("r10-component-nonvalue", "r01-kernel", "types",
-							fmt.Sprintf("@system %s Without<%s> filter requires a @component type", hf.Name, canonicalName), sf, p)
+						if _, _, isPair := types.ParseTwoGenericArgs(ct, "Pair"); !isPair {
+							c.addError("r10-component-nonvalue", "r01-kernel", "types",
+								fmt.Sprintf("@system %s Without<%s> filter requires a @component type", hf.Name, canonicalName), sf, p)
+						}
 					}
 					if !seenWithout[compKey] {
 						seenWithout[compKey] = true
@@ -125,13 +132,16 @@ func (c *hirCompiler) extractEcsSystemMetaV2(sf *ast.SourceFile, stmt *ast.Node,
 							ComponentID: compID,
 						})
 					}
+					c.recordEcsPairIfPresent(ct, sys)
 					continue
 				}
 				if ct, ok := types.ParseGenericArg(elem, "Changed"); ok {
 					compTD, compKey, canonicalName, compID := c.resolveEcsComponentRef(ct)
 					if compTD == nil || compTD.Kind != "component" {
-						c.addError("r10-component-nonvalue", "r01-kernel", "types",
-							fmt.Sprintf("@system %s Changed<%s> filter requires a @component type", hf.Name, canonicalName), sf, p)
+						if _, _, isPair := types.ParseTwoGenericArgs(ct, "Pair"); !isPair {
+							c.addError("r10-component-nonvalue", "r01-kernel", "types",
+								fmt.Sprintf("@system %s Changed<%s> filter requires a @component type", hf.Name, canonicalName), sf, p)
+						}
 					}
 					if !seenChanged[compKey] {
 						seenChanged[compKey] = true
@@ -140,6 +150,7 @@ func (c *hirCompiler) extractEcsSystemMetaV2(sf *ast.SourceFile, stmt *ast.Node,
 							ComponentID: compID,
 						})
 					}
+					c.recordEcsPairIfPresent(ct, sys)
 					continue
 				}
 				c.addError("r10-component-nonvalue", "r01-kernel", "types",
@@ -157,6 +168,10 @@ func (c *hirCompiler) extractEcsSystemMetaV2(sf *ast.SourceFile, stmt *ast.Node,
 			sys.CommandParam = paramName(pd)
 			continue
 		}
+		v3Idx := idx
+		if c.extractEcsSystemV3Param(sf, p, pType, &v3Idx, hf, sys) {
+			continue
+		}
 		if idx < len(hf.Params) {
 			_, isHandle := types.ParseGenericArg(hf.Params[idx].Type, "Handle")
 			if !c.isValuePlaneType(hf.Params[idx].Type) && !isHandle {
@@ -166,6 +181,7 @@ func (c *hirCompiler) extractEcsSystemMetaV2(sf *ast.SourceFile, stmt *ast.Node,
 			sys.ScalarParam = append(sys.ScalarParam, hf.Params[idx])
 		}
 	}
+	c.populateEcsSystemV3Decorators(sf, stmt, hf, sys)
 	hf.EcsSystem = sys
 }
 

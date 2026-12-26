@@ -573,6 +573,9 @@ func (c *hirCompiler) inferExprHirType(node *ast.Node, scope *hirScope) string {
 				if rt, ok := c.inferEcsGpuV2DirectCallType(cname, ce, scope); ok {
 					return wrapCallOpt(rt)
 				}
+				if rt, ok := c.inferP0P1DirectCallType(cname, ce, scope); ok {
+					return wrapCallOpt(rt)
+				}
 				switch cname {
 				case "readSpan", "mutSpan":
 					if ce.Arguments != nil && len(ce.Arguments.Nodes) >= 1 {
@@ -751,6 +754,17 @@ func (c *hirCompiler) inferExprHirType(node *ast.Node, scope *hirScope) string {
 						}
 						if baseName == "Number" {
 							return "bool"
+						}
+						if baseName == "JsonCodec" && mname == "decode" && ce.TypeArguments != nil && len(ce.TypeArguments.Nodes) == 1 {
+							return "DecodeResult<" + c.resolveTypeNode(ce.TypeArguments.Nodes[0], fb.typeSubst, 0) + ">"
+						}
+						if baseName == "BinaryCodec" {
+							if mname == "encode" {
+								return "void"
+							}
+							if mname == "decode" && ce.TypeArguments != nil && len(ce.TypeArguments.Nodes) == 1 {
+								return c.resolveTypeNode(ce.TypeArguments.Nodes[0], fb.typeSubst, 0)
+							}
 						}
 					}
 				}

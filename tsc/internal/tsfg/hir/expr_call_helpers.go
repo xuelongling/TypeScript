@@ -675,14 +675,20 @@ func (c *hirCompiler) lowerClosureExpr(node *ast.Node, localName string, expecte
 	if node.Kind == ast.KindArrowFunction {
 		clOwnerClass = parentFb.ownerClass
 	}
+	isGen := node.Kind == ast.KindFunctionExpression && node.AsFunctionExpression().AsteriskToken != nil
 	hf := &schema.Function{
-		ID:         clID,
-		Name:       clName,
-		Kind:       "closure",
-		ModulePath: sf.FileName(),
-		OwnerClass: clOwnerClass,
-		ParentFnID: parentFb.fn.ID,
-		Span:       sp,
+		ID:          clID,
+		Name:        clName,
+		Kind:        "closure",
+		ModulePath:  sf.FileName(),
+		OwnerClass:  clOwnerClass,
+		ParentFnID:  parentFb.fn.ID,
+		IsGenerator: isGen,
+		Span:        sp,
+	}
+	if isGen {
+		hf.Markers = []string{MarkerCoroutine}
+		hf.FnMeta = &schema.FnMeta{IsCoroutine: true}
 	}
 
 	var params []*ast.Node

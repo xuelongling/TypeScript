@@ -201,7 +201,9 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 
 		// Standard `for (const x of arr)` / `for (const [a, b] of tuples)` / `for (const x of tup)` / `for (const x of arrUnion)`
 		elemType := "unknown"
-		if se := spreadElemTypes(iterExpr.Type); len(se) > 0 {
+		if ev, ok := types.ParseGenericArg(types.RemoveNullishUnion(iterExpr.Type), "EventReader"); ok {
+			elemType = c.makeDeepReadonlyType(ev, 0)
+		} else if se := spreadElemTypes(iterExpr.Type); len(se) > 0 {
 			elemType = types.CanonicalUnion(se)
 		} else if types.RemoveNullishUnion(iterExpr.Type) == "string" {
 			elemType = "string"

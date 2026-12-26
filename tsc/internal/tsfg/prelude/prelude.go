@@ -573,6 +573,7 @@ declare function component<C>(Target: C, context?: ClassDecoratorContext<C>): vo
 declare function tsfgComponent<C>(Target: C, context?: ClassDecoratorContext<C>): void;
 declare function abi(Target: unknown, context?: unknown): void;
 declare function system(Target: unknown, context?: unknown): void;
+declare function system(options: { readonly stage?: StageName | u32; readonly before?: readonly string[]; readonly after?: readonly string[] }): (Target: unknown, context?: unknown) => void;
 declare function gpu_kernel(optionsOrTarget?: unknown, context?: unknown): void;
 declare function gpu_kernel(options: { readonly workgroupSize?: u32 | readonly [u32, u32, u32] }): (Target: unknown, context?: unknown) => void;
 declare function no_alloc<F>(target: F, context?: unknown): void;
@@ -582,6 +583,183 @@ declare function must_use<F>(target: F, context?: unknown): void;
 declare function interpreted(options?: { readonly reason?: string; readonly allowInHotLoop?: boolean }): (target: unknown, context?: unknown) => void;
 declare function interpreted<F>(target: F, context: unknown): void;
 declare function assertNever(value: never, message?: string): never;
+
+// P0-A: Frame-driven stackless coroutines
+interface YieldWait {
+  readonly kind: u8;
+  readonly argU32: u32;
+  readonly argF32: f32;
+  readonly __tsfgYieldWait: true;
+}
+interface CoroStep<Y, R> {
+  readonly done: bool;
+  readonly yielded: Y;
+  readonly returned: R;
+  readonly __tsfgCoroStep: true;
+}
+interface Coroutine<Y = YieldWait, R = void, N = void> {
+  readonly state: u16;
+  readonly isDone: bool;
+  stepRaw(input: N): CoroStep<Y, R>;
+  tickIfReady(currentTick: u32, input: N): CoroStep<Y, R>;
+  cancel(): void;
+  readonly __tsfgCoroutine: true;
+}
+declare function waitNextTick(): YieldWait;
+declare function waitTicks(ticks: u32): YieldWait;
+declare function waitFixedSeconds(sec: f32): YieldWait;
+declare function waitSignal(signalId: u32): YieldWait;
+declare function waitTicksOrSignal(ticks: u32, signalMask: u32): YieldWait;
+declare function stepCoro<Y, R, N>(coro: Coroutine<Y, R, N>, currentTick: u32, input?: N): CoroStep<Y, R>;
+
+// P0-A: ECS v3 (Lookup, Pair relations, Events, Resources, Stage ordering)
+interface Lookup<T> {
+  get(entity: Handle<unknown>): UnwrapAccess<T> | undefined;
+  getOrTrap(entity: Handle<unknown>): UnwrapAccess<T>;
+  readonly __tsfgEcsLookup?: T;
+}
+interface Pair<R, T> {
+  readonly __tsfgEcsPair?: [R, T];
+}
+interface ChildOf {
+  readonly __tsfgEcsRelation: "ChildOf";
+}
+interface PrefabOf {
+  readonly __tsfgEcsRelation: "PrefabOf";
+}
+interface EventWriter<E> {
+  send(event: E): void;
+  readonly __tsfgEcsEventWriter?: E;
+}
+interface EventReader<E> {
+  [Symbol.iterator](): Iterator<DeepReadonly<E>>;
+  readonly __tsfgEcsEventReader?: E;
+}
+interface Res<T> {
+  readonly value: DeepReadonly<T>;
+  readonly __tsfgEcsRes?: T;
+}
+interface ResMut<T> {
+  value: T;
+  readonly __tsfgEcsResMut?: T;
+}
+type StageName = "PreUpdate" | "FixedUpdate" | "Update" | "PostUpdate" | "ExportRender";
+interface StageEnum {
+  readonly PreUpdate: 0;
+  readonly FixedUpdate: 1;
+  readonly Update: 2;
+  readonly PostUpdate: 3;
+  readonly ExportRender: 4;
+}
+declare var Stage: StageEnum;
+
+// P0-B: Value-plane closure (FixedArray, SchemaCodec, TypedArray views)
+interface FixedArray<T, N extends number> {
+  [n: number]: T;
+  readonly length: N;
+  readonly __tsfgFixedArray?: [T, N];
+}
+interface DecodeResult<T> {
+  readonly ok: bool;
+  readonly value: T;
+  readonly errorOffset: u32;
+  readonly errorPath: string;
+}
+interface JsonCodec {
+  decode<T>(utf8: ReadSpan<u8> | StringView): DecodeResult<T>;
+}
+declare var JsonCodec: JsonCodec;
+interface BinaryCodec {
+  encode<T>(val: T, writer: ByteWriter): void;
+  decode<T>(reader: ByteReader): T;
+}
+declare var BinaryCodec: BinaryCodec;
+interface Uint8ArrayView {
+  [n: number]: u8;
+  readonly length: u32;
+  readonly __tsfgTypedArrayView: "u8";
+}
+interface Int32ArrayView {
+  [n: number]: i32;
+  readonly length: u32;
+  readonly __tsfgTypedArrayView: "i32";
+}
+interface Float32ArrayView {
+  [n: number]: f32;
+  readonly length: u32;
+  readonly __tsfgTypedArrayView: "f32";
+}
+
+// P1-A: Deterministic transcendentals, fixed-point scalars/vectors & value-plane PRNGs
+type fx32 = number & { readonly [__tsfgScalarBrand]: "fx32" };
+type fx64 = number & { readonly [__tsfgScalarBrand]: "fx64" };
+interface Vec2fx {
+  readonly x: fx32;
+  readonly y: fx32;
+  readonly __tsfgVecKind: "Vec2fx";
+}
+interface Vec3fx {
+  readonly x: fx32;
+  readonly y: fx32;
+  readonly z: fx32;
+  readonly __tsfgVecKind: "Vec3fx";
+}
+declare function detSinF32(x: f32): f32;
+declare function detSinF64(x: f64): f64;
+declare function detCosF32(x: f32): f32;
+declare function detCosF64(x: f64): f64;
+declare function detSinCosF32(x: f32): Vec2f;
+declare function detAtan2F32(y: f32, x: f32): f32;
+declare function detAtan2F64(y: f64, x: f64): f64;
+declare function detAcosF32(x: f32): f32;
+declare function detExpF32(x: f32): f32;
+declare function detLog2F32(x: f32): f32;
+declare function fx32FromI32(v: i32): fx32;
+declare function fx32ToI32(v: fx32): i32;
+declare function fx32FromRaw(raw: i32): fx32;
+declare function fx32ToRaw(v: fx32): i32;
+declare function fx64FromI64(v: i64): fx64;
+declare function fx64ToI64(v: fx64): i64;
+declare function fx64FromRaw(raw: i64): fx64;
+declare function fx64ToRaw(v: fx64): i64;
+declare function fxMul(a: fx32, b: fx32): fx32;
+declare function fxDiv(a: fx32, b: fx32): fx32;
+declare function fxSqrt(a: fx32): fx32;
+declare function fxSin(angle: fx32): fx32;
+declare function fxCos(angle: fx32): fx32;
+declare function vec2fx(x: fx32, y: fx32): Vec2fx;
+declare function vec3fx(x: fx32, y: fx32, z: fx32): Vec3fx;
+interface Pcg32 {
+  state: u64;
+  inc: u64;
+  nextU32(): u32;
+  readonly __tsfgPrngKind: "Pcg32";
+}
+interface Xoroshiro128Plus {
+  s0: u64;
+  s1: u64;
+  nextU64(): u64;
+  readonly __tsfgPrngKind: "Xoroshiro128Plus";
+}
+declare function pcg32Seed(seed: u64, seq: u64): Pcg32;
+declare function xoroshiro128PlusSeed(s0: u64, s1: u64): Xoroshiro128Plus;
+
+// P0-P1 compile-time decorators
+declare function coroutine<F>(target: F, context?: unknown): void;
+declare function stage(stage: StageName | u32, options?: { readonly before?: readonly string[]; readonly after?: readonly string[] }): (target: unknown, context?: unknown) => void;
+declare function on_add(component: unknown): (target: unknown, context?: unknown) => void;
+declare function on_remove(component: unknown): (target: unknown, context?: unknown) => void;
+declare function hierarchy_propagate(relation: unknown): (target: unknown, context?: unknown) => void;
+declare function rollback_safe<F>(target: F, context?: unknown): void;
+declare function net_sync(target: unknown, context?: unknown): void;
+declare function net_bits(bits: u32): (target: unknown, context?: unknown) => void;
+declare function net_quantize(min: f64, max: f64, step: f64): (target: unknown, context?: unknown) => void;
+declare function test<F>(target: F, context?: unknown): void;
+declare function test_dual_tier(options?: { readonly enabled?: bool }): (target: unknown, context?: unknown) => void;
+declare function test_dual_tier<F>(target: F, context?: unknown): void;
+declare function max_fuel(limit: u64): (target: unknown, context?: unknown) => void;
+declare function max_alloc_bytes(limit: u64): (target: unknown, context?: unknown) => void;
+declare function property_test(options?: { readonly runs?: u32; readonly seed?: u64 }): (target: unknown, context?: unknown) => void;
 `
 
 var ScalarTypes = map[string]bool{
@@ -640,6 +818,64 @@ func IsScratchTypeName(name string) bool {
 // IsByteViewType reports whether name is ByteReader or ByteWriter.
 func IsByteViewType(name string) bool {
 	return name == "ByteReader" || name == "ByteWriter"
+}
+
+// IsFixedPointType reports whether name is fx32 or fx64.
+func IsFixedPointType(name string) bool {
+	return name == "fx32" || name == "fx64"
+}
+
+// IsVecFxType reports whether name is Vec2fx or Vec3fx.
+func IsVecFxType(name string) bool {
+	return name == "Vec2fx" || name == "Vec3fx"
+}
+
+// IsPrngType reports whether name is Pcg32 or Xoroshiro128Plus.
+func IsPrngType(name string) bool {
+	return name == "Pcg32" || name == "Xoroshiro128Plus"
+}
+
+// IsTypedArrayViewType reports whether name is Uint8ArrayView, Int32ArrayView, or Float32ArrayView.
+func IsTypedArrayViewType(name string) bool {
+	return name == "Uint8ArrayView" || name == "Int32ArrayView" || name == "Float32ArrayView"
+}
+
+// TypedArrayViewElem returns the fixed-width scalar element type for a TypedArrayView name.
+func TypedArrayViewElem(name string) (string, bool) {
+	switch name {
+	case "Uint8ArrayView":
+		return "u8", true
+	case "Int32ArrayView":
+		return "i32", true
+	case "Float32ArrayView":
+		return "f32", true
+	default:
+		return "", false
+	}
+}
+
+// IsCoroWaitFunc reports whether name is a coroutine yield wait token constructor.
+func IsCoroWaitFunc(name string) bool {
+	switch name {
+	case "waitNextTick", "waitTicks", "waitFixedSeconds", "waitSignal", "waitTicksOrSignal":
+		return true
+	}
+	return false
+}
+
+// IsDetMathFunc reports whether name is a deterministic transcendental, fixed-point, or PRNG builtin.
+func IsDetMathFunc(name string) bool {
+	switch name {
+	case "detSinF32", "detSinF64", "detCosF32", "detCosF64", "detSinCosF32",
+		"detAtan2F32", "detAtan2F64", "detAcosF32", "detExpF32", "detLog2F32",
+		"fx32FromI32", "fx32ToI32", "fx32FromRaw", "fx32ToRaw",
+		"fx64FromI64", "fx64ToI64", "fx64FromRaw", "fx64ToRaw",
+		"fxMul", "fxDiv", "fxSqrt", "fxSin", "fxCos",
+		"vec2fx", "vec3fx",
+		"pcg32Seed", "xoroshiro128PlusSeed":
+		return true
+	}
+	return false
 }
 
 // GpuAtomicFuncs lists the 9 E6 32-bit integer GPU atomic intrinsics.

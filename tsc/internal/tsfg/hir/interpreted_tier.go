@@ -135,9 +135,6 @@ func (c *hirCompiler) validateInterpretedDecorator(sf *ast.SourceFile, node *ast
 }
 
 func extractFunctionMarkersForNode(check *checker.Checker, node *ast.Node, decs []string) []string {
-	if len(decs) == 0 {
-		return nil
-	}
 	seen := map[string]bool{}
 	var out []string
 	add := func(m string) {
@@ -147,8 +144,27 @@ func extractFunctionMarkersForNode(check *checker.Checker, node *ast.Node, decs 
 		}
 	}
 	for _, d := range decs {
-		if isFunctionGuardMarker(d) {
+		if isFunctionGuardMarker(d) || d == MarkerCoroutine || d == MarkerRollbackSafe {
 			add(d)
+		}
+	}
+	if hasDecorator(decs, MarkerCoroutine) && hasDecorator(decs, MarkerComponent) {
+		add(MarkerComponent)
+	}
+	if node != nil {
+		switch node.Kind {
+		case ast.KindFunctionDeclaration:
+			if node.AsFunctionDeclaration().AsteriskToken != nil {
+				add(MarkerCoroutine)
+			}
+		case ast.KindFunctionExpression:
+			if node.AsFunctionExpression().AsteriskToken != nil {
+				add(MarkerCoroutine)
+			}
+		case ast.KindMethodDeclaration:
+			if node.AsMethodDeclaration().AsteriskToken != nil {
+				add(MarkerCoroutine)
+			}
 		}
 	}
 	if hasDecorator(decs, MarkerInterpreted) {

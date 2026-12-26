@@ -4,6 +4,7 @@ package binhir
 
 import (
 	"encoding/binary"
+	"math"
 
 	"github.com/microsoft/typescript-go/internal/tsfg/schema"
 )
@@ -44,6 +45,27 @@ func (e *encoder) encodeFieldList(list []schema.Field) (uint32, uint32, error) {
 		}
 		if f.Static {
 			flags |= FieldFlagStatic
+		}
+		fieldID := uint32(len(e.fields) + i)
+		var metaFlags uint32
+		if f.NetSync {
+			metaFlags |= FieldMetaNetSync
+		}
+		if f.HasNetBits {
+			metaFlags |= FieldMetaHasNetBits
+		}
+		if f.HasNetQuantize {
+			metaFlags |= FieldMetaHasNetQuantize
+		}
+		if metaFlags != 0 {
+			e.fieldMetas = append(e.fieldMetas, fieldMetaRec{
+				fieldID:   fieldID,
+				flags:     metaFlags,
+				netBits:   f.NetBits,
+				quantMin:  f.QuantMin,
+				quantMax:  f.QuantMax,
+				quantStep: f.QuantStep,
+			})
 		}
 		local[i] = fieldRec{
 			nameStr:       e.intern(f.Name),
@@ -106,6 +128,7 @@ func (e *encoder) encodeTypeDecl(td *schema.TypeDecl) error {
 	if td.IsAbi {
 		flags |= TypeFlagIsAbi
 	}
+	typeID := uint32(len(e.types))
 	e.types = append(e.types, typeDeclRec{
 		idStr:             e.intern(td.ID),
 		nameStr:           e.intern(td.Name),
@@ -128,6 +151,24 @@ func (e *encoder) encodeTypeDecl(td *schema.TypeDecl) error {
 		layoutHashStr:     e.intern(td.LayoutHash),
 		spanID:            e.encodeSpan(td.Span),
 	})
+	if len(td.Variants) > 0 {
+		discStr := e.intern(td.DiscriminantField)
+		discBits := td.DiscriminantBits
+		if discBits == 0 {
+			discBits = 8
+		}
+		for vi, v := range td.Variants {
+			e.unionVariants = append(e.unionVariants, unionVariantRec{
+				typeID:           typeID,
+				discriminantStr:  discStr,
+				discriminantBits: discBits,
+				variantIndex:     uint16(vi),
+				variantNameStr:   e.intern(v.Name),
+				tagValue:         v.TagValue,
+				variantTypeStr:   e.intern(v.Type),
+			})
+		}
+	}
 	return nil
 }
 
@@ -268,6 +309,31 @@ func (e *encoder) encodeEcsSystem(es *schema.EcsSystem) (uint32, error) {
 		scalarParamsFirst: spFirst,
 		scalarParamsCount: spCount,
 	})
+	if es.Stage != "" || len(es.Before) > 0 || len(es.After) > 0 ||
+		es.OnAdd != "" || es.OnRemove != "" || es.HierarchyRelation != "" ||
+		len(es.Pairs) > 0 || es.RollbackSafe {
+		beforeFirst, beforeCount := e.encodeStrSlice(es.Before)
+		afterFirst, afterCount := e.encodeStrSlice(es.After)
+		pairsFirst, pairsCount := e.encodeEcsFilterList(es.Pairs)
+		var v3Flags uint32
+		if es.RollbackSafe {
+			v3Flags |= EcsV3FlagRollbackSafe
+		}
+		e.ecsSystemsV3 = append(e.ecsSystemsV3, ecsSystemV3Rec{
+			ecsSystemID:     id,
+			stageStr:        e.intern(es.Stage),
+			beforeFirst:     beforeFirst,
+			beforeCount:     beforeCount,
+			afterFirst:      afterFirst,
+			afterCount:      afterCount,
+			onAddStr:        e.intern(es.OnAdd),
+			onRemoveStr:     e.intern(es.OnRemove),
+			hierarchyRelStr: e.intern(es.HierarchyRelation),
+			pairsFirst:      pairsFirst,
+			pairsCount:      pairsCount,
+			flags:           v3Flags,
+		})
+	}
 	return id, nil
 }
 
@@ -527,6 +593,82 @@ func (e *encoder) serializeGpuShared() []byte {
 		binary.LittleEndian.PutUint32(buf[o+8:], uint32(s.count))
 		binary.LittleEndian.PutUint32(buf[o+12:], uint32(s.byteSize))
 		binary.LittleEndian.PutUint32(buf[o+16:], s.spanID)
+	}
+	return buf
+}
+
+func (e *encoder) serializeEcsSystemsV3() []byte {
+	buf := make([]byte, len(e.ecsSystemsV3)*EcsSystemV3RecBytes)
+	for i, r := range e.ecsSystemsV3 {
+		o := i * EcsSystemV3RecBytes
+		binary.LittleEndian.PutUint32(buf[o+0:], r.ecsSystemID)
+		binary.LittleEndian.PutUint32(buf[o+4:], r.stageStr)
+		binary.LittleEndian.PutUint32(buf[o+8:], r.beforeFirst)
+		binary.LittleEndian.PutUint32(buf[o+12:], r.beforeCount)
+		binary.LittleEndian.PutUint32(buf[o+16:], r.afterFirst)
+		binary.LittleEndian.PutUint32(buf[o+20:], r.afterCount)
+		binary.LittleEndian.PutUint32(buf[o+24:], r.onAddStr)
+		binary.LittleEndian.PutUint32(buf[o+28:], r.onRemoveStr)
+		binary.LittleEndian.PutUint32(buf[o+32:], r.hierarchyRelStr)
+		binary.LittleEndian.PutUint32(buf[o+36:], r.pairsFirst)
+		binary.LittleEndian.PutUint32(buf[o+40:], r.pairsCount)
+		binary.LittleEndian.PutUint32(buf[o+44:], r.flags)
+		binary.LittleEndian.PutUint32(buf[o+48:], r.reserved)
+	}
+	return buf
+}
+
+func (e *encoder) serializeFieldMetas() []byte {
+	buf := make([]byte, len(e.fieldMetas)*FieldMetaRecBytes)
+	for i, r := range e.fieldMetas {
+		o := i * FieldMetaRecBytes
+		binary.LittleEndian.PutUint32(buf[o+0:], r.fieldID)
+		binary.LittleEndian.PutUint32(buf[o+4:], r.flags)
+		binary.LittleEndian.PutUint32(buf[o+8:], r.netBits)
+		binary.LittleEndian.PutUint32(buf[o+12:], r.reserved)
+		binary.LittleEndian.PutUint64(buf[o+16:], math.Float64bits(r.quantMin))
+		binary.LittleEndian.PutUint64(buf[o+24:], math.Float64bits(r.quantMax))
+		binary.LittleEndian.PutUint64(buf[o+32:], math.Float64bits(r.quantStep))
+	}
+	return buf
+}
+
+func (e *encoder) serializeFnMetas() []byte {
+	buf := make([]byte, len(e.fnMetas)*FnMetaRecBytes)
+	for i, r := range e.fnMetas {
+		o := i * FnMetaRecBytes
+		binary.LittleEndian.PutUint32(buf[o+0:], r.fnID)
+		binary.LittleEndian.PutUint32(buf[o+4:], r.flags)
+		binary.LittleEndian.PutUint64(buf[o+8:], r.maxFuel)
+		binary.LittleEndian.PutUint64(buf[o+16:], r.maxAllocBytes)
+		binary.LittleEndian.PutUint32(buf[o+24:], r.propertyRuns)
+		binary.LittleEndian.PutUint32(buf[o+28:], r.reserved)
+	}
+	return buf
+}
+
+func (e *encoder) serializeUnionVariants() []byte {
+	buf := make([]byte, len(e.unionVariants)*UnionVariantRecBytes)
+	for i, r := range e.unionVariants {
+		o := i * UnionVariantRecBytes
+		binary.LittleEndian.PutUint32(buf[o+0:], r.typeID)
+		binary.LittleEndian.PutUint32(buf[o+4:], r.discriminantStr)
+		binary.LittleEndian.PutUint16(buf[o+8:], r.discriminantBits)
+		binary.LittleEndian.PutUint16(buf[o+10:], r.variantIndex)
+		binary.LittleEndian.PutUint32(buf[o+12:], r.variantNameStr)
+		binary.LittleEndian.PutUint32(buf[o+16:], uint32(r.tagValue))
+		binary.LittleEndian.PutUint32(buf[o+20:], r.variantTypeStr)
+	}
+	return buf
+}
+
+func (e *encoder) serializeExprTypeArgs() []byte {
+	buf := make([]byte, len(e.exprTypeArgs)*ExprTypeArgsRecBytes)
+	for i, r := range e.exprTypeArgs {
+		o := i * ExprTypeArgsRecBytes
+		binary.LittleEndian.PutUint32(buf[o+0:], r.exprID)
+		binary.LittleEndian.PutUint32(buf[o+4:], r.typeArgsFirst)
+		binary.LittleEndian.PutUint32(buf[o+8:], r.typeArgsCount)
 	}
 	return buf
 }

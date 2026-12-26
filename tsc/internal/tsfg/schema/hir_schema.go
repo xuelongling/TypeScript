@@ -36,14 +36,41 @@ type Diagnostic struct {
 }
 
 type Field struct {
-	Name       string `json:"name"`
-	Type       string `json:"type"`
-	Index      int    `json:"index"`
-	Readonly   bool   `json:"readonly,omitempty"`
-	Optional   bool   `json:"optional,omitempty"`
-	Static     bool   `json:"static,omitempty"`
-	DefaultVal *Expr  `json:"defaultVal,omitempty"`
-	Span       Span   `json:"span"`
+	Name           string  `json:"name"`
+	Type           string  `json:"type"`
+	Index          int     `json:"index"`
+	Readonly       bool    `json:"readonly,omitempty"`
+	Optional       bool    `json:"optional,omitempty"`
+	Static         bool    `json:"static,omitempty"`
+	NetSync        bool    `json:"netSync,omitempty"`
+	HasNetBits     bool    `json:"hasNetBits,omitempty"`
+	NetBits        uint32  `json:"netBits,omitempty"`
+	HasNetQuantize bool    `json:"hasNetQuantize,omitempty"`
+	QuantMin       float64 `json:"quantMin,omitempty"`
+	QuantMax       float64 `json:"quantMax,omitempty"`
+	QuantStep      float64 `json:"quantStep,omitempty"`
+	DefaultVal     *Expr   `json:"defaultVal,omitempty"`
+	Span           Span    `json:"span"`
+}
+
+type UnionVariant struct {
+	Name     string `json:"name"`
+	TagValue int32  `json:"tagValue"`
+	Type     string `json:"type"`
+}
+
+type FnMeta struct {
+	IsTest           bool   `json:"isTest,omitempty"`
+	TestDualTier     bool   `json:"testDualTier,omitempty"`
+	HasMaxFuel       bool   `json:"hasMaxFuel,omitempty"`
+	MaxFuel          uint64 `json:"maxFuel,omitempty"`
+	HasMaxAllocBytes bool   `json:"hasMaxAllocBytes,omitempty"`
+	MaxAllocBytes    uint64 `json:"maxAllocBytes,omitempty"`
+	IsPropertyTest   bool   `json:"isPropertyTest,omitempty"`
+	PropertyRuns     uint32 `json:"propertyRuns,omitempty"`
+	RollbackSafe     bool   `json:"rollbackSafe,omitempty"`
+	IsCoroutine      bool   `json:"isCoroutine,omitempty"`
+	IsValueCoroutine bool   `json:"isValueCoroutine,omitempty"`
 }
 
 type MethodSlot struct {
@@ -58,21 +85,24 @@ type MethodSlot struct {
 }
 
 type TypeDecl struct {
-	ID             string       `json:"id"`
-	Name           string       `json:"name"`
-	Kind           string       `json:"kind"` // "class" | "value" | "component" | "interface" | "struct_lit" | "tuple"
-	ModulePath     string       `json:"modulePath"`
-	NumericTypeID  int          `json:"numericTypeId"`
-	BaseClass      string       `json:"baseClass,omitempty"`
-	Implements     []string     `json:"implements,omitempty"`
-	IsAbi          bool         `json:"isAbi,omitempty"`
-	Fields         []Field      `json:"fields"`
-	StaticFields   []Field      `json:"staticFields,omitempty"`
-	Methods        []MethodSlot `json:"methods,omitempty"`
-	ConstructorID  string       `json:"constructorId,omitempty"`
-	ImplementingID []string     `json:"implementingClasses,omitempty"` // for interfaces: concrete class IDs
-	LayoutHash     string       `json:"layoutHash"`
-	Span           Span         `json:"span"`
+	ID                string         `json:"id"`
+	Name              string         `json:"name"`
+	Kind              string         `json:"kind"` // "class" | "value" | "component" | "interface" | "struct_lit" | "tuple" | "tagged_union"
+	ModulePath        string         `json:"modulePath"`
+	NumericTypeID     int            `json:"numericTypeId"`
+	BaseClass         string         `json:"baseClass,omitempty"`
+	Implements        []string       `json:"implements,omitempty"`
+	IsAbi             bool           `json:"isAbi,omitempty"`
+	Fields            []Field        `json:"fields"`
+	StaticFields      []Field        `json:"staticFields,omitempty"`
+	Methods           []MethodSlot   `json:"methods,omitempty"`
+	ConstructorID     string         `json:"constructorId,omitempty"`
+	ImplementingID    []string       `json:"implementingClasses,omitempty"` // for interfaces: concrete class IDs
+	DiscriminantField string         `json:"discriminantField,omitempty"`
+	DiscriminantBits  uint16         `json:"discriminantBits,omitempty"`
+	Variants          []UnionVariant `json:"variants,omitempty"`
+	LayoutHash        string         `json:"layoutHash"`
+	Span              Span           `json:"span"`
 }
 
 type Global struct {
@@ -127,6 +157,14 @@ type EcsSystem struct {
 	WithoutComponents []EcsFilterComponent `json:"withoutComponents,omitempty"`
 	ChangedComponents []EcsFilterComponent `json:"changedComponents,omitempty"`
 	ScalarParam       []Param              `json:"scalarParams,omitempty"`
+	Stage             string               `json:"stage,omitempty"`
+	Before            []string             `json:"before,omitempty"`
+	After             []string             `json:"after,omitempty"`
+	OnAdd             string               `json:"onAdd,omitempty"`
+	OnRemove          string               `json:"onRemove,omitempty"`
+	HierarchyRelation string               `json:"hierarchyRelation,omitempty"`
+	Pairs             []EcsFilterComponent `json:"pairs,omitempty"`
+	RollbackSafe      bool                 `json:"rollbackSafe,omitempty"`
 }
 
 type GpuBinding struct {
@@ -163,6 +201,7 @@ type Function struct {
 	ParentFnID        string     `json:"parentFnId,omitempty"`
 	Exported          bool       `json:"exported,omitempty"`
 	IsAbi             bool       `json:"isAbi,omitempty"`
+	IsGenerator       bool       `json:"isGenerator,omitempty"`
 	Params            []Param    `json:"params"`
 	ReturnType        string     `json:"returnType"`
 	Captures          []Capture  `json:"captures,omitempty"`
@@ -177,6 +216,7 @@ type Function struct {
 	CaptureLayoutHash string     `json:"captureLayoutHash"`
 	EcsSystem         *EcsSystem `json:"ecsSystem,omitempty"`
 	GpuKernel         *GpuKernel `json:"gpuKernel,omitempty"`
+	FnMeta            *FnMeta    `json:"fnMeta,omitempty"`
 	Body              []Stmt     `json:"body"`
 	Span              Span       `json:"span"`
 }
@@ -247,7 +287,9 @@ type Expr struct {
 	Props      []ObjProp `json:"props,omitempty"`
 	Prefix     bool      `json:"prefix,omitempty"`
 	Optional   bool      `json:"optional,omitempty"`
+	Delegate   bool      `json:"delegate,omitempty"`
 	ConvKind   string    `json:"convKind,omitempty"` // "checked"|"wrap"|"reinterpret"
+	TypeArgs   []string  `json:"typeArgs,omitempty"`
 	Span       Span      `json:"span"`
 }
 

@@ -519,13 +519,16 @@ func (c *hirCompiler) monomorphizeFunctionWithSlot(sym *ast.Symbol, decl *ast.No
 		}
 		c.monoFnCache[key] = fnID
 		fDecs, _ := extractOwnedDecorators(c.check, decl)
+		isGen := fd.AsteriskToken != nil
 		hf := &schema.Function{
-			ID:         fnID,
-			Name:       specName,
-			Kind:       "function",
-			ModulePath: sf.FileName(),
-			Markers:    extractFunctionMarkersForNode(c.check, decl, fDecs),
-			Span:       schema.NodeSpan(sf, decl),
+			ID:          fnID,
+			Name:        specName,
+			Kind:        "function",
+			ModulePath:  sf.FileName(),
+			IsGenerator: isGen,
+			Markers:     extractFunctionMarkersForNode(c.check, decl, fDecs),
+			FnMeta:      c.extractFunctionMeta(sf, decl, fDecs, isGen),
+			Span:        schema.NodeSpan(sf, decl),
 		}
 		if isAmbDecl {
 			hf.Effects = []string{"host_call"}
@@ -599,14 +602,17 @@ func (c *hirCompiler) monomorphizeFunctionWithSlot(sym *ast.Symbol, decl *ast.No
 		c.monoFnCache[key] = fnID
 		mDecs, _ := extractOwnedDecorators(c.check, decl)
 		mMarkers := extractFunctionMarkersForNode(c.check, decl, mDecs)
+		isGen := md.AsteriskToken != nil
 		hf := &schema.Function{
-			ID:         fnID,
-			Name:       ownerName + "#" + mname,
-			Kind:       "method",
-			ModulePath: sf.FileName(),
-			OwnerClass: ownerID,
-			Markers:    mMarkers,
-			Span:       schema.NodeSpan(sf, decl),
+			ID:          fnID,
+			Name:        ownerName + "#" + mname,
+			Kind:        "method",
+			ModulePath:  sf.FileName(),
+			OwnerClass:  ownerID,
+			IsGenerator: isGen,
+			Markers:     mMarkers,
+			FnMeta:      c.extractFunctionMeta(sf, decl, mDecs, isGen),
+			Span:        schema.NodeSpan(sf, decl),
 		}
 		if isAmbDecl {
 			hf.Effects = []string{"host_call"}

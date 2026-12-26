@@ -55,6 +55,9 @@ func (c *hirCompiler) isValuePlaneType(t string) bool {
 	if prelude.ScalarTypes[t] || prelude.IsVecMathType(t) {
 		return true
 	}
+	if c.isP0P1ValuePlaneType(t) {
+		return true
+	}
 	if baseID := c.readonlyViewBase[t]; baseID != "" && baseID != t {
 		return c.isValuePlaneType(baseID)
 	}
@@ -366,7 +369,27 @@ func (c *hirCompiler) isManagedRefType(t string) bool {
 		if part == "" || part == "undefined" || part == "null" || part == "void" || part == "never" || part == "unknown" {
 			continue
 		}
-		if prelude.ScalarTypes[part] || part == "StringView" || part == "ScratchArena" || part == "CommandBuffer" || prelude.IsByteViewType(part) || prelude.IsVecMathType(part) {
+		if prelude.ScalarTypes[part] || part == "StringView" || part == "ScratchArena" || part == "CommandBuffer" ||
+			part == "YieldWait" || part == "ChildOf" || part == "PrefabOf" ||
+			prelude.IsByteViewType(part) || prelude.IsVecMathType(part) ||
+			prelude.IsFixedPointType(part) || prelude.IsVecFxType(part) || prelude.IsPrngType(part) {
+			continue
+		}
+		if strings.HasPrefix(part, "Pair<") || strings.HasPrefix(part, "Lookup<") ||
+			strings.HasPrefix(part, "EventReader<") || strings.HasPrefix(part, "EventWriter<") ||
+			strings.HasPrefix(part, "Res<") || strings.HasPrefix(part, "ResMut<") {
+			continue
+		}
+		if el, _, ok := types.ParseTwoGenericArgs(part, "FixedArray"); ok {
+			if c.isManagedRefType(el) {
+				return true
+			}
+			continue
+		}
+		if y, r, ok := types.ParseTwoGenericArgs(part, "CoroStep"); ok {
+			if c.isManagedRefType(y) || c.isManagedRefType(r) {
+				return true
+			}
 			continue
 		}
 		if part == "string" || part == "Function" || strings.HasPrefix(part, "Array<") || strings.HasPrefix(part, "ReadonlyArray<") ||
@@ -429,8 +452,15 @@ func (c *hirCompiler) isManagedRefType(t string) bool {
 }
 
 func (c *hirCompiler) isAbiSafeType(t string) bool {
-	if prelude.ScalarTypes[t] || t == "StringView" || prelude.IsVecMathType(t) {
+	if prelude.ScalarTypes[t] || t == "StringView" || prelude.IsVecMathType(t) ||
+		prelude.IsFixedPointType(t) || prelude.IsVecFxType(t) || prelude.IsPrngType(t) || t == "YieldWait" {
 		return true
+	}
+	if elem, _, ok := types.ParseTwoGenericArgs(t, "FixedArray"); ok {
+		return c.isAbiSafeType(elem)
+	}
+	if y, r, ok := types.ParseTwoGenericArgs(t, "CoroStep"); ok {
+		return (y == "void" || c.isAbiSafeType(y)) && (r == "void" || c.isAbiSafeType(r))
 	}
 	if baseID := c.readonlyViewBase[t]; baseID != "" && baseID != t {
 		return c.isAbiSafeType(baseID)
@@ -444,7 +474,7 @@ func (c *hirCompiler) isAbiSafeType(t string) bool {
 	if _, ok := types.ParseGenericArg(t, "Handle"); ok {
 		return true
 	}
-	if td, ok := c.typeByID[t]; ok && (td.Kind == "value" || td.Kind == "component" || td.IsAbi) {
+	if td, ok := c.typeByID[t]; ok && (td.Kind == "value" || td.Kind == "component" || td.Kind == "tagged_union" || td.IsAbi) {
 		return true
 	}
 	return false

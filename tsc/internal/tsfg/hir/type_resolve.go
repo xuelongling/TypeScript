@@ -713,8 +713,15 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 			if refName == "ScratchByteWriter" {
 				return "ByteWriter"
 			}
-			if refName == "StringView" || refName == "ScratchArena" || refName == "CommandBuffer" || prelude.IsByteViewType(refName) || prelude.IsVecMathType(refName) {
+			if refName == "StringView" || refName == "ScratchArena" || refName == "CommandBuffer" ||
+				refName == "YieldWait" || refName == "ChildOf" || refName == "PrefabOf" ||
+				refName == "Uint8ArrayView" || refName == "Int32ArrayView" || refName == "Float32ArrayView" ||
+				prelude.IsFixedPointType(refName) || prelude.IsVecFxType(refName) || prelude.IsPrngType(refName) ||
+				prelude.IsByteViewType(refName) || prelude.IsVecMathType(refName) {
 				return refName
+			}
+			if refName == "FixedArray" {
+				return c.resolveFixedArrayTypeNode(tr, subst, depth)
 			}
 			if refName == "Object" {
 				return c.emptyObjectTypeID()
@@ -848,9 +855,25 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 				if len(typeArgs) == 1 {
 					return "Query<" + typeArgs[0] + ">"
 				}
-			case "Read", "Write", "With", "Without", "Changed":
+			case "Read", "Write", "With", "Without", "Changed",
+				"Lookup", "EventWriter", "EventReader", "Res", "ResMut", "DecodeResult":
 				if len(typeArgs) == 1 {
 					return refName + "<" + typeArgs[0] + ">"
+				}
+			case "Pair", "CoroStep":
+				if len(typeArgs) == 2 {
+					return refName + "<" + typeArgs[0] + "," + typeArgs[1] + ">"
+				}
+			case "Coroutine":
+				switch len(typeArgs) {
+				case 0:
+					return "Coroutine<YieldWait,void,void>"
+				case 1:
+					return "Coroutine<" + typeArgs[0] + ",void,void>"
+				case 2:
+					return "Coroutine<" + typeArgs[0] + "," + typeArgs[1] + ",void>"
+				default:
+					return "Coroutine<" + typeArgs[0] + "," + typeArgs[1] + "," + typeArgs[2] + ">"
 				}
 			}
 		}

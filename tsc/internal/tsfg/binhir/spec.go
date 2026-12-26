@@ -50,9 +50,14 @@ const (
 	SectSwitchCases uint32 = 23
 	SectObjProps    uint32 = 24
 	SectStmtRefs    uint32 = 25
-	SectExprRefs    uint32 = 26
-	SectCodeUnits   uint32 = 27
-	SectMaxID       uint32 = 27
+	SectExprRefs      uint32 = 26
+	SectCodeUnits     uint32 = 27
+	SectEcsSystemV3   uint32 = 28
+	SectFieldMeta     uint32 = 29
+	SectFnMeta        uint32 = 30
+	SectUnionVariants uint32 = 31
+	SectExprTypeArgs  uint32 = 32
+	SectMaxID         uint32 = 32
 
 	// Diagnostic phase hints.
 	DiagPhaseUnknown   uint8 = 0
@@ -88,9 +93,10 @@ const (
 
 	CaptureFlagMutable uint32 = 1 << 0
 
-	FnFlagExported uint32 = 1 << 0
-	FnFlagIsAbi    uint32 = 1 << 1
-	FnFlagNeedsEnv uint32 = 1 << 2
+	FnFlagExported  uint32 = 1 << 0
+	FnFlagIsAbi     uint32 = 1 << 1
+	FnFlagNeedsEnv  uint32 = 1 << 2
+	FnFlagGenerator uint32 = 1 << 3
 
 	StmtFlagMutable  uint32 = 1 << 0
 	StmtFlagCaptured uint32 = 1 << 1
@@ -102,6 +108,22 @@ const (
 	ExprFlagBoolVal  uint32 = 1 << 0
 	ExprFlagPrefix   uint32 = 1 << 1
 	ExprFlagOptional uint32 = 1 << 2
+	ExprFlagDelegate uint32 = 1 << 3
+
+	EcsV3FlagRollbackSafe uint32 = 1 << 0
+
+	FieldMetaNetSync        uint32 = 1 << 0
+	FieldMetaHasNetBits     uint32 = 1 << 1
+	FieldMetaHasNetQuantize uint32 = 1 << 2
+
+	FnMetaIsTest           uint32 = 1 << 0
+	FnMetaTestDualTier     uint32 = 1 << 1
+	FnMetaHasMaxFuel       uint32 = 1 << 2
+	FnMetaHasMaxAllocBytes uint32 = 1 << 3
+	FnMetaIsPropertyTest   uint32 = 1 << 4
+	FnMetaRollbackSafe     uint32 = 1 << 5
+	FnMetaIsCoroutine      uint32 = 1 << 6
+	FnMetaIsValueCoroutine uint32 = 1 << 7
 )
 
 // Fixed wire record byte sizes verified against binhir-format.h static_asserts.
@@ -126,8 +148,13 @@ const (
 	SwitchCaseRecBytes = 16
 	StmtRecBytes       = 116
 	ObjPropRecBytes    = 12
-	ExprRecBytes       = 116
-	ProgramRecBytes    = 44
+	ExprRecBytes         = 116
+	ProgramRecBytes      = 44
+	EcsSystemV3RecBytes  = 52
+	FieldMetaRecBytes    = 40
+	FnMetaRecBytes       = 32
+	UnionVariantRecBytes = 24
+	ExprTypeArgsRecBytes = 12
 )
 
 type spanRec struct {
@@ -418,6 +445,57 @@ type programRec struct {
 	staticSchemaHashStr uint32
 	abiHashStr          uint32
 	reserved            uint32
+}
+
+type ecsSystemV3Rec struct {
+	ecsSystemID     uint32
+	stageStr        uint32
+	beforeFirst     uint32
+	beforeCount     uint32
+	afterFirst      uint32
+	afterCount      uint32
+	onAddStr        uint32
+	onRemoveStr     uint32
+	hierarchyRelStr uint32
+	pairsFirst      uint32
+	pairsCount      uint32
+	flags           uint32
+	reserved        uint32
+}
+
+type fieldMetaRec struct {
+	fieldID   uint32
+	flags     uint32
+	netBits   uint32
+	reserved  uint32
+	quantMin  float64
+	quantMax  float64
+	quantStep float64
+}
+
+type fnMetaRec struct {
+	fnID          uint32
+	flags         uint32
+	maxFuel       uint64
+	maxAllocBytes uint64
+	propertyRuns  uint32
+	reserved      uint32
+}
+
+type unionVariantRec struct {
+	typeID           uint32
+	discriminantStr  uint32
+	discriminantBits uint16
+	variantIndex     uint16
+	variantNameStr   uint32
+	tagValue         int32
+	variantTypeStr   uint32
+}
+
+type exprTypeArgsRec struct {
+	exprID         uint32
+	typeArgsFirst  uint32
+	typeArgsCount  uint32
 }
 
 func encodeDiagPhase(phase string) uint8 {

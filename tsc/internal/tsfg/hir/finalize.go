@@ -20,6 +20,7 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *schema.Program {
 	}
 	c.checkValuePlaneLayoutCycles()
 	c.populateInterfaceImplementors()
+	c.synthesizeValueTaggedUnions()
 
 	// 1a. Collect closure/fn_ref targets assigned into function-typed class, supertype, object-literal fields,
 	//     and mutable globals, and synthesize real vtable bridge methods whenever an implementing class or

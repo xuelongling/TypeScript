@@ -53,9 +53,14 @@ type encoder struct {
 	gpuShared   []gpuSharedRec
 	switchCases []switchCaseRec
 	objProps    []objPropRec
-	stmtRefs    []uint32
-	exprRefs    []uint32
-	codeUnits   []uint16
+	stmtRefs      []uint32
+	exprRefs      []uint32
+	codeUnits     []uint16
+	ecsSystemsV3  []ecsSystemV3Rec
+	fieldMetas    []fieldMetaRec
+	fnMetas       []fnMetaRec
+	unionVariants []unionVariantRec
+	exprTypeArgs  []exprTypeArgsRec
 }
 
 func newEncoder() *encoder {
@@ -304,6 +309,14 @@ func (e *encoder) sortAndRemapStrings() {
 		es := &e.ecsSystems[i]
 		es.nameStr, es.queryParamStr, es.commandParamStr = m(es.nameStr), m(es.queryParamStr), m(es.commandParamStr)
 	}
+	for i := range e.ecsSystemsV3 {
+		es := &e.ecsSystemsV3[i]
+		es.stageStr, es.onAddStr, es.onRemoveStr, es.hierarchyRelStr = m(es.stageStr), m(es.onAddStr), m(es.onRemoveStr), m(es.hierarchyRelStr)
+	}
+	for i := range e.unionVariants {
+		uv := &e.unionVariants[i]
+		uv.discriminantStr, uv.variantNameStr, uv.variantTypeStr = m(uv.discriminantStr), m(uv.variantNameStr), m(uv.variantTypeStr)
+	}
 	for i := range e.gpuBindings {
 		gb := &e.gpuBindings[i]
 		gb.nameStr, gb.addressSpaceStr, gb.elementTypeStr = m(gb.nameStr), m(gb.addressSpaceStr), m(gb.elementTypeStr)
@@ -390,6 +403,11 @@ func (e *encoder) finish(hdrFlags uint64) ([]byte, error) {
 	add(SectStmtRefs, len(e.stmtRefs), serializeUint32s(e.stmtRefs))
 	add(SectExprRefs, len(e.exprRefs), serializeUint32s(e.exprRefs))
 	add(SectCodeUnits, len(e.codeUnits), serializeUint16s(e.codeUnits))
+	add(SectEcsSystemV3, len(e.ecsSystemsV3), e.serializeEcsSystemsV3())
+	add(SectFieldMeta, len(e.fieldMetas), e.serializeFieldMetas())
+	add(SectFnMeta, len(e.fnMetas), e.serializeFnMetas())
+	add(SectUnionVariants, len(e.unionVariants), e.serializeUnionVariants())
+	add(SectExprTypeArgs, len(e.exprTypeArgs), e.serializeExprTypeArgs())
 
 	// Compute 4-byte aligned offsets and total size.
 	dirBytes := len(blobs) * SectionEntryBytes

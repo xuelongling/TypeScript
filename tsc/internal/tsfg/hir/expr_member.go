@@ -766,7 +766,12 @@ func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, s
 						return &schema.Expr{Kind: "float_lit", Type: "f64", FloatVal: "-9007199254740991", FloatBits: "c33fffffffffffff", Span: sp}
 					}
 				}
-				if baseName == "Math" || baseName == "Number" || baseName == "console" {
+				if baseName == "Stage" {
+					if res, ok := c.tryLowerStageConst(prop, sp); ok {
+						return res
+					}
+				}
+				if baseName == "Math" || baseName == "Number" || baseName == "console" || baseName == "JsonCodec" || baseName == "BinaryCodec" {
 					c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
 						fmt.Sprintf("prelude intrinsic '%s.%s' must be called directly, not passed as a first-class value", baseName, prop), fb.file, node)
 					return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
@@ -1002,6 +1007,9 @@ func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, s
 		}
 	}
 	if res, ok := c.tryLowerVecScratchPropAccess(baseType, prop, recv, optional, sp); ok {
+		return res
+	}
+	if res, ok := c.tryLowerP0P1PropAccess(baseType, prop, recv, optional, sp); ok {
 		return res
 	}
 	if prop == "byteLength" && baseType == "StringView" {

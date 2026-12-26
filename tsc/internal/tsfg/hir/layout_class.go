@@ -1039,14 +1039,16 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 					td.Fields[idx].Readonly = schema.HasReadonlyModifier(member)
 				}
 			} else {
-				td.Fields = append(td.Fields, schema.Field{
+				fld := schema.Field{
 					Name:     fname,
 					Type:     ft,
 					Index:    len(td.Fields),
 					Readonly: schema.HasReadonlyModifier(member),
 					Optional: pd.QuestionToken() != nil,
 					Span:     schema.NodeSpan(sf, member),
-				})
+				}
+				c.populateFieldNetMeta(sf, member, &fld)
+				td.Fields = append(td.Fields, fld)
 			}
 			if !schema.HasStaticModifier(member) {
 				if tags, okLit := c.extractTypeNodeLiteralTags(pd.Type, c.activeLitSubst, 0); okLit && len(tags) > 0 {
@@ -1297,18 +1299,23 @@ func (c *hirCompiler) populateSingleClassHeader(sf *ast.SourceFile, stmt *ast.No
 			}
 			fnID := fmt.Sprintf("%s:%s:%s#%s", prefix, sf.FileName(), td.Name, mname)
 			var markers []string
+			var fnMeta *schema.FnMeta
+			isGen := member.Kind == ast.KindMethodDeclaration && member.AsMethodDeclaration().AsteriskToken != nil
 			if kind == "static_method" || kind == "method" {
 				mDecs, _ := extractOwnedDecorators(c.check, member)
 				markers = extractFunctionMarkersForNode(c.check, member, mDecs)
+				fnMeta = c.extractFunctionMeta(sf, member, mDecs, isGen)
 			}
 			hf := &schema.Function{
-				ID:         fnID,
-				Name:       td.Name + "#" + mname,
-				Kind:       kind,
-				ModulePath: sf.FileName(),
-				OwnerClass: td.ID,
-				Markers:    markers,
-				Span:       schema.NodeSpan(sf, member),
+				ID:          fnID,
+				Name:        td.Name + "#" + mname,
+				Kind:        kind,
+				ModulePath:  sf.FileName(),
+				OwnerClass:  td.ID,
+				IsGenerator: isGen,
+				Markers:     markers,
+				FnMeta:      fnMeta,
+				Span:        schema.NodeSpan(sf, member),
 			}
 			if kind != "static_method" && kind != "static_getter" && kind != "static_setter" {
 				hf.Params = append(hf.Params, schema.Param{Name: "this", Type: td.ID, Span: schema.NodeSpan(sf, member)})

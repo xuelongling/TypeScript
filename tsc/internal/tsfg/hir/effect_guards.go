@@ -114,7 +114,9 @@ func (c *hirCompiler) requiresValueBox(srcTy, targetTy string) bool {
 func (c *hirCompiler) isManagedHeapRefType(ty string) bool {
 	if ty == "" || ty == "void" || ty == "never" || ty == "null" || ty == "undefined" ||
 		ty == "bool" || ty == "boolean" || ty == "StringView" || ty == "ScratchArena" || ty == "CommandBuffer" ||
-		prelude.ScalarTypes[ty] || prelude.IsVecMathType(ty) || prelude.IsByteViewType(ty) {
+		ty == "YieldWait" || ty == "ChildOf" || ty == "PrefabOf" ||
+		prelude.ScalarTypes[ty] || prelude.IsVecMathType(ty) || prelude.IsByteViewType(ty) ||
+		prelude.IsFixedPointType(ty) || prelude.IsVecFxType(ty) || prelude.IsPrngType(ty) {
 		return false
 	}
 	if base := c.readonlyViewBase[ty]; base != "" && base != ty {
@@ -137,8 +139,17 @@ func (c *hirCompiler) isManagedHeapRefType(ty string) bool {
 		strings.HasPrefix(clean, "ScratchSpan<") || strings.HasPrefix(clean, "ReadScratchSpan<") ||
 		strings.HasPrefix(clean, "Handle<") || strings.HasPrefix(clean, "Query<") ||
 		strings.HasPrefix(clean, "StorageBuffer<") || strings.HasPrefix(clean, "StorageReadBuffer<") ||
-		strings.HasPrefix(clean, "UniformBuffer<") || strings.HasPrefix(clean, "WorkgroupShared<") {
+		strings.HasPrefix(clean, "UniformBuffer<") || strings.HasPrefix(clean, "WorkgroupShared<") ||
+		strings.HasPrefix(clean, "Pair<") || strings.HasPrefix(clean, "Lookup<") ||
+		strings.HasPrefix(clean, "EventReader<") || strings.HasPrefix(clean, "EventWriter<") ||
+		strings.HasPrefix(clean, "Res<") || strings.HasPrefix(clean, "ResMut<") {
 		return false
+	}
+	if el, _, ok := types.ParseTwoGenericArgs(clean, "FixedArray"); ok {
+		return c.isManagedHeapRefType(el)
+	}
+	if y, r, ok := types.ParseTwoGenericArgs(clean, "CoroStep"); ok {
+		return c.isManagedHeapRefType(y) || c.isManagedHeapRefType(r)
 	}
 	if strings.HasPrefix(clean, "Array<") || strings.HasPrefix(clean, "ReadonlyArray<") ||
 		strings.HasPrefix(clean, "Map<") || strings.HasPrefix(clean, "ReadonlyMap<") ||
@@ -153,7 +164,7 @@ func (c *hirCompiler) isManagedHeapRefType(ty string) bool {
 		clean = base
 	}
 	if td := c.typeByID[clean]; td != nil {
-		return td.Kind != "value" && td.Kind != "component"
+		return td.Kind != "value" && td.Kind != "component" && td.Kind != "tagged_union"
 	}
 	return !c.isValuePlaneType(clean)
 }

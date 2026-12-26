@@ -60,6 +60,12 @@ func (c *hirCompiler) resolveElemAccessType(baseType string, constIdx int, hasCo
 		} else if elem, ok := types.ParseGenericArg(arm, "WorkgroupShared"); ok {
 			isIndexed = true
 			armElems = append(armElems, elem)
+		} else if elem, _, ok := types.ParseTwoGenericArgs(arm, "FixedArray"); ok {
+			isIndexed = true
+			armElems = append(armElems, elem)
+		} else if elem, ok := prelude.TypedArrayViewElem(arm); ok {
+			isIndexed = true
+			armElems = append(armElems, elem)
 		} else if arm == "string" {
 			isIndexed = true
 			hasString = true
