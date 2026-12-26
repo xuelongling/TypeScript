@@ -530,6 +530,11 @@ func (c *hirCompiler) collectDirectGuardEffects() map[string]map[string]directEf
 		if strings.HasPrefix(hf.ID, "extern:") {
 			recordHit(hf.ID, effectHostIO, "host_io", hf.Span, hf.Span)
 		}
+		// Form A managed coroutine factories allocate a GC-managed coroutine frame.
+		if (hf.IsGenerator || hasFunctionMarker(hf, MarkerCoroutine)) &&
+			(hf.FnMeta == nil || !hf.FnMeta.IsValueCoroutine) {
+			recordHit(hf.ID, effectHeapAlloc, "coro_frame_alloc", hf.Span, hf.Span)
+		}
 		// Outer function captured environment allocation (`NeedsEnv == true` -> `alloc_env`).
 		if hf.NeedsEnv || len(hf.OwnEnvSlots) > 0 {
 			envSp := hf.Span
@@ -632,12 +637,28 @@ func (c *hirCompiler) collectDirectGuardEffects() map[string]map[string]directEf
 				if c.callArgsRequireValueBox(e, externParams) {
 					recordHit(hf.ID, effectHeapAlloc, "value_box", e.Span, hf.Span)
 				}
+				if e.Op == "stepCoro" && len(e.Args) > 0 && e.Args[0] != nil {
+					if y, r, n, ok := parseCoroutineArgs(e.Args[0].Type); ok &&
+						(c.isManagedHeapRefType(y) || c.isManagedHeapRefType(r) || c.isManagedHeapRefType(n)) {
+						recordHit(hf.ID, effectGcTouch, "stepCoro", e.Span, hf.Span)
+					}
+				}
 			case "method_call", "super_method", "super_ctor":
 				if strings.HasPrefix(e.Target, "extern:") {
 					recordHit(hf.ID, effectHostIO, "host_io", e.Span, hf.Span)
 				}
 				if c.callArgsRequireValueBox(e, externParams) {
 					recordHit(hf.ID, effectHeapAlloc, "value_box", e.Span, hf.Span)
+				}
+				if e.Kind == "method_call" && (e.Op == "stepRaw" || e.Op == "tickIfReady") {
+					coroTy := e.OwnerType
+					if coroTy == "" && e.Receiver != nil {
+						coroTy = e.Receiver.Type
+					}
+					if y, r, n, ok := parseCoroutineArgs(coroTy); ok &&
+						(c.isManagedHeapRefType(y) || c.isManagedHeapRefType(r) || c.isManagedHeapRefType(n)) {
+						recordHit(hf.ID, effectGcTouch, e.Op, e.Span, hf.Span)
+					}
 				}
 			case "call_indirect", "opt_call":
 				if strings.HasPrefix(e.Target, "extern:") {
@@ -878,8 +899,11 @@ func (c *hirCompiler) enforceEffectGuardMarkers(directHits map[string]map[string
 		if hf == nil || len(hf.Markers) == 0 {
 			continue
 		}
+		hasRollback := hasFunctionMarker(hf, MarkerRollbackSafe) || (hf.FnMeta != nil && hf.FnMeta.RollbackSafe)
 		for _, g := range guards {
-			if !hasFunctionMarker(hf, g.marker) {
+			explicitMarker := hasFunctionMarker(hf, g.marker)
+			impliedByRollback := hasRollback && (g.marker == "no_alloc" || g.marker == "no_gc")
+			if !explicitMarker && !impliedByRollback {
 				continue
 			}
 			if !slices.Contains(hf.Effects, g.effect) {
@@ -910,12 +934,16 @@ func (c *hirCompiler) enforceEffectGuardMarkers(directHits map[string]map[string
 					}
 				}
 			}
+			guardLabel := "@" + g.marker
+			if !explicitMarker && impliedByRollback {
+				guardLabel = "@" + MarkerRollbackSafe
+			}
 			c.appendDiag(schema.Diagnostic{
 				Code:     g.code,
 				RuleID:   "r03-effect-guards",
 				Phase:    "semantic",
 				Severity: "error",
-				Message:  fmt.Sprintf("@%s function '%s' violates %s guard: %s", g.marker, hf.Name, g.effect, detail),
+				Message:  fmt.Sprintf("%s function '%s' violates %s guard: %s", guardLabel, hf.Name, g.effect, detail),
 				Span:     sp,
 			})
 		}

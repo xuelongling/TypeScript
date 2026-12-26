@@ -565,7 +565,19 @@ func (c *Checker) checkEcsQueryRowEscapes(hf *schema.Function, transitiveCapture
 			hasQueryLoop = true
 		}
 	}, nil)
-	if !hasQueryLoop {
+	lookupParams := map[string]bool{}
+	for _, p := range hf.Params {
+		if inner, ok := types.ParseGenericArg(strings.TrimSpace(p.Type), "Lookup"); ok {
+			if _, isR := types.ParseGenericArg(inner, "Read"); isR {
+				lookupParams[p.Name] = true
+			} else if _, isW := types.ParseGenericArg(inner, "Write"); isW {
+				lookupParams[p.Name] = true
+			} else if inner != "" {
+				lookupParams[p.Name] = true
+			}
+		}
+	}
+	if !hasQueryLoop && len(lookupParams) == 0 {
 		return
 	}
 
@@ -591,11 +603,39 @@ func (c *Checker) checkEcsQueryRowEscapes(hf *schema.Function, transitiveCapture
 		return dst
 	}
 
+	unwrapNonNull := func(sub *schema.Expr) *schema.Expr {
+		for sub != nil && sub.Kind == "non_null" {
+			sub = sub.Left
+		}
+		return sub
+	}
+	isNullishLit := func(sub *schema.Expr) bool {
+		sub = unwrapNonNull(sub)
+		return sub != nil && (sub.Kind == "undef" || sub.Kind == "null")
+	}
+	isLookupCall := func(sub *schema.Expr) bool {
+		sub = unwrapNonNull(sub)
+		if sub == nil || sub.Kind != "method_call" {
+			return false
+		}
+		if sub.Op != "lookup_get" && sub.Op != "lookup_get_or_trap" {
+			return false
+		}
+		if sub.Receiver == nil {
+			return false
+		}
+		if (sub.Receiver.Kind == "local" || sub.Receiver.Kind == "env_var") && lookupParams[sub.Receiver.Name] {
+			return true
+		}
+		_, isLookup := types.ParseGenericArg(strings.TrimSpace(sub.OwnerType), "Lookup")
+		return isLookup
+	}
+
 	reportedClosures := map[string]bool{}
 
-	var checkExpr func(e *schema.Expr, rows map[string]bool)
-	checkExpr = func(e *schema.Expr, rows map[string]bool) {
-		if e == nil || len(rows) == 0 {
+	var checkExpr func(e *schema.Expr, rows, lookupRows map[string]bool)
+	checkExpr = func(e *schema.Expr, rows, lookupRows map[string]bool) {
+		if e == nil || (len(rows) == 0 && len(lookupRows) == 0 && len(lookupParams) == 0) {
 			return
 		}
 		isRowRef := func(sub *schema.Expr) (string, bool) {
@@ -607,28 +647,105 @@ func (c *Checker) checkEcsQueryRowEscapes(hf *schema.Function, transitiveCapture
 			}
 			return "", false
 		}
+		isLookupRowRef := func(sub *schema.Expr) (string, bool) {
+			sub = unwrapNonNull(sub)
+			if sub == nil {
+				return "", false
+			}
+			if (sub.Kind == "local" || (sub.Kind == "env_var" && sub.EnvDepth == 0)) && lookupRows[sub.Name] {
+				return sub.Name, true
+			}
+			return "", false
+		}
 
 		switch e.Kind {
 		case "prop_get":
-			// Whitelist: direct field read `c0.x`.
+			// Whitelist: direct field read `c0.x` or `lookupRow.x` or `lookup.getOrTrap(h).x`.
 			if _, ok := isRowRef(e.Receiver); ok {
 				return
 			}
-			checkExpr(e.Receiver, rows)
+			if _, ok := isLookupRowRef(e.Receiver); ok {
+				return
+			}
+			if recv := unwrapNonNull(e.Receiver); isLookupCall(recv) {
+				for _, a := range recv.Args {
+					checkExpr(a, rows, lookupRows)
+				}
+				return
+			}
+			checkExpr(e.Receiver, rows, lookupRows)
 			return
 		case "prop_set":
-			// Whitelist: direct field write `c0.x = expr` / `c0.x += expr` (Write<T> mutability enforced by type checker).
+			// Whitelist: direct field write `c0.x = expr` / `lookupRow.x = expr` / `lookup.getOrTrap(h).x = expr`.
 			if _, ok := isRowRef(e.Receiver); ok {
-				checkExpr(e.Right, rows)
+				checkExpr(e.Right, rows, lookupRows)
 				return
 			}
-			checkExpr(e.Receiver, rows)
-			checkExpr(e.Right, rows)
+			if _, ok := isLookupRowRef(e.Receiver); ok {
+				checkExpr(e.Right, rows, lookupRows)
+				return
+			}
+			if recv := unwrapNonNull(e.Receiver); isLookupCall(recv) {
+				for _, a := range recv.Args {
+					checkExpr(a, rows, lookupRows)
+				}
+				checkExpr(e.Right, rows, lookupRows)
+				return
+			}
+			checkExpr(e.Receiver, rows, lookupRows)
+			checkExpr(e.Right, rows, lookupRows)
 			return
+		case "binary":
+			if e.Op == "===" || e.Op == "!==" || e.Op == "==" || e.Op == "!=" {
+				if isNullishLit(e.Right) {
+					if _, ok := isLookupRowRef(e.Left); ok {
+						return
+					}
+					if lc := unwrapNonNull(e.Left); isLookupCall(lc) {
+						for _, a := range lc.Args {
+							checkExpr(a, rows, lookupRows)
+						}
+						return
+					}
+				}
+				if isNullishLit(e.Left) {
+					if _, ok := isLookupRowRef(e.Right); ok {
+						return
+					}
+					if lc := unwrapNonNull(e.Right); isLookupCall(lc) {
+						for _, a := range lc.Args {
+							checkExpr(a, rows, lookupRows)
+						}
+						return
+					}
+				}
+			}
+		case "unary":
+			if e.Op == "!" {
+				if _, ok := isLookupRowRef(e.Left); ok {
+					return
+				}
+			}
+		case "method_call":
+			if isLookupCall(e) {
+				emitRowEscape(
+					fmt.Sprintf("ECS lookup component reference from '%s' cannot escape direct field read/write inside @system", e.Name),
+					e.Span,
+				)
+				for _, a := range e.Args {
+					checkExpr(a, rows, lookupRows)
+				}
+				return
+			}
 		case "local", "env_var":
 			if name, ok := isRowRef(e); ok {
 				emitRowEscape(
 					fmt.Sprintf("ECS query row binding '%s' cannot escape direct field read/write inside query loop", name),
+					e.Span,
+				)
+			} else if name, ok := isLookupRowRef(e); ok {
+				emitRowEscape(
+					fmt.Sprintf("ECS lookup row binding '%s' cannot escape direct field read/write inside @system", name),
 					e.Span,
 				)
 			}
@@ -636,7 +753,7 @@ func (c *Checker) checkEcsQueryRowEscapes(hf *schema.Function, transitiveCapture
 		case "closure":
 			if e.Target != "" {
 				for _, cv := range transitiveCaptures[e.Target] {
-					if rows[cv.Name] {
+					if rows[cv.Name] || lookupRows[cv.Name] {
 						reportedClosures[e.Target] = true
 						emitRowEscape(
 							fmt.Sprintf("closure cannot capture ECS query row binding '%s'; query component references cannot escape the query loop", cv.Name),
@@ -649,7 +766,7 @@ func (c *Checker) checkEcsQueryRowEscapes(hf *schema.Function, transitiveCapture
 		case "call":
 			if e.Target != "" && !reportedClosures[e.Target] {
 				for _, cv := range transitiveCaptures[e.Target] {
-					if rows[cv.Name] {
+					if rows[cv.Name] || lookupRows[cv.Name] {
 						reportedClosures[e.Target] = true
 						emitRowEscape(
 							fmt.Sprintf("call to nested function '%s' captures ECS query row binding '%s'; query component references cannot escape the query loop", e.Name, cv.Name),
@@ -660,107 +777,146 @@ func (c *Checker) checkEcsQueryRowEscapes(hf *schema.Function, transitiveCapture
 			}
 		}
 
-		checkExpr(e.Left, rows)
-		checkExpr(e.Right, rows)
-		checkExpr(e.Cond, rows)
-		checkExpr(e.Then, rows)
-		checkExpr(e.Else, rows)
-		checkExpr(e.Receiver, rows)
+		checkExpr(e.Left, rows, lookupRows)
+		checkExpr(e.Right, rows, lookupRows)
+		checkExpr(e.Cond, rows, lookupRows)
+		checkExpr(e.Then, rows, lookupRows)
+		checkExpr(e.Else, rows, lookupRows)
+		checkExpr(e.Receiver, rows, lookupRows)
 		for _, a := range e.Args {
-			checkExpr(a, rows)
+			checkExpr(a, rows, lookupRows)
 		}
 		for _, p := range e.Props {
-			checkExpr(p.Value, rows)
+			checkExpr(p.Value, rows, lookupRows)
 		}
 	}
 
-	var checkStmts func(stmts []schema.Stmt, rows map[string]bool)
-	var checkStmt func(st *schema.Stmt, rows map[string]bool)
-	checkStmts = func(stmts []schema.Stmt, rows map[string]bool) {
+	var checkStmts func(stmts []schema.Stmt, rows, lookupRows map[string]bool)
+	var checkStmt func(st *schema.Stmt, rows, lookupRows map[string]bool)
+	checkStmts = func(stmts []schema.Stmt, rows, lookupRows map[string]bool) {
 		cur := cloneRows(rows)
+		curLookup := cloneRows(lookupRows)
 		for i := range stmts {
-			checkStmt(&stmts[i], cur)
+			checkStmt(&stmts[i], cur, curLookup)
 		}
 	}
-	checkStmt = func(st *schema.Stmt, rows map[string]bool) {
+	checkStmt = func(st *schema.Stmt, rows, lookupRows map[string]bool) {
 		if st == nil {
 			return
 		}
 		switch st.Kind {
 		case "ecs_for_query":
-			checkExpr(st.Expr, rows)
+			checkExpr(st.Expr, rows, lookupRows)
 			loopRows := cloneRows(rows)
+			loopLookup := cloneRows(lookupRows)
 			for _, iv := range st.IterVars {
 				if iv != "" {
 					loopRows[iv] = true
+					delete(loopLookup, iv)
 				}
 			}
-			checkStmts(st.Body, loopRows)
+			checkStmts(st.Body, loopRows, loopLookup)
 		case "var":
-			checkExpr(st.Expr, rows)
-			if st.Name != "" {
-				delete(rows, st.Name)
+			if lc := unwrapNonNull(st.Expr); isLookupCall(lc) {
+				for _, a := range lc.Args {
+					checkExpr(a, rows, lookupRows)
+				}
+				if st.Name != "" {
+					delete(rows, st.Name)
+					lookupRows[st.Name] = true
+				}
+			} else {
+				checkExpr(st.Expr, rows, lookupRows)
+				if st.Name != "" {
+					delete(rows, st.Name)
+					delete(lookupRows, st.Name)
+				}
 			}
 		case "expr", "return", "throw":
-			checkExpr(st.Expr, rows)
+			checkExpr(st.Expr, rows, lookupRows)
 		case "if":
-			checkExpr(st.Cond, rows)
-			checkStmts(st.Then, rows)
-			checkStmts(st.Else, rows)
+			if _, ok := func() (string, bool) {
+				sub := unwrapNonNull(st.Cond)
+				if sub != nil && (sub.Kind == "local" || (sub.Kind == "env_var" && sub.EnvDepth == 0)) && lookupRows[sub.Name] {
+					return sub.Name, true
+				}
+				return "", false
+			}(); !ok {
+				checkExpr(st.Cond, rows, lookupRows)
+			}
+			checkStmts(st.Then, rows, lookupRows)
+			checkStmts(st.Else, rows, lookupRows)
 		case "while", "do_while":
-			checkExpr(st.Cond, rows)
-			checkStmts(st.Body, rows)
+			if _, ok := func() (string, bool) {
+				sub := unwrapNonNull(st.Cond)
+				if sub != nil && (sub.Kind == "local" || (sub.Kind == "env_var" && sub.EnvDepth == 0)) && lookupRows[sub.Name] {
+					return sub.Name, true
+				}
+				return "", false
+			}(); !ok {
+				checkExpr(st.Cond, rows, lookupRows)
+			}
+			checkStmts(st.Body, rows, lookupRows)
 		case "for":
 			loopRows := cloneRows(rows)
+			loopLookup := cloneRows(lookupRows)
 			if st.Init != nil {
-				checkStmt(st.Init, loopRows)
+				checkStmt(st.Init, loopRows, loopLookup)
 			}
-			checkExpr(st.Cond, loopRows)
-			checkExpr(st.Update, loopRows)
-			checkStmts(st.Body, loopRows)
+			checkExpr(st.Cond, loopRows, loopLookup)
+			checkExpr(st.Update, loopRows, loopLookup)
+			checkStmts(st.Body, loopRows, loopLookup)
 		case "for_of":
-			checkExpr(st.Expr, rows)
+			checkExpr(st.Expr, rows, lookupRows)
 			loopRows := cloneRows(rows)
+			loopLookup := cloneRows(lookupRows)
 			if st.Name != "" {
 				delete(loopRows, st.Name)
+				delete(loopLookup, st.Name)
 			}
 			for _, iv := range st.IterVars {
 				if iv != "" {
 					delete(loopRows, iv)
+					delete(loopLookup, iv)
 				}
 			}
-			checkStmts(st.Body, loopRows)
+			checkStmts(st.Body, loopRows, loopLookup)
 		case "block", "labeled":
-			checkStmts(st.Body, rows)
+			checkStmts(st.Body, rows, lookupRows)
 		case "scratch_scope":
 			bodyRows := cloneRows(rows)
+			bodyLookup := cloneRows(lookupRows)
 			if st.Name != "" {
 				delete(bodyRows, st.Name)
+				delete(bodyLookup, st.Name)
 			}
-			checkStmts(st.Body, bodyRows)
+			checkStmts(st.Body, bodyRows, bodyLookup)
 		case "switch":
-			checkExpr(st.Expr, rows)
+			checkExpr(st.Expr, rows, lookupRows)
 			swRows := cloneRows(rows)
+			swLookup := cloneRows(lookupRows)
 			for i := range st.Cases {
-				checkExpr(st.Cases[i].Test, swRows)
+				checkExpr(st.Cases[i].Test, swRows, swLookup)
 				for j := range st.Cases[i].Body {
-					checkStmt(&st.Cases[i].Body[j], swRows)
+					checkStmt(&st.Cases[i].Body[j], swRows, swLookup)
 				}
 			}
 		case "try":
-			checkStmts(st.Body, rows)
+			checkStmts(st.Body, rows, lookupRows)
 			if st.HasCatch {
 				catchRows := cloneRows(rows)
+				catchLookup := cloneRows(lookupRows)
 				if st.CatchVar != "" {
 					delete(catchRows, st.CatchVar)
+					delete(catchLookup, st.CatchVar)
 				}
-				checkStmts(st.CatchBody, catchRows)
+				checkStmts(st.CatchBody, catchRows, catchLookup)
 			}
-			checkStmts(st.Finally, rows)
+			checkStmts(st.Finally, rows, lookupRows)
 		}
 	}
 
-	checkStmts(hf.Body, map[string]bool{})
+	checkStmts(hf.Body, map[string]bool{}, map[string]bool{})
 }
 
 func (c *Checker) computeTransitiveClosureCaptures() map[string][]schema.Capture {

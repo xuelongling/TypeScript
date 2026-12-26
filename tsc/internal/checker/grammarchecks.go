@@ -2209,24 +2209,20 @@ func (c *Checker) isOwnedSystemDecorator(node, decorator *ast.Node) bool {
 		return false
 	}
 	expr := decorator.AsDecorator().Expression
+	isCall := false
 	if expr.Kind == ast.KindCallExpression {
 		callee := expr.AsCallExpression().Expression
 		if callee == nil || callee.Kind != ast.KindIdentifier {
 			return false
 		}
-		switch callee.Text() {
-		case "gpu_kernel", "interpreted", "system", "stage", "on_add", "on_remove",
-			"hierarchy_propagate", "test_dual_tier", "max_fuel", "max_alloc_bytes", "property_test":
-		default:
-			return false
-		}
+		isCall = true
 		expr = callee
 	}
 	if expr.Kind != ast.KindIdentifier && expr.Kind != ast.KindPropertyAccessExpression {
 		return false
 	}
 	// Allow @component on a function declaration only when paired with @coroutine (Form B value-plane coroutine component).
-	if expr.Kind == ast.KindIdentifier && expr.Text() == "component" {
+	if !isCall && expr.Kind == ast.KindIdentifier && expr.Text() == "component" {
 		hasCoro := false
 		for _, other := range node.Decorators() {
 			oExpr := other.AsDecorator().Expression
@@ -2249,7 +2245,16 @@ func (c *Checker) isOwnedSystemDecorator(node, decorator *ast.Node) bool {
 	if symbol == nil || len(symbol.Declarations) == 0 {
 		return false
 	}
-	if owner, ok := c.program.(interface{ IsOwnedTsfgFunctionDecorator(*ast.Node) bool }); ok {
+	if isCall {
+		if owner, ok := c.program.(interface{ IsOwnedTsfgCallableDecorator(*ast.Node) bool }); ok {
+			for _, decl := range symbol.Declarations {
+				if !owner.IsOwnedTsfgCallableDecorator(decl) {
+					return false
+				}
+			}
+			return true
+		}
+	} else if owner, ok := c.program.(interface{ IsOwnedTsfgFunctionDecorator(*ast.Node) bool }); ok {
 		allOwned := true
 		for _, decl := range symbol.Declarations {
 			if !owner.IsOwnedTsfgFunctionDecorator(decl) {

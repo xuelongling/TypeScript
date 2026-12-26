@@ -28,6 +28,7 @@ import (
 	"github.com/microsoft/typescript-go/internal/sourcemap"
 	"github.com/microsoft/typescript-go/internal/symlinks"
 	"github.com/microsoft/typescript-go/internal/tracing"
+	"github.com/microsoft/typescript-go/internal/tsfg/prelude"
 	"github.com/microsoft/typescript-go/internal/tsoptions"
 	"github.com/microsoft/typescript-go/internal/tspath"
 )
@@ -2228,11 +2229,7 @@ func (p *Program) TsfgPreludePath() string {
 }
 
 // IsOwnedTsfgFunctionDecorator returns true if decl is one of the admitted
-// compile-time function markers (`system`, `gpu_kernel`, `abi`, `no_alloc`,
-// `no_gc`, `no_host_io`, `must_use`, `interpreted`, `coroutine`, `stage`,
-// `on_add`, `on_remove`, `hierarchy_propagate`, `rollback_safe`, `test`,
-// `test_dual_tier`, `max_fuel`, `max_alloc_bytes`, `property_test`)
-// declared inside the program's owned prelude file.
+// compile-time function markers declared inside the program's owned prelude file.
 func (p *Program) IsOwnedTsfgFunctionDecorator(decl *ast.Node) bool {
 	if p.opts.OwnedSystemDeclarationPath == "" || decl == nil {
 		return false
@@ -2244,13 +2241,21 @@ func (p *Program) IsOwnedTsfgFunctionDecorator(decl *ast.Node) bool {
 	if file == nil || ast.GetSourceFileOfNode(decl) != file {
 		return false
 	}
-	switch decl.Name().Text() {
-	case "system", "gpu_kernel", "abi", "no_alloc", "no_gc", "no_host_io", "must_use", "interpreted",
-		"fast_math", "fastMath",
-		"coroutine", "stage", "on_add", "on_remove", "hierarchy_propagate", "rollback_safe",
-		"test", "test_dual_tier", "max_fuel", "max_alloc_bytes", "property_test":
-		return true
-	default:
+	return prelude.IsOwnedFunctionDecoratorName(decl.Name().Text())
+}
+
+// IsOwnedTsfgCallableDecorator returns true if decl is one of the admitted
+// callable decorator factories declared inside the program's owned prelude file.
+func (p *Program) IsOwnedTsfgCallableDecorator(decl *ast.Node) bool {
+	if p.opts.OwnedSystemDeclarationPath == "" || decl == nil {
 		return false
 	}
+	if decl.Kind != ast.KindFunctionDeclaration || decl.Name() == nil {
+		return false
+	}
+	file := p.GetSourceFile(p.opts.OwnedSystemDeclarationPath)
+	if file == nil || ast.GetSourceFileOfNode(decl) != file {
+		return false
+	}
+	return prelude.IsOwnedCallableDecoratorName(decl.Name().Text())
 }

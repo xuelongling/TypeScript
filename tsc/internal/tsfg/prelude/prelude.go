@@ -172,7 +172,9 @@ interface Span<T> {
   readonly __tsfgWritable: true;
 }
 declare function readSpan<T>(owner: ReadonlyArray<T>, start: u32, length: u32): ReadSpan<T>;
+declare function readSpan<T, N extends number>(source: FixedArray<T, N>, start?: u32, length?: u32): ReadSpan<T>;
 declare function mutSpan<T>(owner: T[], start: u32, length: u32): Span<T>;
+declare function mutSpan<T, N extends number>(source: FixedArray<T, N>, start?: u32, length?: u32): Span<T>;
 
 // Stack/Frame Scratch Arena (E1 — zero-GC, non-escaping, fixed-width scalar elements only)
 interface ReadScratchSpan<T> {
@@ -1001,4 +1003,30 @@ func IsPath(p string) bool {
 		return true
 	}
 	return IsWindowsDrivePath(p) && strings.EqualFold(p[2:], Path)
+}
+
+// IsOwnedFunctionDecoratorName reports whether name is an admitted tsfg
+// compile-time function decorator declared in the built-in prelude.
+func IsOwnedFunctionDecoratorName(name string) bool {
+	switch name {
+	case "system", "gpu_kernel", "abi", "no_alloc", "no_gc", "no_host_io", "must_use", "interpreted",
+		"fast_math", "fastMath",
+		"coroutine", "stage", "on_add", "on_remove", "hierarchy_propagate", "rollback_safe",
+		"test", "test_dual_tier", "max_fuel", "max_alloc_bytes", "property_test":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsOwnedCallableDecoratorName reports whether name is an admitted tsfg
+// callable decorator factory declared in the built-in prelude.
+func IsOwnedCallableDecoratorName(name string) bool {
+	switch name {
+	case "gpu_kernel", "interpreted", "system", "stage", "on_add", "on_remove",
+		"hierarchy_propagate", "test_dual_tier", "max_fuel", "max_alloc_bytes", "property_test":
+		return true
+	default:
+		return false
+	}
 }
