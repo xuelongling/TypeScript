@@ -1129,7 +1129,7 @@ func extractOwnedDecorators(check *checker.Checker, node *ast.Node) ([]string, m
 		if !isCall && !isP0P1BareDecorator(name) {
 			switch name {
 			case "value", "tsfgValue", "component", "tsfgComponent", "abi", "system", "gpu_kernel",
-				"no_alloc", "no_gc", "no_host_io", "must_use", "interpreted":
+				"no_alloc", "no_gc", "no_host_io", "must_use", "interpreted", "fast_math", "fastMath":
 			default:
 				continue
 			}
@@ -1138,6 +1138,8 @@ func extractOwnedDecorators(check *checker.Checker, node *ast.Node) ([]string, m
 			name = "value"
 		} else if name == "tsfgComponent" {
 			name = "component"
+		} else if name == "fastMath" {
+			name = "fast_math"
 		}
 		names = append(names, name)
 		if firstArg != nil {
@@ -1194,7 +1196,7 @@ func (c *hirCompiler) validateNodeDecorators(sf *ast.SourceFile, node *ast.Node,
 			c.addError("r11-gpu-illegal-effect", "r01-gpu", "types",
 				"@gpu_kernel can only decorate top-level functions, not classes", sf, node)
 		}
-		for _, fnMarker := range []string{"no_alloc", "no_gc", "no_host_io", "must_use", "coroutine", "stage", "on_add", "on_remove", "hierarchy_propagate", "rollback_safe", "test", "test_dual_tier", "max_fuel", "max_alloc_bytes", "property_test"} {
+		for _, fnMarker := range []string{"no_alloc", "no_gc", "no_host_io", "must_use", "fast_math", "coroutine", "stage", "on_add", "on_remove", "hierarchy_propagate", "rollback_safe", "test", "test_dual_tier", "max_fuel", "max_alloc_bytes", "property_test"} {
 			if hasDecorator(names, fnMarker) {
 				c.addError("r01-unsupported-decorator", "r01-decorators", "types",
 					fmt.Sprintf("@%s can only decorate top-level functions or methods, not classes", fnMarker), sf, node)

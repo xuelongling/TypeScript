@@ -2246,6 +2246,7 @@ func (p *Program) IsOwnedTsfgFunctionDecorator(decl *ast.Node) bool {
 	}
 	switch decl.Name().Text() {
 	case "system", "gpu_kernel", "abi", "no_alloc", "no_gc", "no_host_io", "must_use", "interpreted",
+		"fast_math", "fastMath",
 		"coroutine", "stage", "on_add", "on_remove", "hierarchy_propagate", "rollback_safe",
 		"test", "test_dual_tier", "max_fuel", "max_alloc_bytes", "property_test":
 		return true

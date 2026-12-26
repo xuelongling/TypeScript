@@ -582,6 +582,8 @@ declare function no_host_io<F>(target: F, context?: unknown): void;
 declare function must_use<F>(target: F, context?: unknown): void;
 declare function interpreted(options?: { readonly reason?: string; readonly allowInHotLoop?: boolean }): (target: unknown, context?: unknown) => void;
 declare function interpreted<F>(target: F, context: unknown): void;
+declare function fast_math<F>(target: F, context?: unknown): void;
+declare function fastMath<F>(target: F, context?: unknown): void;
 declare function assertNever(value: never, message?: string): never;
 
 // P0-A: Frame-driven stackless coroutines
