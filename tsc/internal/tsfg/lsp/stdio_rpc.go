@@ -13,9 +13,12 @@ import (
 	"sync"
 
 	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/checker"
+	"github.com/microsoft/typescript-go/internal/compiler"
 	"github.com/microsoft/typescript-go/internal/json"
 	"github.com/microsoft/typescript-go/internal/tsfg/cache"
 	tsfghir "github.com/microsoft/typescript-go/internal/tsfg/hir"
+	"github.com/microsoft/typescript-go/internal/tsfg/schema"
 )
 
 // MaxStdioRpcMessageBytes caps a single LSP JSON-RPC message payload at 128 MiB (eliminating the legacy 8 MiB SharedArrayBuffer cap).
@@ -302,6 +305,21 @@ func (s *StdioServer) Serve(ctx context.Context, input io.Reader, output io.Writ
 	}
 }
 
+func (s *StdioServer) withTypedFile(
+	ctx context.Context,
+	uri, identName string,
+	fn func(prog *compiler.Program, fileMap map[string]*ast.SourceFile, hirFiles []schema.InputFile, check *checker.Checker, sf *ast.SourceFile, targetFile string),
+) bool {
+	prog, fileMap, hirFiles, _, sf, targetFile := s.Workspace.AcquireProgram(uri, identName)
+	if prog == nil || sf == nil {
+		return false
+	}
+	check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
+	defer release()
+	fn(prog, fileMap, hirFiles, check, sf, targetFile)
+	return true
+}
+
 func (s *StdioServer) handleMessage(ctx context.Context, bw *bufio.Writer, msg *rpcRawMessage) (bool, error) {
 	hasID := len(msg.ID) > 0 && string(msg.ID) != "null"
 
@@ -436,15 +454,11 @@ func (s *StdioServer) handleMessage(ctx context.Context, bw *bufio.Writer, msg *
 		if err := json.Unmarshal(msg.Params, &params); err != nil {
 			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: nil})
 		}
-		prog, fileMap, hirFiles, _, sf, targetFile := s.Workspace.AcquireProgram(params.TextDocument.URI, "")
-		if prog == nil || sf == nil {
-			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: nil})
-		}
-		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
-		hirRes := tsfghir.NewLspResolver(ctx, prog, fileMap, check, hirFiles, targetFile, false)
-		hov := lspHover(hirRes, check, sf, params.Position.Line, params.Position.Character)
-		release()
-		if hov == nil {
+		var hov *Hover
+		if !s.withTypedFile(ctx, params.TextDocument.URI, "", func(prog *compiler.Program, fileMap map[string]*ast.SourceFile, hirFiles []schema.InputFile, check *checker.Checker, sf *ast.SourceFile, targetFile string) {
+			hirRes := tsfghir.NewLspResolver(ctx, prog, fileMap, check, hirFiles, targetFile, false)
+			hov = lspHover(hirRes, check, sf, params.Position.Line, params.Position.Character)
+		}) || hov == nil {
 			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: nil})
 		}
 		return false, s.emit(bw, rpcResponse{
@@ -461,14 +475,10 @@ func (s *StdioServer) handleMessage(ctx context.Context, bw *bufio.Writer, msg *
 		if err := json.Unmarshal(msg.Params, &params); err != nil {
 			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: nil})
 		}
-		prog, _, _, _, sf, _ := s.Workspace.AcquireProgram(params.TextDocument.URI, "")
-		if prog == nil || sf == nil {
-			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: nil})
-		}
-		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
-		def := lspDefinition(check, sf, params.Position.Line, params.Position.Character)
-		release()
-		if def == nil {
+		var def *Location
+		if !s.withTypedFile(ctx, params.TextDocument.URI, "", func(_ *compiler.Program, _ map[string]*ast.SourceFile, _ []schema.InputFile, check *checker.Checker, sf *ast.SourceFile, _ string) {
+			def = lspDefinition(check, sf, params.Position.Line, params.Position.Character)
+		}) || def == nil {
 			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: nil})
 		}
 		return false, s.emit(bw, rpcResponse{
@@ -485,14 +495,11 @@ func (s *StdioServer) handleMessage(ctx context.Context, bw *bufio.Writer, msg *
 		if err := json.Unmarshal(msg.Params, &params); err != nil {
 			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: lspCompletionList{Items: []CompletionItem{}}})
 		}
-		prog, fileMap, hirFiles, _, sf, targetFile := s.Workspace.AcquireProgram(params.TextDocument.URI, "")
-		if prog == nil || sf == nil {
-			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: lspCompletionList{Items: []CompletionItem{}}})
-		}
-		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
-		hirRes := tsfghir.NewLspResolver(ctx, prog, fileMap, check, hirFiles, targetFile, false)
-		items := lspCompletion(hirRes, prog, check, sf, params.Position.Line, params.Position.Character)
-		release()
+		var items []CompletionItem
+		s.withTypedFile(ctx, params.TextDocument.URI, "", func(prog *compiler.Program, fileMap map[string]*ast.SourceFile, hirFiles []schema.InputFile, check *checker.Checker, sf *ast.SourceFile, targetFile string) {
+			hirRes := tsfghir.NewLspResolver(ctx, prog, fileMap, check, hirFiles, targetFile, false)
+			items = lspCompletion(hirRes, prog, check, sf, params.Position.Line, params.Position.Character)
+		})
 		if items == nil {
 			items = []CompletionItem{}
 		}
@@ -507,14 +514,11 @@ func (s *StdioServer) handleMessage(ctx context.Context, bw *bufio.Writer, msg *
 		if err := json.Unmarshal(msg.Params, &params); err != nil {
 			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: []DocumentSymbol{}})
 		}
-		prog, fileMap, hirFiles, _, sf, targetFile := s.Workspace.AcquireProgram(params.TextDocument.URI, "")
-		if prog == nil || sf == nil {
-			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: []DocumentSymbol{}})
-		}
-		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
-		hirRes := tsfghir.NewLspResolver(ctx, prog, fileMap, check, hirFiles, targetFile, false)
-		syms := lspDocumentSymbols(hirRes, check, sf)
-		release()
+		var syms []DocumentSymbol
+		s.withTypedFile(ctx, params.TextDocument.URI, "", func(prog *compiler.Program, fileMap map[string]*ast.SourceFile, hirFiles []schema.InputFile, check *checker.Checker, sf *ast.SourceFile, targetFile string) {
+			hirRes := tsfghir.NewLspResolver(ctx, prog, fileMap, check, hirFiles, targetFile, false)
+			syms = lspDocumentSymbols(hirRes, check, sf)
+		})
 		if syms == nil {
 			syms = []DocumentSymbol{}
 		}
@@ -525,14 +529,11 @@ func (s *StdioServer) handleMessage(ctx context.Context, bw *bufio.Writer, msg *
 		if err := json.Unmarshal(msg.Params, &params); err != nil {
 			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: nil})
 		}
-		prog, fileMap, hirFiles, _, sf, targetFile := s.Workspace.AcquireProgram(params.TextDocument.URI, "")
-		if prog == nil || sf == nil {
-			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: nil})
-		}
-		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
-		hirRes := tsfghir.NewLspResolver(ctx, prog, fileMap, check, hirFiles, targetFile, false)
-		sh := lspSignatureHelp(hirRes, check, sf, params.Position.Line, params.Position.Character)
-		release()
+		var sh *SignatureHelp
+		s.withTypedFile(ctx, params.TextDocument.URI, "", func(prog *compiler.Program, fileMap map[string]*ast.SourceFile, hirFiles []schema.InputFile, check *checker.Checker, sf *ast.SourceFile, targetFile string) {
+			hirRes := tsfghir.NewLspResolver(ctx, prog, fileMap, check, hirFiles, targetFile, false)
+			sh = lspSignatureHelp(hirRes, check, sf, params.Position.Line, params.Position.Character)
+		})
 		return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: sh})
 
 	case "textDocument/references":
@@ -545,13 +546,12 @@ func (s *StdioServer) handleMessage(ctx context.Context, bw *bufio.Writer, msg *
 			includeDecl = params.Context.IncludeDeclaration
 		}
 		identName := s.cursorIdentName(params.TextDocument.URI, params.Position)
-		prog, _, _, _, sf, _ := s.Workspace.AcquireProgram(params.TextDocument.URI, identName)
-		if prog == nil || sf == nil {
+		var rawRefs []Location
+		if !s.withTypedFile(ctx, params.TextDocument.URI, identName, func(prog *compiler.Program, _ map[string]*ast.SourceFile, _ []schema.InputFile, check *checker.Checker, sf *ast.SourceFile, _ string) {
+			rawRefs = lspReferencesWithOptions(prog, check, sf, params.Position.Line, params.Position.Character, includeDecl)
+		}) {
 			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: []lspLocation{}})
 		}
-		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
-		rawRefs := lspReferencesWithOptions(prog, check, sf, params.Position.Line, params.Position.Character, includeDecl)
-		release()
 		locs := make([]lspLocation, 0, len(rawRefs))
 		for _, r := range rawRefs {
 			locs = append(locs, lspLocation{
@@ -570,17 +570,17 @@ func (s *StdioServer) handleMessage(ctx context.Context, bw *bufio.Writer, msg *
 				Error:   &rpcError{Code: -32602, Message: fmt.Sprintf("invalid prepareRename params: %v", err)},
 			})
 		}
-		prog, _, _, _, sf, _ := s.Workspace.AcquireProgram(params.TextDocument.URI, "")
-		if prog == nil || sf == nil {
+		var prep *PrepareRenameResult
+		var pErr error
+		if !s.withTypedFile(ctx, params.TextDocument.URI, "", func(_ *compiler.Program, _ map[string]*ast.SourceFile, _ []schema.InputFile, check *checker.Checker, sf *ast.SourceFile, _ string) {
+			prep, pErr = lspPrepareRename(check, sf, params.Position.Line, params.Position.Character)
+		}) {
 			return false, s.emit(bw, rpcErrorResponse{
 				JSONRPC: "2.0",
 				ID:      msg.ID,
 				Error:   &rpcError{Code: -32000, Message: "document not loaded"},
 			})
 		}
-		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
-		prep, pErr := lspPrepareRename(check, sf, params.Position.Line, params.Position.Character)
-		release()
 		if pErr != nil {
 			return false, s.emit(bw, rpcErrorResponse{
 				JSONRPC: "2.0",
@@ -600,17 +600,17 @@ func (s *StdioServer) handleMessage(ctx context.Context, bw *bufio.Writer, msg *
 			})
 		}
 		identName := s.cursorIdentName(params.TextDocument.URI, params.Position)
-		prog, _, _, _, sf, _ := s.Workspace.AcquireProgram(params.TextDocument.URI, identName)
-		if prog == nil || sf == nil {
+		var edit *WorkspaceEdit
+		var rErr error
+		if !s.withTypedFile(ctx, params.TextDocument.URI, identName, func(prog *compiler.Program, _ map[string]*ast.SourceFile, _ []schema.InputFile, check *checker.Checker, sf *ast.SourceFile, _ string) {
+			edit, rErr = lspRename(s.Workspace, prog, check, sf, params.Position.Line, params.Position.Character, params.NewName, params.TextDocument.URI)
+		}) {
 			return false, s.emit(bw, rpcErrorResponse{
 				JSONRPC: "2.0",
 				ID:      msg.ID,
 				Error:   &rpcError{Code: -32000, Message: "document not loaded"},
 			})
 		}
-		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
-		edit, rErr := lspRename(s.Workspace, prog, check, sf, params.Position.Line, params.Position.Character, params.NewName, params.TextDocument.URI)
-		release()
 		if rErr != nil {
 			return false, s.emit(bw, rpcErrorResponse{
 				JSONRPC: "2.0",
@@ -625,13 +625,12 @@ func (s *StdioServer) handleMessage(ctx context.Context, bw *bufio.Writer, msg *
 		if err := json.Unmarshal(msg.Params, &params); err != nil {
 			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: nil})
 		}
-		prog, _, _, _, sf, _ := s.Workspace.AcquireProgram(params.TextDocument.URI, "")
-		if prog == nil || sf == nil {
+		var items []CallHierarchyItem
+		if !s.withTypedFile(ctx, params.TextDocument.URI, "", func(_ *compiler.Program, _ map[string]*ast.SourceFile, _ []schema.InputFile, check *checker.Checker, sf *ast.SourceFile, _ string) {
+			items = lspPrepareCallHierarchy(s.Workspace, check, sf, params.Position.Line, params.Position.Character, params.TextDocument.URI)
+		}) {
 			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: nil})
 		}
-		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
-		items := lspPrepareCallHierarchy(s.Workspace, check, sf, params.Position.Line, params.Position.Character, params.TextDocument.URI)
-		release()
 		return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: items})
 
 	case "callHierarchy/incomingCalls":
@@ -643,13 +642,12 @@ func (s *StdioServer) handleMessage(ctx context.Context, bw *bufio.Writer, msg *
 		if params.Item.Data != nil && params.Item.Data.Name != "" {
 			identName = params.Item.Data.Name
 		}
-		prog, _, _, _, sf, _ := s.Workspace.AcquireProgram(params.Item.URI, identName)
-		if prog == nil || sf == nil {
+		var calls []CallHierarchyIncomingCall
+		if !s.withTypedFile(ctx, params.Item.URI, identName, func(prog *compiler.Program, _ map[string]*ast.SourceFile, _ []schema.InputFile, check *checker.Checker, sf *ast.SourceFile, _ string) {
+			calls = lspCallHierarchyIncomingCalls(s.Workspace, prog, check, sf, &params.Item)
+		}) {
 			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: []CallHierarchyIncomingCall{}})
 		}
-		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
-		calls := lspCallHierarchyIncomingCalls(s.Workspace, prog, check, sf, &params.Item)
-		release()
 		return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: calls})
 
 	case "callHierarchy/outgoingCalls":
@@ -657,13 +655,12 @@ func (s *StdioServer) handleMessage(ctx context.Context, bw *bufio.Writer, msg *
 		if err := json.Unmarshal(msg.Params, &params); err != nil || params.Item.URI == "" {
 			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: []CallHierarchyOutgoingCall{}})
 		}
-		prog, _, _, _, sf, _ := s.Workspace.AcquireProgram(params.Item.URI, "")
-		if prog == nil || sf == nil {
+		var calls []CallHierarchyOutgoingCall
+		if !s.withTypedFile(ctx, params.Item.URI, "", func(_ *compiler.Program, _ map[string]*ast.SourceFile, _ []schema.InputFile, check *checker.Checker, sf *ast.SourceFile, _ string) {
+			calls = lspCallHierarchyOutgoingCalls(s.Workspace, check, sf, &params.Item)
+		}) {
 			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: []CallHierarchyOutgoingCall{}})
 		}
-		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
-		calls := lspCallHierarchyOutgoingCalls(s.Workspace, check, sf, &params.Item)
-		release()
 		return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: calls})
 
 	case "textDocument/semanticTokens/full":
@@ -671,13 +668,12 @@ func (s *StdioServer) handleMessage(ctx context.Context, bw *bufio.Writer, msg *
 		if err := json.Unmarshal(msg.Params, &params); err != nil {
 			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: &SemanticTokens{Data: []int{}}})
 		}
-		prog, _, _, _, sf, _ := s.Workspace.AcquireProgram(params.TextDocument.URI, "")
-		if prog == nil || sf == nil {
+		var tokens *SemanticTokens
+		if !s.withTypedFile(ctx, params.TextDocument.URI, "", func(_ *compiler.Program, _ map[string]*ast.SourceFile, _ []schema.InputFile, check *checker.Checker, sf *ast.SourceFile, _ string) {
+			tokens = lspSemanticTokensFull(check, sf)
+		}) {
 			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: &SemanticTokens{Data: []int{}}})
 		}
-		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
-		tokens := lspSemanticTokensFull(check, sf)
-		release()
 		return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: tokens})
 
 	case "textDocument/inlayHint":
@@ -685,13 +681,12 @@ func (s *StdioServer) handleMessage(ctx context.Context, bw *bufio.Writer, msg *
 		if err := json.Unmarshal(msg.Params, &params); err != nil {
 			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: []InlayHint{}})
 		}
-		prog, _, _, _, sf, _ := s.Workspace.AcquireProgram(params.TextDocument.URI, "")
-		if prog == nil || sf == nil {
+		var hints []InlayHint
+		if !s.withTypedFile(ctx, params.TextDocument.URI, "", func(prog *compiler.Program, _ map[string]*ast.SourceFile, _ []schema.InputFile, check *checker.Checker, sf *ast.SourceFile, _ string) {
+			hints = lspInlayHints(prog.GetSourceFiles(), check, sf, params.Range)
+		}) {
 			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: []InlayHint{}})
 		}
-		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
-		hints := lspInlayHints(prog.GetSourceFiles(), check, sf, params.Range)
-		release()
 		return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: hints})
 
 	case "textDocument/codeAction":
@@ -699,17 +694,16 @@ func (s *StdioServer) handleMessage(ctx context.Context, bw *bufio.Writer, msg *
 		if err := json.Unmarshal(msg.Params, &params); err != nil {
 			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: []CodeAction{}})
 		}
-		prog, _, _, _, sf, _ := s.Workspace.AcquireProgram(params.TextDocument.URI, "")
-		if prog == nil || sf == nil {
-			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: []CodeAction{}})
-		}
 		var onlyKinds []string
 		if params.Context != nil {
 			onlyKinds = params.Context.Only
 		}
-		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
-		actions := lspCodeActions(prog.GetSourceFiles(), check, sf, params.TextDocument.URI, params.Range, onlyKinds)
-		release()
+		var actions []CodeAction
+		if !s.withTypedFile(ctx, params.TextDocument.URI, "", func(prog *compiler.Program, _ map[string]*ast.SourceFile, _ []schema.InputFile, check *checker.Checker, sf *ast.SourceFile, _ string) {
+			actions = lspCodeActions(prog.GetSourceFiles(), check, sf, params.TextDocument.URI, params.Range, onlyKinds)
+		}) {
+			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: []CodeAction{}})
+		}
 		return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: actions})
 
 	case "textDocument/codeLens":

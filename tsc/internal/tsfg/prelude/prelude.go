@@ -1079,7 +1079,7 @@ func IsScratchTypeName(name string) bool {
 
 // IsDisposableGuardType reports whether name is a built-in deterministic resource guard type.
 func IsDisposableGuardType(name string) bool {
-	return name == "ScratchMarkGuard" || name == "ProfilerZoneGuard"
+	return name == "ScratchMarkGuard" || name == "ProfilerZoneGuard" || name == "ByteWriter"
 }
 
 // IsValueContainerTypeName reports whether name is SmallVec, FixedMap, FixedSet, or BitSet.
