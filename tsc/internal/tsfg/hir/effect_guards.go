@@ -113,7 +113,7 @@ func (c *hirCompiler) requiresValueBox(srcTy, targetTy string) bool {
 // isManagedHeapRefType reports whether a value of type ty may hold a GC-managed heap reference.
 func (c *hirCompiler) isManagedHeapRefType(ty string) bool {
 	if ty == "" || ty == "void" || ty == "never" || ty == "null" || ty == "undefined" ||
-		ty == "bool" || ty == "boolean" || ty == "StringView" || ty == "ScratchArena" || ty == "CommandBuffer" ||
+		ty == "bool" || ty == "boolean" || ty == "StringView" || ty == "ScratchArena" || ty == "ScratchMarkGuard" || ty == "ProfilerZoneGuard" || ty == "CommandBuffer" ||
 		ty == "YieldWait" || ty == "ChildOf" || ty == "PrefabOf" ||
 		prelude.ScalarTypes[ty] || prelude.IsVecMathType(ty) || prelude.IsByteViewType(ty) ||
 		prelude.IsFixedPointType(ty) || prelude.IsVecFxType(ty) || prelude.IsPrngType(ty) {
@@ -147,6 +147,18 @@ func (c *hirCompiler) isManagedHeapRefType(ty string) bool {
 	}
 	if el, _, ok := types.ParseTwoGenericArgs(clean, "FixedArray"); ok {
 		return c.isManagedHeapRefType(el)
+	}
+	if el, _, ok := types.ParseTwoGenericArgs(clean, "SmallVec"); ok {
+		return c.isManagedHeapRefType(el)
+	}
+	if k, v, _, ok := types.ParseThreeGenericArgs(clean, "FixedMap"); ok {
+		return c.isManagedHeapRefType(k) || c.isManagedHeapRefType(v)
+	}
+	if k, _, ok := types.ParseTwoGenericArgs(clean, "FixedSet"); ok {
+		return c.isManagedHeapRefType(k)
+	}
+	if _, ok := types.ParseGenericArg(clean, "BitSet"); ok {
+		return false
 	}
 	if y, r, ok := types.ParseTwoGenericArgs(clean, "CoroStep"); ok {
 		return c.isManagedHeapRefType(y) || c.isManagedHeapRefType(r)

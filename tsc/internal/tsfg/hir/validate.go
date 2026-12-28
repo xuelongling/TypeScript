@@ -283,9 +283,12 @@ func validateTsfgProhibitedAST(file *ast.SourceFile) []schema.Diagnostic {
 				}
 			}
 		case ast.KindVariableDeclarationList:
-			if n.Flags&ast.NodeFlagsUsing != 0 {
+			if n.Flags&ast.NodeFlagsAwaitUsing == ast.NodeFlagsAwaitUsing {
 				diags = append(diags, schema.MakeDiag("r01-unsupported-using", "r01-statements", "syntax",
-					"`using` / `await using` resource disposal declarations are not supported in tsfg; use explicit try/finally cleanup", file, n, 0))
+					"`await using` async resource disposal is not supported in tsfg; use synchronous `using` cleanup", file, n, 0))
+			} else if n.Flags&ast.NodeFlagsUsing != 0 && n.Parent != nil && n.Parent.Kind == ast.KindVariableStatement && n.Parent.Parent != nil && n.Parent.Parent.Kind == ast.KindSourceFile {
+				diags = append(diags, schema.MakeDiag("r01-unsupported-using", "r01-statements", "syntax",
+					"top-level `using` declarations are not supported in tsfg; place `using` inside a function or block scope", file, n, 0))
 			} else if n.Flags&(ast.NodeFlagsLet|ast.NodeFlagsConst|ast.NodeFlagsUsing) == 0 && !schema.IsAmbientNode(n) {
 				diags = append(diags, schema.MakeDiag("r01-forbid-var", "r01-statements", "syntax",
 					"`var` declarations are forbidden in tsfg; use block-scoped `let` or `const`", file, n, 0))
@@ -581,7 +584,10 @@ func validateTsfgProhibitedAST(file *ast.SourceFile) []schema.Diagnostic {
 				}
 			}
 		case ast.KindComputedPropertyName:
-			// Reject computed property names on classes/interfaces/objects in user code (unless already reported on PropertyAssignment).
+			// Reject computed property names on classes/interfaces/objects in user code (except `[Symbol.dispose]`).
+			if schema.IsSymbolDisposeComputedName(n) {
+				break
+			}
 			if n.Parent == nil || n.Parent.Kind != ast.KindPropertyAssignment {
 				if cname, _ := schema.SafePropNameText(n); cname == "__proto__" {
 					diags = append(diags, schema.MakeDiag("r01-forbid-proto", "r01-forbid-proto", "semantic",

@@ -369,7 +369,7 @@ func (c *hirCompiler) isManagedRefType(t string) bool {
 		if part == "" || part == "undefined" || part == "null" || part == "void" || part == "never" || part == "unknown" {
 			continue
 		}
-		if prelude.ScalarTypes[part] || part == "StringView" || part == "ScratchArena" || part == "CommandBuffer" ||
+		if prelude.ScalarTypes[part] || part == "StringView" || part == "ScratchArena" || part == "ScratchMarkGuard" || part == "ProfilerZoneGuard" || part == "CommandBuffer" ||
 			part == "YieldWait" || part == "ChildOf" || part == "PrefabOf" ||
 			prelude.IsByteViewType(part) || prelude.IsVecMathType(part) ||
 			prelude.IsFixedPointType(part) || prelude.IsVecFxType(part) || prelude.IsPrngType(part) {
@@ -384,6 +384,27 @@ func (c *hirCompiler) isManagedRefType(t string) bool {
 			if c.isManagedRefType(el) {
 				return true
 			}
+			continue
+		}
+		if el, _, ok := types.ParseTwoGenericArgs(part, "SmallVec"); ok {
+			if c.isManagedRefType(el) {
+				return true
+			}
+			continue
+		}
+		if k, v, _, ok := types.ParseThreeGenericArgs(part, "FixedMap"); ok {
+			if c.isManagedRefType(k) || c.isManagedRefType(v) {
+				return true
+			}
+			continue
+		}
+		if k, _, ok := types.ParseTwoGenericArgs(part, "FixedSet"); ok {
+			if c.isManagedRefType(k) {
+				return true
+			}
+			continue
+		}
+		if _, ok := types.ParseGenericArg(part, "BitSet"); ok {
 			continue
 		}
 		if y, r, ok := types.ParseTwoGenericArgs(part, "CoroStep"); ok {
@@ -458,6 +479,18 @@ func (c *hirCompiler) isAbiSafeType(t string) bool {
 	}
 	if elem, _, ok := types.ParseTwoGenericArgs(t, "FixedArray"); ok {
 		return c.isAbiSafeType(elem)
+	}
+	if elem, _, ok := types.ParseTwoGenericArgs(t, "SmallVec"); ok {
+		return c.isAbiSafeType(elem)
+	}
+	if k, v, _, ok := types.ParseThreeGenericArgs(t, "FixedMap"); ok {
+		return c.isAbiSafeType(k) && c.isAbiSafeType(v)
+	}
+	if k, _, ok := types.ParseTwoGenericArgs(t, "FixedSet"); ok {
+		return c.isAbiSafeType(k)
+	}
+	if _, ok := types.ParseGenericArg(t, "BitSet"); ok {
+		return true
 	}
 	if y, r, ok := types.ParseTwoGenericArgs(t, "CoroStep"); ok {
 		return (y == "void" || c.isAbiSafeType(y)) && (r == "void" || c.isAbiSafeType(r))

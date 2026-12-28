@@ -91,6 +91,7 @@ type hirFnBuild struct {
 	inlineStmtBuf   *[]schema.Stmt
 	scratchRetStack []*scratchReturnCtx
 	scratchScopeSeq int
+	usingFrames     []usingFrame
 	effects         map[string]bool
 	directCalls     map[string]bool
 }

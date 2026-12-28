@@ -14,12 +14,17 @@ import (
 var SingleArgContainers = []string{
 	"Array", "ReadonlyArray", "ReadSpan", "Span", "ReadScratchSpan", "ScratchSpan", "Set", "ReadonlySet",
 	"StorageReadBuffer", "StorageBuffer", "UniformBuffer", "WorkgroupShared", "Handle", "Promise", "PromiseLike",
-	"Lookup", "EventWriter", "EventReader", "Res", "ResMut", "DecodeResult",
+	"Lookup", "EventWriter", "EventReader", "Res", "ResMut", "DecodeResult", "BitSet",
 }
 
 // TwoArgContainers lists built-in two-parameter container types.
 var TwoArgContainers = []string{
-	"Map", "ReadonlyMap", "Record", "FixedArray", "Pair", "CoroStep",
+	"Map", "ReadonlyMap", "Record", "FixedArray", "Pair", "CoroStep", "SmallVec", "FixedSet",
+}
+
+// ThreeArgContainers lists built-in three-parameter container types.
+var ThreeArgContainers = []string{
+	"FixedMap",
 }
 
 // UnwrapOuterParens strips balanced outer parentheses wrapping the entire expression.
@@ -192,6 +197,36 @@ func ParseTwoGenericArgs(t, wrapper string) (string, string, bool) {
 		}
 	}
 	return "", "", false
+}
+
+// ParseThreeGenericArgs extracts three type arguments from `wrapper<K,V,Cap>` respecting balanced delimiters.
+func ParseThreeGenericArgs(t, wrapper string) (string, string, string, bool) {
+	inner, ok := ParseGenericArg(t, wrapper)
+	if !ok {
+		return "", "", "", false
+	}
+	parts := SplitTopLevel(inner, ',')
+	if len(parts) != 3 {
+		return "", "", "", false
+	}
+	return parts[0], parts[1], parts[2], true
+}
+
+// IsValueContainerType reports whether t is SmallVec<...>, FixedMap<...>, FixedSet<...>, or BitSet<...>.
+func IsValueContainerType(t string) bool {
+	if _, ok := ParseGenericArg(t, "BitSet"); ok {
+		return true
+	}
+	if _, _, ok := ParseTwoGenericArgs(t, "SmallVec"); ok {
+		return true
+	}
+	if _, _, ok := ParseTwoGenericArgs(t, "FixedSet"); ok {
+		return true
+	}
+	if _, _, _, ok := ParseThreeGenericArgs(t, "FixedMap"); ok {
+		return true
+	}
+	return false
 }
 
 // ParseTupleOrEmpty parses `[T1,T2]`, `[]`, `ro:[T1,T2]`, or `ro:[]`.
@@ -369,7 +404,8 @@ func IsReadOnlyIndexableType(t string) bool {
 
 // IsKnownBuiltinContainer reports whether t is a known built-in container, value-plane builtin, view, string, or tuple.
 func IsKnownBuiltinContainer(t string) bool {
-	if t == "string" || t == "StringView" || t == "ScratchArena" || t == "CommandBuffer" || prelude.IsByteViewType(t) || prelude.IsVecMathType(t) {
+	if t == "string" || t == "StringView" || t == "ScratchArena" || t == "ScratchMarkGuard" || t == "ProfilerZoneGuard" ||
+		t == "CommandBuffer" || prelude.IsByteViewType(t) || prelude.IsVecMathType(t) || prelude.IsVecFxType(t) {
 		return true
 	}
 	for _, wrap := range SingleArgContainers {
@@ -379,6 +415,11 @@ func IsKnownBuiltinContainer(t string) bool {
 	}
 	for _, wrap := range TwoArgContainers {
 		if _, _, ok := ParseTwoGenericArgs(t, wrap); ok {
+			return true
+		}
+	}
+	for _, wrap := range ThreeArgContainers {
+		if _, _, _, ok := ParseThreeGenericArgs(t, wrap); ok {
 			return true
 		}
 	}
@@ -492,9 +533,9 @@ func IsDirectScratchSpanType(t string) (elem string, isMut bool, ok bool) {
 	return "", false, false
 }
 
-// IsScratchType reports whether a single non-union type is ScratchArena, ScratchSpan<T>, or ReadScratchSpan<T>.
+// IsScratchType reports whether a single non-union type is ScratchArena, ScratchMarkGuard, ScratchSpan<T>, or ReadScratchSpan<T>.
 func IsScratchType(t string) bool {
-	if t == "ScratchArena" {
+	if t == "ScratchArena" || t == "ScratchMarkGuard" {
 		return true
 	}
 	_, _, ok := IsDirectScratchSpanType(t)

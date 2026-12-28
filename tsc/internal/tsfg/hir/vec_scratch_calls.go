@@ -13,10 +13,11 @@ import (
 )
 
 type scratchReturnCtx struct {
-	resVar   string
-	resType  string
-	label    string
-	inferred []string
+	resVar     string
+	resType    string
+	label      string
+	usingDepth int
+	inferred   []string
 }
 
 // isWithScratchInlineCallback reports whether n is an inline arrow or function expression passed directly
@@ -236,6 +237,7 @@ func (c *hirCompiler) lowerWithScratchReturn(rs *ast.ReturnStatement, scope *hir
 			})
 		}
 	}
+	out = append(out, emitUsingCleanupsFrom(fb, sctx.usingDepth)...)
 	out = append(out, schema.Stmt{Kind: "break", Label: sctx.label, Span: sp})
 	return out
 }
@@ -436,9 +438,10 @@ func (c *hirCompiler) lowerWithScratchCall(ce *ast.CallExpression, bodyArg *ast.
 
 		// Inline block-body `withScratch((arena) => { ... })`
 		sctx := &scratchReturnCtx{
-			resVar:  resVar,
-			resType: retHint,
-			label:   label,
+			resVar:     resVar,
+			resType:    retHint,
+			label:      label,
+			usingDepth: len(fb.usingFrames),
 		}
 		if retHint == "void" {
 			sctx.resVar = ""

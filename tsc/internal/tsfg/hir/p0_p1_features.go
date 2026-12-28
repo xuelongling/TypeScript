@@ -1076,7 +1076,7 @@ func (c *hirCompiler) tryLowerP0P1PropAccess(baseType, prop string, recv *schema
 
 func (c *hirCompiler) isP0P1ValuePlaneType(t string) bool {
 	if prelude.IsFixedPointType(t) || prelude.IsVecFxType(t) || prelude.IsPrngType(t) ||
-		t == "YieldWait" || t == "ChildOf" || t == "PrefabOf" {
+		t == "YieldWait" || t == "ChildOf" || t == "PrefabOf" || t == "ProfilerZoneGuard" {
 		return true
 	}
 	if elem, _, ok := types.ParseTwoGenericArgs(t, "FixedArray"); ok {
@@ -1084,6 +1084,21 @@ func (c *hirCompiler) isP0P1ValuePlaneType(t string) bool {
 			return true
 		}
 		return c.isValuePlaneType(elem)
+	}
+	if elem, _, ok := types.ParseTwoGenericArgs(t, "SmallVec"); ok {
+		if _, isHandle := types.ParseGenericArg(elem, "Handle"); isHandle {
+			return true
+		}
+		return c.isValuePlaneType(elem)
+	}
+	if k, v, _, ok := types.ParseThreeGenericArgs(t, "FixedMap"); ok {
+		return isValidFixedContainerKey(k) && c.isValuePlaneType(v)
+	}
+	if k, _, ok := types.ParseTwoGenericArgs(t, "FixedSet"); ok {
+		return isValidFixedContainerKey(k)
+	}
+	if _, ok := types.ParseGenericArg(t, "BitSet"); ok {
+		return true
 	}
 	if _, _, ok := types.ParseTwoGenericArgs(t, "Pair"); ok {
 		return true

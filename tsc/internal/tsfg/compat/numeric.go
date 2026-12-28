@@ -342,6 +342,68 @@ func ParseFloatLiteralToTarget(rawToken string, negated bool, target string) (st
 	}
 }
 
+// ParseFixedPointLiteralToRaw converts an exact mathematical numeric literal directly into a Q16.16 (`fx32`)
+// or Q32.32 (`fx64`) signed raw integer using round-to-nearest-even with zero float64 double-rounding.
+func ParseFixedPointLiteralToRaw(rawToken string, negated bool, target string) (string, bool) {
+	cleaned := strings.ReplaceAll(strings.TrimSpace(rawToken), "_", "")
+	if cleaned == "" {
+		return "", false
+	}
+	var fracBits uint
+	var minRaw, maxRaw *big.Int
+	switch target {
+	case "fx32":
+		fracBits = 16
+		minRaw = big.NewInt(-1 << 31)
+		maxRaw = big.NewInt((1 << 31) - 1)
+	case "fx64":
+		fracBits = 32
+		minRaw = new(big.Int).Lsh(big.NewInt(-1), 63)
+		maxRaw = new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 63), big.NewInt(1))
+	default:
+		return "", false
+	}
+	var r *big.Rat
+	if strings.HasPrefix(cleaned, "0x") || strings.HasPrefix(cleaned, "0X") ||
+		strings.HasPrefix(cleaned, "0b") || strings.HasPrefix(cleaned, "0B") ||
+		strings.HasPrefix(cleaned, "0o") || strings.HasPrefix(cleaned, "0O") {
+		iv, ok := ParseExactIntLiteral(cleaned, negated)
+		if !ok {
+			return "", false
+		}
+		r = new(big.Rat).SetInt(iv)
+	} else {
+		if negated {
+			cleaned = "-" + cleaned
+		}
+		var ok bool
+		r, ok = new(big.Rat).SetString(cleaned)
+		if !ok {
+			return "", false
+		}
+	}
+	scale := new(big.Rat).SetInt(new(big.Int).Lsh(big.NewInt(1), fracBits))
+	scaled := new(big.Rat).Mul(r, scale)
+	isNeg := scaled.Sign() < 0
+	absScaled := new(big.Rat).Abs(scaled)
+	// Handle exact 2^63 magnitude for `-2147483648.0` in fx64 cleanly via big.Int.
+	num := absScaled.Num()
+	den := absScaled.Denom()
+	q, rem := new(big.Int).QuoRem(num, den, new(big.Int))
+	twoRem := new(big.Int).Lsh(rem, 1)
+	cmp := twoRem.Cmp(den)
+	if cmp > 0 || (cmp == 0 && q.Bit(0) == 1) {
+		q.Add(q, big.NewInt(1))
+	}
+	if isNeg {
+		q.Neg(q)
+	}
+	if q.Cmp(minRaw) < 0 || q.Cmp(maxRaw) > 0 {
+		return "", false
+	}
+	return q.String(), true
+}
+
 // InferUntypedNumericLiteralType infers the default tsfg type (`i32` or `f64`, or `unknown` on int overflow) for an untyped numeric literal.
 func InferUntypedNumericLiteralType(tok string, negated bool) string {
 	if strings.ContainsAny(tok, ".eE") && !strings.HasPrefix(tok, "0x") && !strings.HasPrefix(tok, "0X") {
@@ -370,6 +432,10 @@ func NumericLiteralNodeFitsScalar(expr *ast.Node, targetScalar string) bool {
 	if _, isInt := prelude.IntScalars[targetScalar]; isInt {
 		bi, okInt := ParseExactIntLiteral(raw, neg)
 		return okInt && CheckIntLiteralInRange(bi, targetScalar)
+	}
+	if prelude.IsFixedPointType(targetScalar) {
+		_, okFx := ParseFixedPointLiteralToRaw(raw, neg, targetScalar)
+		return okFx
 	}
 	_, _, okFlt := ParseFloatLiteralToTarget(raw, neg, targetScalar)
 	return okFlt
@@ -450,12 +516,12 @@ func BinaryNumericResultType(op, lt, rt string, leftLit, rightLit bool, leftNode
 	}
 	var lScalars, rScalars []string
 	for _, p := range lParts {
-		if prelude.ScalarTypes[p] {
+		if prelude.ScalarTypes[p] || prelude.IsFixedPointType(p) {
 			lScalars = append(lScalars, p)
 		}
 	}
 	for _, p := range rParts {
-		if prelude.ScalarTypes[p] {
+		if prelude.ScalarTypes[p] || prelude.IsFixedPointType(p) {
 			rScalars = append(rScalars, p)
 		}
 	}

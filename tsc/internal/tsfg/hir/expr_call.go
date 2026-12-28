@@ -120,6 +120,9 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 		if res, ok := c.tryLowerP0P1DirectCall(cname, ce, scope, sp); ok {
 			return res
 		}
+		if res, ok := c.tryLowerP4DirectCall(cname, ce, expectedType, scope, sp); ok {
+			return res
+		}
 		switch cname {
 		case "readSpan", "mutSpan":
 			if ce.Arguments != nil && len(ce.Arguments.Nodes) == 3 {
@@ -607,6 +610,10 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 		}
 		// P0-P1 Coroutine, Lookup, EventWriter, and PRNG method calls
 		if res, ok := c.tryLowerP0P1MethodCall(baseType, mname, recv, ce, isOpt, scope, sp); ok {
+			return res
+		}
+		// P4-2 chained vector/fixed-point methods, arena.scopeMark/format, guard.dispose, and value containers
+		if res, ok := c.tryLowerP4MethodCall(baseType, mname, recv, ce, isOpt, scope, sp); ok {
 			return res
 		}
 

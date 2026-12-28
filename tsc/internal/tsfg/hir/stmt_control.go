@@ -28,8 +28,8 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 		return nil
 	case ast.KindBlock:
 		child := newHirScope(scope, fb, false)
-		out := c.lowerBlockStmts(stmt.AsBlock().Statements.Nodes, child)
-		return []schema.Stmt{{Kind: "block", Body: out, Span: sp}}
+		out := c.lowerBlockStmtsLabeled(stmt.AsBlock().Statements.Nodes, child, "block", label)
+		return []schema.Stmt{{Kind: "block", Label: label, Body: out, Span: sp}}
 	case ast.KindLabeledStatement:
 		ls := stmt.AsLabeledStatement()
 		lbl := ""
@@ -61,7 +61,8 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 					"explicit value return in a class constructor is forbidden in tsfg; constructors always initialize and return 'this'", sf, rs.Expression)
 				return nil
 			}
-			return []schema.Stmt{{Kind: "return", Expr: &schema.Expr{Kind: "this", Type: fb.ownerClass, Span: sp}, Span: sp}}
+			cleanups := emitUsingCleanupsFrom(fb, 0)
+			return append(cleanups, schema.Stmt{Kind: "return", Expr: &schema.Expr{Kind: "this", Type: fb.ownerClass, Span: sp}, Span: sp})
 		}
 		var pre []schema.Stmt
 		var ex *schema.Expr
@@ -78,6 +79,16 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 			pre, ex = c.lowerExprWithInlineStmts(fb, rs.Expression, expected, scope)
 			c.checkScalarCompat(expected, ex.Type, sf, rs.Expression)
 		}
+		if hasActiveUsingEntries(fb, 0) {
+			cleanups := emitUsingCleanupsFrom(fb, 0)
+			if ex != nil && ex.Type != "" && ex.Type != "void" {
+				retTmp := fb.freshTemp("using_ret")
+				pre = append(pre, schema.Stmt{Kind: "var", Name: retTmp, Type: ex.Type, Expr: ex, Span: sp})
+				pre = append(pre, cleanups...)
+				return append(pre, schema.Stmt{Kind: "return", Expr: &schema.Expr{Kind: "local", Name: retTmp, Type: ex.Type, Span: sp}, Span: sp})
+			}
+			pre = append(pre, cleanups...)
+		}
 		return append(pre, schema.Stmt{Kind: "return", Expr: ex, Span: sp})
 	case ast.KindIfStatement:
 		ifs := stmt.AsIfStatement()
@@ -92,12 +103,16 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 		ws := stmt.AsWhileStatement()
 		cond := c.lowerExpr(ws.Expression, "bool", scope)
 		loopScope := newHirScope(scope, fb, true)
+		fb.usingFrames = append(fb.usingFrames, usingFrame{kind: "loop", label: label})
 		body := c.lowerStmt(ws.Statement, loopScope, "")
+		fb.usingFrames = fb.usingFrames[:len(fb.usingFrames)-1]
 		return []schema.Stmt{{Kind: "while", Label: label, Cond: cond, Body: body, FreshEnv: loopScope.loopEnv, Span: sp}}
 	case ast.KindDoStatement:
 		ds := stmt.AsDoStatement()
 		loopScope := newHirScope(scope, fb, true)
+		fb.usingFrames = append(fb.usingFrames, usingFrame{kind: "loop", label: label})
 		body := c.lowerStmt(ds.Statement, loopScope, "")
+		fb.usingFrames = fb.usingFrames[:len(fb.usingFrames)-1]
 		cond := c.lowerExpr(ds.Expression, "bool", scope)
 		return []schema.Stmt{{Kind: "do_while", Label: label, Cond: cond, Body: body, FreshEnv: loopScope.loopEnv, Span: sp}}
 	case ast.KindForStatement:
@@ -125,7 +140,9 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 		if fs.Incrementor != nil {
 			update = c.lowerExpr(fs.Incrementor, "", loopScope)
 		}
+		fb.usingFrames = append(fb.usingFrames, usingFrame{kind: "loop", label: label})
 		body := c.lowerStmt(fs.Statement, loopScope, "")
+		fb.usingFrames = fb.usingFrames[:len(fb.usingFrames)-1]
 		return []schema.Stmt{{
 			Kind: "for", Label: label, Init: initStmt, Cond: cond, Update: update, Body: body,
 			FreshEnv: loopScope.loopEnv || c.loopFreshEnvs[stmt], Span: sp,
@@ -192,7 +209,9 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 				c.addError("r10-kernel-illegal-effect", "r01-kernel", "lowering",
 					"@system query loop must destructure the component tuple directly: for (const [c0, ...] of query)", sf, stmt)
 			}
+			fb.usingFrames = append(fb.usingFrames, usingFrame{kind: "loop", label: label})
 			body := c.lowerStmt(fo.Statement, loopScope, "")
+			fb.usingFrames = fb.usingFrames[:len(fb.usingFrames)-1]
 			return append(iterPre, schema.Stmt{
 				Kind: "ecs_for_query", Label: label, Expr: iterExpr,
 				IterVars: iterVars, IterTypes: iterTypes, Body: body, Span: sp,
@@ -431,7 +450,9 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 				extraPrologue = append(extraPrologue, schema.Stmt{Kind: "expr", Expr: assignExpr, Span: sp})
 			}
 		}
+		fb.usingFrames = append(fb.usingFrames, usingFrame{kind: "loop", label: label})
 		body := append(extraPrologue, c.lowerStmt(fo.Statement, loopScope, "")...)
+		fb.usingFrames = fb.usingFrames[:len(fb.usingFrames)-1]
 		iterCaptured := false
 		iterEnvSlot := -1
 		if iterBind != nil {
@@ -447,6 +468,7 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 		sw := stmt.AsSwitchStatement()
 		discPre, disc := c.lowerExprWithInlineStmts(fb, sw.Expression, "", scope)
 		var cases []schema.SwitchCase
+		fb.usingFrames = append(fb.usingFrames, usingFrame{kind: "switch", label: label})
 		if sw.CaseBlock != nil {
 			for _, cl := range sw.CaseBlock.AsCaseBlock().Clauses.Nodes {
 				var testExpr *schema.Expr
@@ -465,19 +487,24 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 				cases = append(cases, schema.SwitchCase{Test: testExpr, Body: cBody, Span: schema.NodeSpan(sf, cl)})
 			}
 		}
+		fb.usingFrames = fb.usingFrames[:len(fb.usingFrames)-1]
 		return append(discPre, schema.Stmt{Kind: "switch", Label: label, Expr: disc, Cases: cases, Span: sp})
 	case ast.KindBreakStatement:
 		lbl := ""
 		if bs := stmt.AsBreakStatement(); bs.Label != nil {
 			lbl = bs.Label.Text()
 		}
-		return []schema.Stmt{{Kind: "break", Label: lbl, Span: sp}}
+		cutoff := findUsingCutoffForJump(fb, false, lbl)
+		cleanups := emitUsingCleanupsFrom(fb, cutoff)
+		return append(cleanups, schema.Stmt{Kind: "break", Label: lbl, Span: sp})
 	case ast.KindContinueStatement:
 		lbl := ""
 		if cs := stmt.AsContinueStatement(); cs.Label != nil {
 			lbl = cs.Label.Text()
 		}
-		return []schema.Stmt{{Kind: "continue", Label: lbl, Span: sp}}
+		cutoff := findUsingCutoffForJump(fb, true, lbl)
+		cleanups := emitUsingCleanupsFrom(fb, cutoff)
+		return append(cleanups, schema.Stmt{Kind: "continue", Label: lbl, Span: sp})
 	case ast.KindThrowStatement:
 		fb.effects["throw"] = true
 		pre, ex := c.lowerExprWithInlineStmts(fb, stmt.AsThrowStatement().Expression, "", scope)
@@ -557,6 +584,9 @@ func (c *hirCompiler) lowerStmt(stmt *ast.Node, scope *hirScope, label string) [
 }
 
 func (c *hirCompiler) lowerVarDeclList(listNode *ast.Node, scope *hirScope) []schema.Stmt {
+	if listNode.Flags&ast.NodeFlagsUsing != 0 && listNode.Flags&ast.NodeFlagsConst == 0 {
+		return c.lowerUsingDeclList(listNode, scope)
+	}
 	vdl := listNode.AsVariableDeclarationList()
 	isMut := listNode.Flags&ast.NodeFlagsConst == 0
 	sf := scope.fn.file
