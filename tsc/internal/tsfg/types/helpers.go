@@ -13,7 +13,7 @@ import (
 // SingleArgContainers lists built-in single-parameter container types.
 var SingleArgContainers = []string{
 	"Array", "ReadonlyArray", "ReadSpan", "Span", "ReadScratchSpan", "ScratchSpan", "Set", "ReadonlySet",
-	"StorageReadBuffer", "StorageBuffer", "UniformBuffer", "WorkgroupShared", "Handle", "Promise", "PromiseLike",
+	"StorageReadBuffer", "StorageBuffer", "UniformBuffer", "WorkgroupShared", "BindlessBuffers", "BindlessTextures2D", "PushConstants", "GpuTexture2D", "Handle", "Promise", "PromiseLike",
 	"Lookup", "EventWriter", "EventReader", "Res", "ResMut", "DecodeResult", "BitSet",
 }
 
@@ -399,13 +399,19 @@ func IsReadOnlyIndexableType(t string) bool {
 	if _, ok := ParseGenericArg(t, "StorageReadBuffer"); ok {
 		return true
 	}
+	if _, ok := ParseGenericArg(t, "BindlessBuffers"); ok {
+		return true
+	}
+	if _, ok := ParseGenericArg(t, "BindlessTextures2D"); ok {
+		return true
+	}
 	return false
 }
 
 // IsKnownBuiltinContainer reports whether t is a known built-in container, value-plane builtin, view, string, or tuple.
 func IsKnownBuiltinContainer(t string) bool {
 	if t == "string" || t == "StringView" || t == "ScratchArena" || t == "ScratchMarkGuard" || t == "ProfilerZoneGuard" ||
-		t == "CommandBuffer" || prelude.IsByteViewType(t) || prelude.IsVecMathType(t) || prelude.IsVecFxType(t) {
+		t == "CommandBuffer" || t == "IndirectDispatchArgs" || prelude.IsByteViewType(t) || prelude.IsVecMathType(t) || prelude.IsVecFxType(t) {
 		return true
 	}
 	for _, wrap := range SingleArgContainers {
@@ -432,7 +438,7 @@ func IsParameterizedContainerOrFn(t string) bool {
 	if _, ok := ExtractIndexableElem(t); ok {
 		return true
 	}
-	for _, wrap := range []string{"Set", "Handle", "UniformBuffer", "Promise", "PromiseLike"} {
+	for _, wrap := range []string{"Set", "Handle", "UniformBuffer", "PushConstants", "GpuTexture2D", "Promise", "PromiseLike"} {
 		if _, ok := ParseGenericArg(t, wrap); ok {
 			return true
 		}
@@ -465,6 +471,12 @@ func ExtractIndexableElem(t string) (string, bool) {
 		if el, ok := ParseGenericArg(t, wrap); ok {
 			return el, true
 		}
+	}
+	if el, ok := ParseGenericArg(t, "BindlessBuffers"); ok {
+		return "StorageBuffer<" + el + ">", true
+	}
+	if el, ok := ParseGenericArg(t, "BindlessTextures2D"); ok {
+		return "GpuTexture2D<" + el + ">", true
 	}
 	if el, _, ok := ParseTwoGenericArgs(t, "FixedArray"); ok {
 		return el, true

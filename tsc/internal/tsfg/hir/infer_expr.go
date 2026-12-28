@@ -395,6 +395,9 @@ func (c *hirCompiler) inferExprHirType(node *ast.Node, scope *hirScope) string {
 					return wrapOpt(elem)
 				}
 			}
+			if ft, ok := c.inferGpuV3PropAccessType(baseT, pname); ok {
+				return wrapOpt(ft)
+			}
 			if _, ok := types.ParseGenericArg(baseT, "Handle"); ok {
 				if pname == "index" || pname == "generation" {
 					return wrapOpt("u32")
@@ -574,6 +577,9 @@ func (c *hirCompiler) inferExprHirType(node *ast.Node, scope *hirScope) string {
 					return wrapCallOpt(rt)
 				}
 				if rt, ok := c.inferEcsGpuV2DirectCallType(cname, ce, scope); ok {
+					return wrapCallOpt(rt)
+				}
+				if rt, ok := c.inferGpuV3DirectCallType(cname, ce, scope); ok {
 					return wrapCallOpt(rt)
 				}
 				if rt, ok := c.inferP0P1DirectCallType(cname, ce, scope); ok {

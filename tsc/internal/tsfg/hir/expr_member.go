@@ -1037,6 +1037,9 @@ func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, s
 			return &schema.Expr{Kind: "prop_get", Type: wrapOptType(elem), Name: "value", OwnerType: baseType, FieldIndex: 0, Receiver: recv, Optional: optional, Span: sp}
 		}
 	}
+	if res, ok := c.tryLowerGpuV3PropAccess(baseType, prop, recv, optional, sp); ok {
+		return res
+	}
 	if _, ok := types.ParseGenericArg(baseType, "Handle"); ok {
 		if prop == "index" {
 			return &schema.Expr{Kind: "prop_get", Type: wrapOptType("u32"), Name: "index", OwnerType: baseType, FieldIndex: 0, Receiver: recv, Optional: optional, Span: sp}

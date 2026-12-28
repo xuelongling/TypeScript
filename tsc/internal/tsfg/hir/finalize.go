@@ -418,6 +418,7 @@ func (c *hirCompiler) finalizeProgram(rootPath string) *schema.Program {
 					})
 				}
 				c.validateGpuKernelV2Body(hf)
+				c.validateGpuKernelV3Body(hf)
 			} else if hf.ReturnType != "" && hf.ReturnType != "void" && !c.isValuePlaneType(hf.ReturnType) {
 				c.appendDiag(schema.Diagnostic{
 					Code:     code,

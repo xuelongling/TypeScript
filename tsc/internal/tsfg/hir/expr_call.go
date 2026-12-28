@@ -117,6 +117,9 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 		if res, ok := c.tryLowerEcsGpuV2DirectCall(cname, ce, expectedType, scope, sp); ok {
 			return res
 		}
+		if res, ok := c.tryLowerGpuV3DirectCall(cname, ce, scope, sp); ok {
+			return res
+		}
 		if res, ok := c.tryLowerP0P1DirectCall(cname, ce, scope, sp); ok {
 			return res
 		}

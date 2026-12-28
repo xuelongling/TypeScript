@@ -447,6 +447,18 @@ func (c *hirCompiler) makeDeepReadonlyType(t string, depth int) string {
 	if el, ok := types.ParseGenericArg(t, "StorageReadBuffer"); ok {
 		return "StorageReadBuffer<" + c.makeDeepReadonlyType(el, depth+1) + ">"
 	}
+	if el, ok := types.ParseGenericArg(t, "BindlessBuffers"); ok {
+		return "BindlessBuffers<" + c.makeDeepReadonlyType(el, depth+1) + ">"
+	}
+	if el, ok := types.ParseGenericArg(t, "BindlessTextures2D"); ok {
+		return "BindlessTextures2D<" + c.makeDeepReadonlyType(el, depth+1) + ">"
+	}
+	if el, ok := types.ParseGenericArg(t, "PushConstants"); ok {
+		return "PushConstants<" + c.makeDeepReadonlyType(el, depth+1) + ">"
+	}
+	if el, ok := types.ParseGenericArg(t, "GpuTexture2D"); ok {
+		return "GpuTexture2D<" + c.makeDeepReadonlyType(el, depth+1) + ">"
+	}
 	if k, v, ok := types.ParseTwoGenericArgs(t, "Map"); ok {
 		return "ReadonlyMap<" + c.makeDeepReadonlyType(k, depth+1) + "," + c.makeDeepReadonlyType(v, depth+1) + ">"
 	}

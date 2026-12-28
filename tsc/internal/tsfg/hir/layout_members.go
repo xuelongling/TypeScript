@@ -52,7 +52,7 @@ func (c *hirCompiler) isUniformManagedSpanElem(t string) bool {
 }
 
 func (c *hirCompiler) isValuePlaneType(t string) bool {
-	if prelude.ScalarTypes[t] || prelude.IsVecMathType(t) {
+	if prelude.ScalarTypes[t] || prelude.IsVecMathType(t) || t == "IndirectDispatchArgs" {
 		return true
 	}
 	if c.isP0P1ValuePlaneType(t) {
@@ -1255,5 +1255,5 @@ func (c *hirCompiler) checkValuePlaneLayoutCycles() {
 }
 
 func (c *hirCompiler) extractGpuKernelMeta(sf *ast.SourceFile, stmt *ast.Node, hf *schema.Function) {
-	c.extractGpuKernelMetaV2(sf, stmt, hf)
+	c.extractGpuKernelMetaV3(sf, stmt, hf)
 }

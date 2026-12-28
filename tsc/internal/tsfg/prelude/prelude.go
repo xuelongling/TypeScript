@@ -637,6 +637,37 @@ declare function gpuAtomicXor<T extends i32 | u32>(target: StorageBuffer<T> | Wo
 declare function gpuAtomicExchange<T extends i32 | u32>(target: StorageBuffer<T> | WorkgroupShared<T>, index: u32, value: T): T;
 declare function gpuAtomicCompareExchange<T extends i32 | u32>(target: StorageBuffer<T> | WorkgroupShared<T>, index: u32, expected: T, desired: T): T;
 
+// P4-4A: GPU Compute v3 Typed Bindless, PushConstants, IndirectDispatchArgs & Subgroups (non-deterministic opt-in)
+interface IndirectDispatchArgs {
+  groupCountX: u32;
+  groupCountY: u32;
+  groupCountZ: u32;
+}
+interface GpuTexture2D<F = Vec4f> {
+  readonly __tsfgGpuTexture2D?: F;
+}
+interface BindlessBuffers<T> {
+  readonly [index: number]: StorageBuffer<T>;
+  readonly length: u32;
+  readonly __tsfgBindlessBuffers?: T;
+}
+interface BindlessTextures2D<F = Vec4f> {
+  readonly [index: number]: GpuTexture2D<F>;
+  readonly length: u32;
+  readonly __tsfgBindlessTextures?: F;
+}
+interface PushConstants<P> {
+  readonly value: P;
+  readonly __tsfgPushConstants?: P;
+}
+declare function indirectDispatchArgs(groupCountX: u32, groupCountY: u32, groupCountZ: u32): IndirectDispatchArgs;
+declare function gpuSubgroupAdd<T extends f32 | i32 | u32>(value: T): T;
+declare function gpuSubgroupBroadcast<T extends f32 | i32 | u32>(value: T, lane: u32): T;
+declare function gpuTextureLoad2D<F = Vec4f>(tex: GpuTexture2D<F>, x: u32, y: u32): Vec4f;
+declare function gpuTextureSample2D<F = Vec4f>(tex: GpuTexture2D<F>, u: f32, v: f32): Vec4f;
+declare function gpuUnpackHalf2x16(packed: u32): Vec2f;
+declare function gpuPackHalf2x16(v: Vec2f): u32;
+
 // Compile-time Markers (R01 Section 2.4, R04, R10, R11)
 interface ClassDecoratorContext<C = unknown> {
   readonly Kind: "class";
@@ -651,7 +682,7 @@ declare function abi(Target: unknown, context?: unknown): void;
 declare function system(Target: unknown, context?: unknown): void;
 declare function system(options: { readonly stage?: StageName | u32; readonly before?: readonly string[]; readonly after?: readonly string[] }): (Target: unknown, context?: unknown) => void;
 declare function gpu_kernel(optionsOrTarget?: unknown, context?: unknown): void;
-declare function gpu_kernel(options: { readonly workgroupSize?: u32 | readonly [u32, u32, u32] }): (Target: unknown, context?: unknown) => void;
+declare function gpu_kernel(options: { readonly workgroupSize?: u32 | readonly [u32, u32, u32]; readonly nonDeterministic?: bool; readonly indirect?: bool }): (Target: unknown, context?: unknown) => void;
 declare function no_alloc<F>(target: F, context?: unknown): void;
 declare function no_gc<F>(target: F, context?: unknown): void;
 declare function no_host_io<F>(target: F, context?: unknown): void;
