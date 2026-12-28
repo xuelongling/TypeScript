@@ -492,3 +492,34 @@ func TestP4PreludeExportsContainNewTypes(t *testing.T) {
 		t.Fatalf("expected ok, got %+v", resp.Diagnostics)
 	}
 }
+
+func TestP4FreeFx64MathIntrinsics(t *testing.T) {
+	t.Parallel()
+	src := `
+export function testFx64Free(): fx64 {
+	const r: fx64 = fx64Sqrt(fx64FromI64(9 as i64));
+	const p: fx64 = fx64Mul(r, fx64FromI64(2 as i64));
+	const q: fx64 = fx64Div(p, fx64FromI64(3 as i64));
+	return q;
+}
+`
+	resp := compileP0P1(t, src)
+	if resp.Status != "ok" || resp.Program == nil {
+		t.Fatalf("expected ok for free fx64 intrinsics, got %+v", resp.Diagnostics)
+	}
+	fn := findFn(resp.Program, "testFx64Free")
+	if fn == nil {
+		t.Fatalf("missing testFx64Free")
+	}
+	seen := map[string]string{}
+	schema.WalkStmts(fn.Body, nil, func(e *schema.Expr) {
+		if e.Kind == "math_op" && (e.Op == "fx64Sqrt" || e.Op == "fx64Mul" || e.Op == "fx64Div") {
+			seen[e.Op] = e.Type
+		}
+	})
+	for _, op := range []string{"fx64Sqrt", "fx64Mul", "fx64Div"} {
+		if seen[op] != "fx64" {
+			t.Fatalf("expected %s to lower with type fx64, got %q", op, seen[op])
+		}
+	}
+}
