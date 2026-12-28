@@ -739,8 +739,8 @@ func (w *Workspace) collectReachableInputs(targetVpath string, includeImportersF
 		}
 	}
 
-	// For workspace-wide `textDocument/references`, use cached AST NameTable O(1) filtering
-	// to include only workspace documents mentioning the target identifier.
+	// For workspace-wide references, rename, and call hierarchy, use cached AST NameTable O(1)
+	// filtering across both open documents and workspace disk files under rootDir.
 	if includeImportersForIdent != "" {
 		for _, doc := range openDocs {
 			if added[keyOf(doc.vpath)] {
@@ -752,6 +752,9 @@ func (w *Workspace) collectReachableInputs(targetVpath string, includeImportersF
 					walk(doc.vpath)
 				}
 			}
+		}
+		for _, diskFile := range w.collectWorkspaceFilesForIdent(includeImportersForIdent, added, keyOf) {
+			files = append(files, diskFile)
 		}
 	}
 

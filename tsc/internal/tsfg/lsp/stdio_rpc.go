@@ -130,6 +130,49 @@ type textDocOnlyParams struct {
 	} `json:"textDocument"`
 }
 
+type referenceContext struct {
+	IncludeDeclaration bool `json:"includeDeclaration"`
+}
+
+type referencesParams struct {
+	TextDocument struct {
+		URI string `json:"uri"`
+	} `json:"textDocument"`
+	Position Position          `json:"position"`
+	Context  *referenceContext `json:"context,omitempty"`
+}
+
+type renameParams struct {
+	TextDocument struct {
+		URI string `json:"uri"`
+	} `json:"textDocument"`
+	Position Position `json:"position"`
+	NewName  string   `json:"newName"`
+}
+
+type callHierarchyItemParams struct {
+	Item CallHierarchyItem `json:"item"`
+}
+
+type inlayHintParams struct {
+	TextDocument struct {
+		URI string `json:"uri"`
+	} `json:"textDocument"`
+	Range *Range `json:"range,omitempty"`
+}
+
+type codeActionContext struct {
+	Only []string `json:"only,omitempty"`
+}
+
+type codeActionParams struct {
+	TextDocument struct {
+		URI string `json:"uri"`
+	} `json:"textDocument"`
+	Range   *Range             `json:"range,omitempty"`
+	Context *codeActionContext `json:"context,omitempty"`
+}
+
 type registerPkgParams struct {
 	Name string `json:"name"`
 	Dts  string `json:"dts"`
@@ -273,18 +316,26 @@ func (s *StdioServer) handleMessage(ctx context.Context, bw *bufio.Writer, msg *
 		s.Workspace.SetRoot(rootURI, params.RootPath)
 		result := map[string]any{
 			"capabilities": map[string]any{
+				"callHierarchyProvider":  true,
+				"codeActionProvider":     map[string]any{"codeActionKinds": []string{"quickfix"}},
 				"codeLensProvider":       map[string]any{"resolveProvider": false},
 				"completionProvider":     map[string]any{"triggerCharacters": []string{"@", ".", "<"}},
 				"definitionProvider":     true,
 				"documentSymbolProvider": true,
 				"hoverProvider":          true,
+				"inlayHintProvider":      true,
 				"referencesProvider":     true,
-				"signatureHelpProvider":  map[string]any{"triggerCharacters": []string{"(", ","}},
-				"textDocumentSync":       2,
+				"renameProvider":         map[string]any{"prepareProvider": true},
+				"semanticTokensProvider": map[string]any{
+					"legend": SemanticTokensLegend(),
+					"full":   true,
+				},
+				"signatureHelpProvider": map[string]any{"triggerCharacters": []string{"(", ","}},
+				"textDocumentSync":      2,
 			},
 			"serverInfo": map[string]any{
 				"name":    "tsfg-lsp",
-				"version": "2.0.0",
+				"version": "2.1.0",
 			},
 		}
 		return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: result})
@@ -485,19 +536,21 @@ func (s *StdioServer) handleMessage(ctx context.Context, bw *bufio.Writer, msg *
 		return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: sh})
 
 	case "textDocument/references":
-		var params textDocPositionParams
+		var params referencesParams
 		if err := json.Unmarshal(msg.Params, &params); err != nil {
 			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: []lspLocation{}})
 		}
-		// Extract identifier text at cursor using cached AST first so AcquireProgram can include
-		// only workspace files whose NameTable references that symbol.
+		includeDecl := true
+		if params.Context != nil {
+			includeDecl = params.Context.IncludeDeclaration
+		}
 		identName := s.cursorIdentName(params.TextDocument.URI, params.Position)
 		prog, _, _, _, sf, _ := s.Workspace.AcquireProgram(params.TextDocument.URI, identName)
 		if prog == nil || sf == nil {
 			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: []lspLocation{}})
 		}
 		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
-		rawRefs := lspReferences(prog, check, sf, params.Position.Line, params.Position.Character)
+		rawRefs := lspReferencesWithOptions(prog, check, sf, params.Position.Line, params.Position.Character, includeDecl)
 		release()
 		locs := make([]lspLocation, 0, len(rawRefs))
 		for _, r := range rawRefs {
@@ -507,6 +560,157 @@ func (s *StdioServer) handleMessage(ctx context.Context, bw *bufio.Writer, msg *
 			})
 		}
 		return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: locs})
+
+	case "textDocument/prepareRename":
+		var params textDocPositionParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil {
+			return false, s.emit(bw, rpcErrorResponse{
+				JSONRPC: "2.0",
+				ID:      msg.ID,
+				Error:   &rpcError{Code: -32602, Message: fmt.Sprintf("invalid prepareRename params: %v", err)},
+			})
+		}
+		prog, _, _, _, sf, _ := s.Workspace.AcquireProgram(params.TextDocument.URI, "")
+		if prog == nil || sf == nil {
+			return false, s.emit(bw, rpcErrorResponse{
+				JSONRPC: "2.0",
+				ID:      msg.ID,
+				Error:   &rpcError{Code: -32000, Message: "document not loaded"},
+			})
+		}
+		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
+		prep, pErr := lspPrepareRename(check, sf, params.Position.Line, params.Position.Character)
+		release()
+		if pErr != nil {
+			return false, s.emit(bw, rpcErrorResponse{
+				JSONRPC: "2.0",
+				ID:      msg.ID,
+				Error:   &rpcError{Code: -32000, Message: pErr.Error()},
+			})
+		}
+		return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: prep})
+
+	case "textDocument/rename":
+		var params renameParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil {
+			return false, s.emit(bw, rpcErrorResponse{
+				JSONRPC: "2.0",
+				ID:      msg.ID,
+				Error:   &rpcError{Code: -32602, Message: fmt.Sprintf("invalid rename params: %v", err)},
+			})
+		}
+		identName := s.cursorIdentName(params.TextDocument.URI, params.Position)
+		prog, _, _, _, sf, _ := s.Workspace.AcquireProgram(params.TextDocument.URI, identName)
+		if prog == nil || sf == nil {
+			return false, s.emit(bw, rpcErrorResponse{
+				JSONRPC: "2.0",
+				ID:      msg.ID,
+				Error:   &rpcError{Code: -32000, Message: "document not loaded"},
+			})
+		}
+		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
+		edit, rErr := lspRename(s.Workspace, prog, check, sf, params.Position.Line, params.Position.Character, params.NewName, params.TextDocument.URI)
+		release()
+		if rErr != nil {
+			return false, s.emit(bw, rpcErrorResponse{
+				JSONRPC: "2.0",
+				ID:      msg.ID,
+				Error:   &rpcError{Code: -32000, Message: rErr.Error()},
+			})
+		}
+		return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: edit})
+
+	case "textDocument/prepareCallHierarchy":
+		var params textDocPositionParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil {
+			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: nil})
+		}
+		prog, _, _, _, sf, _ := s.Workspace.AcquireProgram(params.TextDocument.URI, "")
+		if prog == nil || sf == nil {
+			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: nil})
+		}
+		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
+		items := lspPrepareCallHierarchy(s.Workspace, check, sf, params.Position.Line, params.Position.Character, params.TextDocument.URI)
+		release()
+		return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: items})
+
+	case "callHierarchy/incomingCalls":
+		var params callHierarchyItemParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil || params.Item.URI == "" {
+			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: []CallHierarchyIncomingCall{}})
+		}
+		identName := params.Item.Name
+		if params.Item.Data != nil && params.Item.Data.Name != "" {
+			identName = params.Item.Data.Name
+		}
+		prog, _, _, _, sf, _ := s.Workspace.AcquireProgram(params.Item.URI, identName)
+		if prog == nil || sf == nil {
+			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: []CallHierarchyIncomingCall{}})
+		}
+		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
+		calls := lspCallHierarchyIncomingCalls(s.Workspace, prog, check, sf, &params.Item)
+		release()
+		return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: calls})
+
+	case "callHierarchy/outgoingCalls":
+		var params callHierarchyItemParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil || params.Item.URI == "" {
+			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: []CallHierarchyOutgoingCall{}})
+		}
+		prog, _, _, _, sf, _ := s.Workspace.AcquireProgram(params.Item.URI, "")
+		if prog == nil || sf == nil {
+			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: []CallHierarchyOutgoingCall{}})
+		}
+		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
+		calls := lspCallHierarchyOutgoingCalls(s.Workspace, check, sf, &params.Item)
+		release()
+		return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: calls})
+
+	case "textDocument/semanticTokens/full":
+		var params textDocOnlyParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil {
+			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: &SemanticTokens{Data: []int{}}})
+		}
+		prog, _, _, _, sf, _ := s.Workspace.AcquireProgram(params.TextDocument.URI, "")
+		if prog == nil || sf == nil {
+			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: &SemanticTokens{Data: []int{}}})
+		}
+		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
+		tokens := lspSemanticTokensFull(check, sf)
+		release()
+		return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: tokens})
+
+	case "textDocument/inlayHint":
+		var params inlayHintParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil {
+			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: []InlayHint{}})
+		}
+		prog, _, _, _, sf, _ := s.Workspace.AcquireProgram(params.TextDocument.URI, "")
+		if prog == nil || sf == nil {
+			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: []InlayHint{}})
+		}
+		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
+		hints := lspInlayHints(prog.GetSourceFiles(), check, sf, params.Range)
+		release()
+		return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: hints})
+
+	case "textDocument/codeAction":
+		var params codeActionParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil {
+			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: []CodeAction{}})
+		}
+		prog, _, _, _, sf, _ := s.Workspace.AcquireProgram(params.TextDocument.URI, "")
+		if prog == nil || sf == nil {
+			return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: []CodeAction{}})
+		}
+		var onlyKinds []string
+		if params.Context != nil {
+			onlyKinds = params.Context.Only
+		}
+		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
+		actions := lspCodeActions(prog.GetSourceFiles(), check, sf, params.TextDocument.URI, params.Range, onlyKinds)
+		release()
+		return false, s.emit(bw, rpcResponse{JSONRPC: "2.0", ID: msg.ID, Result: actions})
 
 	case "textDocument/codeLens":
 		var params textDocOnlyParams
@@ -541,8 +745,11 @@ func (s *StdioServer) cursorIdentName(uri string, pos Position) string {
 		return ""
 	}
 	off := lspOffsetFromLineChar(sf, pos.Line, pos.Character)
-	node := tsfghir.FindNodeAtPosition(sf, off)
-	if node != nil && node.Kind == ast.KindIdentifier {
+	node := findNodeStrictlyAtPosition(sf, off)
+	if node == nil {
+		node = tsfghir.FindNodeAtPosition(sf, off)
+	}
+	if node != nil && (node.Kind == ast.KindIdentifier || node.Kind == ast.KindPrivateIdentifier) {
 		return node.Text()
 	}
 	return ""
