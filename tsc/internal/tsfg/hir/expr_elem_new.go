@@ -60,6 +60,12 @@ func (c *hirCompiler) resolveElemAccessType(baseType string, constIdx int, hasCo
 		} else if elem, ok := types.ParseGenericArg(arm, "WorkgroupShared"); ok {
 			isIndexed = true
 			armElems = append(armElems, elem)
+		} else if elem, ok := types.ParseGenericArg(arm, "BindlessBuffers"); ok {
+			isIndexed = true
+			armElems = append(armElems, "StorageBuffer<"+elem+">")
+		} else if elem, ok := types.ParseGenericArg(arm, "BindlessTextures2D"); ok {
+			isIndexed = true
+			armElems = append(armElems, "GpuTexture2D<"+elem+">")
 		} else if elem, _, ok := types.ParseTwoGenericArgs(arm, "FixedArray"); ok {
 			isIndexed = true
 			armElems = append(armElems, elem)
@@ -231,7 +237,12 @@ func (c *hirCompiler) lowerElemAccessWithRecv(node *ast.Node, scope *hirScope, s
 		c.addError("r01-d-scalar-type", "r01-conversions", "types",
 			fmt.Sprintf("cannot index nullable captured/global '%s' after an intervening call; re-check nullability or bind to a local const", recv.Type), sf, node)
 	}
-	idx := c.lowerExpr(ea.ArgumentExpression, "i32", scope)
+	idxHint := "i32"
+	if c.isBindlessType(baseType) {
+		idxHint = "u32"
+	}
+	idx := c.lowerExpr(ea.ArgumentExpression, idxHint, scope)
+	c.validateGpuV3BindlessIndex(baseType, idx, sf, ea.ArgumentExpression)
 	constIdx := -1
 	hasConstIdx := false
 	if idx.Kind == "int_lit" {

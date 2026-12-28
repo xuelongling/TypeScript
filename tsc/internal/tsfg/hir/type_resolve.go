@@ -720,6 +720,7 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 				return "fx64"
 			}
 			if refName == "StringView" || refName == "ScratchArena" || refName == "ScratchMarkGuard" || refName == "ProfilerZoneGuard" || refName == "CommandBuffer" ||
+				refName == "IndirectDispatchArgs" ||
 				refName == "YieldWait" || refName == "ChildOf" || refName == "PrefabOf" ||
 				refName == "Uint8ArrayView" || refName == "Int32ArrayView" || refName == "Float32ArrayView" ||
 				prelude.IsFixedPointType(refName) || prelude.IsVecFxType(refName) || prelude.IsPrngType(refName) ||
@@ -856,7 +857,7 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 						}
 					}
 				}
-			case "StorageReadBuffer", "StorageBuffer", "UniformBuffer", "WorkgroupShared":
+			case "StorageReadBuffer", "StorageBuffer", "UniformBuffer", "WorkgroupShared", "BindlessBuffers", "BindlessTextures2D", "PushConstants", "GpuTexture2D":
 				if len(typeArgs) == 1 {
 					return refName + "<" + typeArgs[0] + ">"
 				}

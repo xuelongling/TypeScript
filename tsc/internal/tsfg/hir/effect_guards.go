@@ -140,6 +140,9 @@ func (c *hirCompiler) isManagedHeapRefType(ty string) bool {
 		strings.HasPrefix(clean, "Handle<") || strings.HasPrefix(clean, "Query<") ||
 		strings.HasPrefix(clean, "StorageBuffer<") || strings.HasPrefix(clean, "StorageReadBuffer<") ||
 		strings.HasPrefix(clean, "UniformBuffer<") || strings.HasPrefix(clean, "WorkgroupShared<") ||
+		strings.HasPrefix(clean, "BindlessBuffers<") || strings.HasPrefix(clean, "BindlessTextures2D<") ||
+		strings.HasPrefix(clean, "PushConstants<") || strings.HasPrefix(clean, "GpuTexture2D<") ||
+		clean == "IndirectDispatchArgs" ||
 		strings.HasPrefix(clean, "Pair<") || strings.HasPrefix(clean, "Lookup<") ||
 		strings.HasPrefix(clean, "EventReader<") || strings.HasPrefix(clean, "EventWriter<") ||
 		strings.HasPrefix(clean, "Res<") || strings.HasPrefix(clean, "ResMut<") {
@@ -279,6 +282,14 @@ func (c *hirCompiler) resolveContainerElemTypes(recvType string, idxExpr *schema
 		}
 		if el, ok := types.ParseGenericArg(clean, "StorageReadBuffer"); ok {
 			out = append(out, el)
+			continue
+		}
+		if el, ok := types.ParseGenericArg(clean, "BindlessBuffers"); ok {
+			out = append(out, "StorageBuffer<"+el+">")
+			continue
+		}
+		if el, ok := types.ParseGenericArg(clean, "BindlessTextures2D"); ok {
+			out = append(out, "GpuTexture2D<"+el+">")
 			continue
 		}
 		if tup := types.ParseTupleTypes(clean); len(tup) > 0 {

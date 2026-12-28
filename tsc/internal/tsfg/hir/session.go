@@ -759,6 +759,9 @@ func isUnsupportedTargetTriple(target string) bool {
 		return false
 	}
 	tl := strings.ToLower(target)
+	if tl == "wasm32-web" || tl == "wasm32-unknown-emscripten" || tl == "webgpu" || tl == "wgsl" {
+		return false
+	}
 	for _, abi32 := range []string{"arm64_32", "aarch64_32", "ilp32", "gnux32", "muslx32"} {
 		if strings.Contains(tl, abi32) {
 			return true
