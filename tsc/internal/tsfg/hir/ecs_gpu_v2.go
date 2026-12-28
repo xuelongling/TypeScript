@@ -153,8 +153,11 @@ func (c *hirCompiler) extractEcsSystemMetaV2(sf *ast.SourceFile, stmt *ast.Node,
 					c.recordEcsPairIfPresent(ct, sys)
 					continue
 				}
+				if c.tryExtractQueryAccumulateElem(sf, p, elem, seenAccess, &accessIdx, hf, sys) {
+					continue
+				}
 				c.addError("r10-component-nonvalue", "r01-kernel", "types",
-					fmt.Sprintf("@system %s Query element '%s' must be Read<C>, Write<C>, With<C>, Without<C>, or Changed<C>", hf.Name, elem), sf, p)
+					fmt.Sprintf("@system %s Query element '%s' must be Read<C>, Write<C>, Accumulate<C>, With<C>, Without<C>, or Changed<C>", hf.Name, elem), sf, p)
 			}
 			continue
 		}

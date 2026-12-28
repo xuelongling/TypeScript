@@ -555,6 +555,9 @@ func (c *hirCompiler) extractEcsSystemV3Param(sf *ast.SourceFile, p *ast.Node, p
 		*accessIdx++
 		return true
 	}
+	if c.tryExtractAccumulateParam(sf, p, pType, accessIdx, hf, sys) {
+		return true
+	}
 	if inner, ok := types.ParseGenericArg(pType, "ResMut"); ok {
 		_, _, canonicalName, compID := c.resolveEcsComponentRef(inner)
 		sys.Accesses = append(sys.Accesses, schema.EcsQueryParam{
@@ -737,6 +740,9 @@ func (c *hirCompiler) tryLowerP0P1DirectCall(cname string, ce *ast.CallExpressio
 		}
 	}
 
+	if res, ok := c.tryLowerP4EcsCoroDirectCall(cname, ce, scope, sp); ok {
+		return res, true
+	}
 	if cname == "stepCoro" {
 		args := lowerArgs(nil)
 		yT, rT := "YieldWait", "void"
@@ -813,6 +819,9 @@ func (c *hirCompiler) tryLowerP0P1DirectCall(cname string, ce *ast.CallExpressio
 func (c *hirCompiler) inferP0P1DirectCallType(cname string, ce *ast.CallExpression, scope *hirScope) (string, bool) {
 	if prelude.IsCoroWaitFunc(cname) {
 		return "YieldWait", true
+	}
+	if t, ok := c.tryInferP4EcsCoroDirectCallType(cname, ce, scope); ok {
+		return t, true
 	}
 	if cname == "stepCoro" {
 		if ce.Arguments != nil && len(ce.Arguments.Nodes) >= 1 {
@@ -1021,6 +1030,9 @@ func (c *hirCompiler) tryLowerP0P1MethodCall(baseType, mname string, recv *schem
 	if _, ok := types.ParseGenericArg(baseType, "EventWriter"); ok && mname == "send" {
 		return &schema.Expr{Kind: "method_call", Op: "event_send", Name: mname, OwnerType: baseType, Type: wrapOpt("void"), Receiver: recv, Args: lowerArgs(), Optional: isOpt, Span: sp}, true
 	}
+	if res, ok := c.tryLowerP4EcsCoroMethodCall(baseType, mname, recv, ce, isOpt, scope, sp); ok {
+		return res, true
+	}
 	if baseType == "Pcg32" && mname == "nextU32" {
 		return &schema.Expr{Kind: "method_call", Op: "pcg32_next", Name: mname, OwnerType: baseType, Type: wrapOpt("u32"), Receiver: recv, Args: lowerArgs(), Optional: isOpt, Span: sp}, true
 	}
@@ -1071,6 +1083,9 @@ func (c *hirCompiler) tryLowerP0P1PropAccess(baseType, prop string, recv *schema
 		case "isDone":
 			return &schema.Expr{Kind: "prop_get", Type: wrapOpt("bool"), Name: prop, OwnerType: baseType, FieldIndex: 1, Receiver: recv, Optional: optional, Span: sp}, true
 		}
+	}
+	if res, ok := c.tryLowerP4EcsCoroPropAccess(baseType, prop, optional, sp); ok {
+		return res, true
 	}
 	if inner, ok := types.ParseGenericArg(baseType, "Res"); ok && prop == "value" {
 		return &schema.Expr{Kind: "prop_get", Type: wrapOpt(inner), Name: prop, OwnerType: baseType, FieldIndex: 0, Receiver: recv, Optional: optional, Span: sp}, true

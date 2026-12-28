@@ -370,12 +370,14 @@ func (c *hirCompiler) isManagedRefType(t string) bool {
 			continue
 		}
 		if prelude.ScalarTypes[part] || part == "StringView" || part == "ScratchArena" || part == "ScratchMarkGuard" || part == "ProfilerZoneGuard" || part == "CommandBuffer" ||
+			part == "SpatialGrid2D" || part == "SpatialGrid3D" || part == "StaticBVH" ||
 			part == "YieldWait" || part == "ChildOf" || part == "PrefabOf" ||
 			prelude.IsByteViewType(part) || prelude.IsVecMathType(part) ||
 			prelude.IsFixedPointType(part) || prelude.IsVecFxType(part) || prelude.IsPrngType(part) {
 			continue
 		}
 		if strings.HasPrefix(part, "Pair<") || strings.HasPrefix(part, "Lookup<") ||
+			strings.HasPrefix(part, "Accumulate<") ||
 			strings.HasPrefix(part, "EventReader<") || strings.HasPrefix(part, "EventWriter<") ||
 			strings.HasPrefix(part, "Res<") || strings.HasPrefix(part, "ResMut<") {
 			continue

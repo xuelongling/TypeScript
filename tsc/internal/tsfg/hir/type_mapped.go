@@ -129,7 +129,7 @@ func (c *hirCompiler) resolveMappedType(mt *ast.MappedTypeNode, subst map[string
 		if mt.NameType == nil {
 			if prelude.ScalarTypes[targetT] || targetT == "bool" || targetT == "string" || targetT == "void" ||
 				targetT == "null" || targetT == "undefined" || targetT == "never" || targetT == "bigint" ||
-				targetT == "StringView" || targetT == "ScratchArena" || prelude.IsByteViewType(targetT) || prelude.IsVecMathType(targetT) {
+				targetT == "StringView" || targetT == "ScratchArena" || targetT == "SpatialGrid2D" || targetT == "SpatialGrid3D" || targetT == "StaticBVH" || prelude.IsByteViewType(targetT) || prelude.IsVecMathType(targetT) {
 				return targetT
 			}
 			if _, _, isFn := types.ParseFnSigType(targetT); isFn {
@@ -907,7 +907,7 @@ func (c *hirCompiler) resolveCheckerType(t *checker.Type, checkerSubst map[*chec
 			switch sym.Name {
 			case "ScratchByteWriter":
 				return "ByteWriter"
-			case "StringView", "ScratchArena", "CommandBuffer", "IndirectDispatchArgs", "ByteReader", "ByteWriter", "Vec2f", "Vec3f", "Vec4f", "Quatf", "Mat4f":
+			case "StringView", "ScratchArena", "CommandBuffer", "IndirectDispatchArgs", "SpatialGrid2D", "SpatialGrid3D", "StaticBVH", "ByteReader", "ByteWriter", "Vec2f", "Vec3f", "Vec4f", "Quatf", "Mat4f":
 				return sym.Name
 			case "Error":
 				return c.ensureBuiltinErrorType(sym).ID
@@ -948,7 +948,7 @@ func (c *hirCompiler) resolveCheckerType(t *checker.Type, checkerSubst map[*chec
 				if len(args) == 1 {
 					return sym.Name + "<" + c.resolveCheckerType(args[0], checkerSubst, depth+1) + ">"
 				}
-			case "StorageReadBuffer", "StorageBuffer", "UniformBuffer", "WorkgroupShared", "BindlessBuffers", "BindlessTextures2D", "PushConstants", "GpuTexture2D", "Promise", "PromiseLike", "Query", "Read", "Write", "With", "Without", "Changed":
+			case "StorageReadBuffer", "StorageBuffer", "UniformBuffer", "WorkgroupShared", "BindlessBuffers", "BindlessTextures2D", "PushConstants", "GpuTexture2D", "Promise", "PromiseLike", "Query", "Read", "Write", "Accumulate", "With", "Without", "Changed", "Res", "ResMut":
 				args := c.check.TSFGTypeArguments(t)
 				if len(args) == 1 {
 					return sym.Name + "<" + c.resolveCheckerType(args[0], checkerSubst, depth+1) + ">"
