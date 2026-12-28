@@ -620,7 +620,7 @@ func (c *Checker) checkFunctionScratchEscapes(
 		switch e.Kind {
 		case "scratch_op":
 			switch e.Op {
-			case "alloc_span", "alloc_read_span":
+			case "alloc_span", "alloc_read_span", "scope_mark", "format":
 				// LIFO rewind at depth d invalidates ALL allocations performed while inside depth d,
 				// even when invoked through an outer arena reference.
 				return scratchTaint{isScratch: true, originDepth: depth}

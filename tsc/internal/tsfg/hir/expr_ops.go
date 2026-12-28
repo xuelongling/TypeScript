@@ -15,7 +15,7 @@ import (
 )
 
 func extractUniqueNumericScalarHint(t string) string {
-	if prelude.ScalarTypes[t] && t != "bool" {
+	if (prelude.ScalarTypes[t] && t != "bool") || prelude.IsFixedPointType(t) {
 		return t
 	}
 	parts := types.SplitUnionTopLevel(t)
@@ -24,7 +24,7 @@ func extractUniqueNumericScalarHint(t string) string {
 	}
 	var numMembers []string
 	for _, p := range parts {
-		if prelude.ScalarTypes[p] && p != "bool" {
+		if (prelude.ScalarTypes[p] && p != "bool") || prelude.IsFixedPointType(p) {
 			numMembers = append(numMembers, p)
 		}
 	}
@@ -877,7 +877,7 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 					}
 				}
 			}
-		} else if prelude.ScalarTypes[lhs.Type] && prelude.ScalarTypes[rhs.Type] {
+		} else if (prelude.ScalarTypes[lhs.Type] || prelude.IsFixedPointType(lhs.Type)) && (prelude.ScalarTypes[rhs.Type] || prelude.IsFixedPointType(rhs.Type)) {
 			if (op == "<" || op == "<=" || op == ">" || op == ">=" || op == "-" || op == "*" || op == "/" || op == "%" || op == "**") && (lhs.Type == "bool" || rhs.Type == "bool") {
 				scalarMismatch = true
 				c.addError("r01-d-scalar-type", "r01-conversions", "types",
@@ -938,7 +938,7 @@ func (c *hirCompiler) lowerBinaryExpr(node *ast.Node, expectedType string, scope
 		return &schema.Expr{Kind: "str_op", Op: "concat", Type: "string", Left: lhs, Right: rhs, Span: sp}
 	}
 	if op == "+" {
-		if prelude.ScalarTypes[lhs.Type] && prelude.ScalarTypes[rhs.Type] {
+		if (prelude.ScalarTypes[lhs.Type] || prelude.IsFixedPointType(lhs.Type)) && (prelude.ScalarTypes[rhs.Type] || prelude.IsFixedPointType(rhs.Type)) {
 			if lhs.Type == "bool" || rhs.Type == "bool" {
 				scalarMismatch = true
 				c.addError("r01-d-scalar-type", "r01-conversions", "types",

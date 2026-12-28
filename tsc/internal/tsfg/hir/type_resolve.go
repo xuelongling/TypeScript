@@ -713,7 +713,13 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 			if refName == "ScratchByteWriter" {
 				return "ByteWriter"
 			}
-			if refName == "StringView" || refName == "ScratchArena" || refName == "CommandBuffer" ||
+			if refName == "Fx32" {
+				return "fx32"
+			}
+			if refName == "Fx64" {
+				return "fx64"
+			}
+			if refName == "StringView" || refName == "ScratchArena" || refName == "ScratchMarkGuard" || refName == "ProfilerZoneGuard" || refName == "CommandBuffer" ||
 				refName == "YieldWait" || refName == "ChildOf" || refName == "PrefabOf" ||
 				refName == "Uint8ArrayView" || refName == "Int32ArrayView" || refName == "Float32ArrayView" ||
 				prelude.IsFixedPointType(refName) || prelude.IsVecFxType(refName) || prelude.IsPrngType(refName) ||
@@ -722,6 +728,9 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 			}
 			if refName == "FixedArray" {
 				return c.resolveFixedArrayTypeNode(tr, subst, depth)
+			}
+			if vc, okVC := c.resolveValueContainerTypeNode(refName, tr, subst, depth); okVC {
+				return vc
 			}
 			if refName == "Object" {
 				return c.emptyObjectTypeID()

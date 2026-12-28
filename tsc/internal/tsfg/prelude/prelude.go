@@ -46,6 +46,10 @@ interface IterableIterator<T, TReturn = unknown, TNext = unknown> extends Iterat
 }
 interface SymbolConstructor {
   readonly iterator: unique symbol;
+  readonly dispose: unique symbol;
+}
+interface Disposable {
+  [Symbol.dispose](): void;
 }
 declare const Symbol: SymbolConstructor;
 
@@ -191,20 +195,63 @@ interface ScratchSpan<T> {
 interface ScratchArena {
   allocSpan<T>(length: u32): ScratchSpan<T>;
   allocReadSpan<T>(source: ReadSpan<T> | ReadScratchSpan<T> | ReadonlyArray<T>): ReadScratchSpan<T>;
+  scopeMark(): ScratchMarkGuard;
+  format(fmt: string, ...args: (i8 | i16 | i32 | i64 | isize | u8 | u16 | u32 | u64 | usize | f16 | f32 | f64 | fx32 | fx64 | bool | StringView | string)[]): StringView;
   readonly __tsfgScratchArena: true;
 }
+interface ScratchMarkGuard {
+  dispose(): void;
+  [Symbol.dispose](): void;
+  readonly __tsfgScratchMarkGuard: true;
+}
+interface ProfilerZoneGuard {
+  dispose(): void;
+  [Symbol.dispose](): void;
+  readonly __tsfgProfilerZoneGuard: true;
+}
+declare function profilerZone(label: string): ProfilerZoneGuard;
 declare function withScratch<R>(body: (arena: ScratchArena) => R): R;
 
 // Value-plane SIMD math & binary codec types (E2 — zero-GC, pure value plane)
 interface Vec2f {
   readonly x: f32;
   readonly y: f32;
+  readonly xy: Vec2f;
+  add(b: Vec2f): Vec2f;
+  sub(b: Vec2f): Vec2f;
+  mul(b: Vec2f): Vec2f;
+  div(b: Vec2f): Vec2f;
+  scale(s: f32): Vec2f;
+  dot(b: Vec2f): f32;
+  len(): f32;
+  lenSq(): f32;
+  norm(): Vec2f;
+  lerp(b: Vec2f, t: f32): Vec2f;
+  clamp(min: Vec2f, max: Vec2f): Vec2f;
+  min(b: Vec2f): Vec2f;
+  max(b: Vec2f): Vec2f;
   readonly __tsfgVecKind: "Vec2f";
 }
 interface Vec3f {
   readonly x: f32;
   readonly y: f32;
   readonly z: f32;
+  readonly xy: Vec2f;
+  readonly xyz: Vec3f;
+  add(b: Vec3f): Vec3f;
+  sub(b: Vec3f): Vec3f;
+  mul(b: Vec3f): Vec3f;
+  div(b: Vec3f): Vec3f;
+  scale(s: f32): Vec3f;
+  dot(b: Vec3f): f32;
+  cross(b: Vec3f): Vec3f;
+  len(): f32;
+  lenSq(): f32;
+  norm(): Vec3f;
+  lerp(b: Vec3f, t: f32): Vec3f;
+  clamp(min: Vec3f, max: Vec3f): Vec3f;
+  min(b: Vec3f): Vec3f;
+  max(b: Vec3f): Vec3f;
   readonly __tsfgVecKind: "Vec3f";
 }
 interface Vec4f {
@@ -212,6 +259,22 @@ interface Vec4f {
   readonly y: f32;
   readonly z: f32;
   readonly w: f32;
+  readonly xy: Vec2f;
+  readonly xyz: Vec3f;
+  readonly zw: Vec2f;
+  add(b: Vec4f): Vec4f;
+  sub(b: Vec4f): Vec4f;
+  mul(b: Vec4f): Vec4f;
+  div(b: Vec4f): Vec4f;
+  scale(s: f32): Vec4f;
+  dot(b: Vec4f): f32;
+  len(): f32;
+  lenSq(): f32;
+  norm(): Vec4f;
+  lerp(b: Vec4f, t: f32): Vec4f;
+  clamp(min: Vec4f, max: Vec4f): Vec4f;
+  min(b: Vec4f): Vec4f;
+  max(b: Vec4f): Vec4f;
   readonly __tsfgVecKind: "Vec4f";
 }
 interface Quatf {
@@ -219,6 +282,11 @@ interface Quatf {
   readonly y: f32;
   readonly z: f32;
   readonly w: f32;
+  mul(b: Quatf): Quatf;
+  rot(v: Vec3f): Vec3f;
+  norm(): Quatf;
+  lerp(b: Quatf, t: f32): Quatf;
+  slerp(b: Quatf, t: f32): Quatf;
   readonly __tsfgVecKind: "Quatf";
 }
 interface Mat4f {
@@ -226,6 +294,10 @@ interface Mat4f {
   readonly c1: Vec4f;
   readonly c2: Vec4f;
   readonly c3: Vec4f;
+  mul(b: Mat4f): Mat4f;
+  transformVec4(v: Vec4f): Vec4f;
+  transformPoint3(p: Vec3f): Vec3f;
+  transpose(): Mat4f;
   readonly __tsfgVecKind: "Mat4f";
 }
 declare function vec2f(x: f32, y: f32): Vec2f;
@@ -302,6 +374,8 @@ interface ByteWriter {
   writeF64BE(value: f64): void;
   writeUtf8(value: string): u32;
   reset(): void;
+  dispose(): void;
+  [Symbol.dispose](): void;
   readonly __tsfgByteWriter: true;
   readonly __tsfgWritable: true;
 }
@@ -695,17 +769,55 @@ interface Float32ArrayView {
 }
 
 // P1-A: Deterministic transcendentals, fixed-point scalars/vectors & value-plane PRNGs
-type fx32 = number & { readonly [__tsfgScalarBrand]: "fx32" };
-type fx64 = number & { readonly [__tsfgScalarBrand]: "fx64" };
+type fx32 = number & {
+  readonly [__tsfgScalarBrand]: "fx32";
+  add(b: fx32): fx32;
+  sub(b: fx32): fx32;
+  mul(b: fx32): fx32;
+  div(b: fx32): fx32;
+  scale(s: fx32): fx32;
+  dot(b: fx32): fx32;
+  len(): fx32;
+  lenSq(): fx32;
+};
+type fx64 = number & {
+  readonly [__tsfgScalarBrand]: "fx64";
+  add(b: fx64): fx64;
+  sub(b: fx64): fx64;
+  mul(b: fx64): fx64;
+  div(b: fx64): fx64;
+  scale(s: fx64): fx64;
+  dot(b: fx64): fx64;
+  len(): fx64;
+  lenSq(): fx64;
+};
+type Fx32 = fx32;
+type Fx64 = fx64;
 interface Vec2fx {
   readonly x: fx32;
   readonly y: fx32;
+  add(b: Vec2fx): Vec2fx;
+  sub(b: Vec2fx): Vec2fx;
+  mul(b: Vec2fx): Vec2fx;
+  div(b: Vec2fx): Vec2fx;
+  scale(s: fx32): Vec2fx;
+  dot(b: Vec2fx): fx32;
+  len(): fx32;
+  lenSq(): fx32;
   readonly __tsfgVecKind: "Vec2fx";
 }
 interface Vec3fx {
   readonly x: fx32;
   readonly y: fx32;
   readonly z: fx32;
+  add(b: Vec3fx): Vec3fx;
+  sub(b: Vec3fx): Vec3fx;
+  mul(b: Vec3fx): Vec3fx;
+  div(b: Vec3fx): Vec3fx;
+  scale(s: fx32): Vec3fx;
+  dot(b: Vec3fx): fx32;
+  len(): fx32;
+  lenSq(): fx32;
   readonly __tsfgVecKind: "Vec3fx";
 }
 declare function detSinF32(x: f32): f32;
@@ -731,6 +843,9 @@ declare function fxDiv(a: fx32, b: fx32): fx32;
 declare function fxSqrt(a: fx32): fx32;
 declare function fxSin(angle: fx32): fx32;
 declare function fxCos(angle: fx32): fx32;
+declare function fx64Mul(a: fx64, b: fx64): fx64;
+declare function fx64Div(a: fx64, b: fx64): fx64;
+declare function fx64Sqrt(v: fx64): fx64;
 declare function vec2fx(x: fx32, y: fx32): Vec2fx;
 declare function vec3fx(x: fx32, y: fx32, z: fx32): Vec3fx;
 interface Pcg32 {
@@ -747,6 +862,63 @@ interface Xoroshiro128Plus {
 }
 declare function pcg32Seed(seed: u64, seq: u64): Pcg32;
 declare function xoroshiro128PlusSeed(s0: u64, s1: u64): Xoroshiro128Plus;
+
+// P4-2: Zero-GC Value-Plane Containers
+declare class SmallVec<T, Cap extends number> {
+  constructor();
+  readonly length: u32;
+  readonly capacity: u32;
+  push(value: T): void;
+  pop(): T;
+  get(index: u32): T;
+  set(index: u32, value: T): void;
+  clear(): void;
+  readSpan(): ReadSpan<T>;
+  readonly __tsfgSmallVec?: [T, Cap];
+}
+declare class FixedMap<K, V, Cap extends number> {
+  constructor();
+  readonly size: u32;
+  set(key: K, value: V): void;
+  get(key: K): V | undefined;
+  has(key: K): bool;
+  delete(key: K): bool;
+  clear(): void;
+  keyAt(slot: u32): K | undefined;
+  valueAt(slot: u32): V | undefined;
+  slotCount(): u32;
+  readonly __tsfgFixedMap?: [K, V, Cap];
+}
+declare class FixedSet<K, Cap extends number> {
+  constructor();
+  readonly size: u32;
+  add(key: K): bool;
+  has(key: K): bool;
+  delete(key: K): bool;
+  clear(): void;
+  keyAt(slot: u32): K | undefined;
+  slotCount(): u32;
+  readonly __tsfgFixedSet?: [K, Cap];
+}
+declare class BitSet<N extends number> {
+  constructor();
+  readonly capacity: u32;
+  set(index: u32): void;
+  clear(index: u32): void;
+  has(index: u32): bool;
+  toggle(index: u32): void;
+  count(): u32;
+  nextSetBit(from: u32): i32;
+  unionWith(other: BitSet<N>): void;
+  intersectWith(other: BitSet<N>): void;
+  differenceWith(other: BitSet<N>): void;
+  reset(): void;
+  readonly __tsfgBitSet?: N;
+}
+declare function smallVec<T, Cap extends number>(): SmallVec<T, Cap>;
+declare function fixedMap<K, V, Cap extends number>(): FixedMap<K, V, Cap>;
+declare function fixedSet<K, Cap extends number>(): FixedSet<K, Cap>;
+declare function bitSet<N extends number>(): BitSet<N>;
 
 // P0-P1 compile-time decorators
 declare function coroutine<F>(target: F, context?: unknown): void;
@@ -814,9 +986,23 @@ func IsVecMathType(name string) bool {
 	return VecMathTypes[name]
 }
 
-// IsScratchTypeName reports whether name is ScratchArena, ScratchSpan, or ReadScratchSpan.
+// IsScratchTypeName reports whether name is ScratchArena, ScratchSpan, ReadScratchSpan, or ScratchMarkGuard.
 func IsScratchTypeName(name string) bool {
-	return name == "ScratchArena" || name == "ScratchSpan" || name == "ReadScratchSpan"
+	return name == "ScratchArena" || name == "ScratchSpan" || name == "ReadScratchSpan" || name == "ScratchMarkGuard"
+}
+
+// IsDisposableGuardType reports whether name is a built-in deterministic resource guard type.
+func IsDisposableGuardType(name string) bool {
+	return name == "ScratchMarkGuard" || name == "ProfilerZoneGuard"
+}
+
+// IsValueContainerTypeName reports whether name is SmallVec, FixedMap, FixedSet, or BitSet.
+func IsValueContainerTypeName(name string) bool {
+	switch name {
+	case "SmallVec", "FixedMap", "FixedSet", "BitSet":
+		return true
+	}
+	return false
 }
 
 // IsByteViewType reports whether name is ByteReader or ByteWriter.
@@ -875,6 +1061,7 @@ func IsDetMathFunc(name string) bool {
 		"fx32FromI32", "fx32ToI32", "fx32FromRaw", "fx32ToRaw",
 		"fx64FromI64", "fx64ToI64", "fx64FromRaw", "fx64ToRaw",
 		"fxMul", "fxDiv", "fxSqrt", "fxSin", "fxCos",
+		"fx64Mul", "fx64Div", "fx64Sqrt",
 		"vec2fx", "vec3fx",
 		"pcg32Seed", "xoroshiro128PlusSeed":
 		return true

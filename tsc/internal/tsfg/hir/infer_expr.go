@@ -548,6 +548,9 @@ func (c *hirCompiler) inferExprHirType(node *ast.Node, scope *hirScope) string {
 			if cname == "Error" {
 				return c.ensureBuiltinErrorType(c.resolveSymbol(c.check.GetSymbolAtLocation(ne.Expression))).ID
 			}
+			if rt, ok := c.inferP4NewExprType(cname, ne, fb); ok {
+				return rt
+			}
 		}
 		if classID := c.resolveNewClassID(node, scope); classID != "" {
 			return classID
@@ -574,6 +577,9 @@ func (c *hirCompiler) inferExprHirType(node *ast.Node, scope *hirScope) string {
 					return wrapCallOpt(rt)
 				}
 				if rt, ok := c.inferP0P1DirectCallType(cname, ce, scope); ok {
+					return wrapCallOpt(rt)
+				}
+				if rt, ok := c.inferP4DirectCallType(cname, ce, scope); ok {
 					return wrapCallOpt(rt)
 				}
 				switch cname {
@@ -897,6 +903,9 @@ func (c *hirCompiler) inferExprHirType(node *ast.Node, scope *hirScope) string {
 					return wrapCallOpt(rt)
 				}
 				if rt, ok := c.inferEcsGpuV2MethodCallType(recvT, mname, ce, scope); ok {
+					return wrapCallOpt(rt)
+				}
+				if rt, ok := c.inferP4MethodCallType(recvT, mname); ok {
 					return wrapCallOpt(rt)
 				}
 				if _, elem, _, ok := extractAllArrayElemUnion(recvT); ok {

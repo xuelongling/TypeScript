@@ -52,7 +52,7 @@ func tsfgBrandFromObjectType(m *Type) (string, bool) {
 	}
 	name := aliasDecl.Name().Text()
 	switch name {
-	case "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize", "f16", "f32", "f64":
+	case "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize", "f16", "f32", "f64", "fx32", "fx64":
 		return name, true
 	}
 	return "", false
@@ -536,6 +536,10 @@ func tsfgLiteralValueFitsScalar(v float64, scalar string) bool {
 	case "u64", "usize":
 		// Strict `< 2^64` because float64(MaxUint64) rounds up to 2^64 (`18446744073709551616.0`).
 		return math.Trunc(v) == v && v >= 0 && v < 18446744073709551616.0
+	case "fx32":
+		return v >= -32768.0 && v <= 32767.9999847412109375
+	case "fx64":
+		return v >= -2147483648.0 && v < 2147483648.0
 	}
 	return false
 }

@@ -17,6 +17,8 @@ func ResolveVecOrBinaryBuiltinField(actualType, name string) (string, bool, bool
 		switch name {
 		case "x", "y":
 			return "f32", true, true
+		case "xy":
+			return "Vec2f", true, true
 		case "__tsfgVecKind":
 			return "string", true, true
 		}
@@ -25,14 +27,46 @@ func ResolveVecOrBinaryBuiltinField(actualType, name string) (string, bool, bool
 		switch name {
 		case "x", "y", "z":
 			return "f32", true, true
+		case "xy":
+			return "Vec2f", true, true
+		case "xyz":
+			return "Vec3f", true, true
 		case "__tsfgVecKind":
 			return "string", true, true
 		}
 		return "", false, false
-	case "Vec4f", "Quatf":
+	case "Vec4f":
 		switch name {
 		case "x", "y", "z", "w":
 			return "f32", true, true
+		case "xy", "zw":
+			return "Vec2f", true, true
+		case "xyz":
+			return "Vec3f", true, true
+		case "__tsfgVecKind":
+			return "string", true, true
+		}
+		return "", false, false
+	case "Quatf":
+		switch name {
+		case "x", "y", "z", "w":
+			return "f32", true, true
+		case "__tsfgVecKind":
+			return "string", true, true
+		}
+		return "", false, false
+	case "Vec2fx":
+		switch name {
+		case "x", "y":
+			return "fx32", true, true
+		case "__tsfgVecKind":
+			return "string", true, true
+		}
+		return "", false, false
+	case "Vec3fx":
+		switch name {
+		case "x", "y", "z":
+			return "fx32", true, true
 		case "__tsfgVecKind":
 			return "string", true, true
 		}
@@ -63,6 +97,30 @@ func ResolveVecOrBinaryBuiltinField(actualType, name string) (string, bool, bool
 		}
 		return "", false, false
 	}
+	if _, _, ok := types.ParseTwoGenericArgs(actualType, "SmallVec"); ok {
+		if name == "length" || name == "capacity" {
+			return "u32", true, true
+		}
+		return "", false, false
+	}
+	if _, _, _, ok := types.ParseThreeGenericArgs(actualType, "FixedMap"); ok {
+		if name == "size" {
+			return "u32", true, true
+		}
+		return "", false, false
+	}
+	if _, _, ok := types.ParseTwoGenericArgs(actualType, "FixedSet"); ok {
+		if name == "size" {
+			return "u32", true, true
+		}
+		return "", false, false
+	}
+	if _, ok := types.ParseGenericArg(actualType, "BitSet"); ok {
+		if name == "capacity" {
+			return "u32", true, true
+		}
+		return "", false, false
+	}
 	return "", false, false
 }
 
@@ -75,6 +133,81 @@ func ResolveVecOrBinaryBuiltinMethod(actualType, name string) ([]string, string,
 			return []string{"u32"}, "", true
 		case "allocReadSpan":
 			return nil, "", true
+		case "scopeMark":
+			return nil, "ScratchMarkGuard", true
+		case "format":
+			return nil, "StringView", true
+		}
+		return nil, "", false
+	case "ScratchMarkGuard", "ProfilerZoneGuard":
+		if name == "dispose" {
+			return nil, "void", true
+		}
+		return nil, "", false
+	case "Vec2f", "Vec3f", "Vec4f":
+		switch name {
+		case "add", "sub", "mul", "div", "min", "max":
+			return []string{actualType}, actualType, true
+		case "scale":
+			return []string{"f32"}, actualType, true
+		case "dot":
+			return []string{actualType}, "f32", true
+		case "cross":
+			if actualType == "Vec3f" {
+				return []string{"Vec3f"}, "Vec3f", true
+			}
+		case "len", "lenSq":
+			return nil, "f32", true
+		case "norm":
+			return nil, actualType, true
+		case "lerp":
+			return []string{actualType, "f32"}, actualType, true
+		case "clamp":
+			return []string{actualType, actualType}, actualType, true
+		}
+		return nil, "", false
+	case "Quatf":
+		switch name {
+		case "mul":
+			return []string{"Quatf"}, "Quatf", true
+		case "rot":
+			return []string{"Vec3f"}, "Vec3f", true
+		case "norm":
+			return nil, "Quatf", true
+		case "lerp", "slerp":
+			return []string{"Quatf", "f32"}, "Quatf", true
+		}
+		return nil, "", false
+	case "Mat4f":
+		switch name {
+		case "mul":
+			return []string{"Mat4f"}, "Mat4f", true
+		case "transformVec4":
+			return []string{"Vec4f"}, "Vec4f", true
+		case "transformPoint3":
+			return []string{"Vec3f"}, "Vec3f", true
+		case "transpose":
+			return nil, "Mat4f", true
+		}
+		return nil, "", false
+	case "fx32", "fx64":
+		switch name {
+		case "add", "sub", "mul", "div", "scale", "dot":
+			return []string{actualType}, actualType, true
+		case "len", "lenSq":
+			return nil, actualType, true
+		}
+		return nil, "", false
+	case "Vec2fx", "Vec3fx":
+		switch name {
+		case "add", "sub", "mul", "div":
+			return []string{actualType}, actualType, true
+		case "scale":
+			return []string{"fx32"}, actualType, true
+		case "dot":
+			return []string{actualType}, "fx32", true
+		case "len", "lenSq":
+			return nil, "fx32", true
 		}
 		return nil, "", false
 	case "ByteReader":
@@ -141,6 +274,72 @@ func ResolveVecOrBinaryBuiltinMethod(actualType, name string) ([]string, string,
 			return []string{"f64"}, "void", true
 		case "writeUtf8":
 			return []string{"string"}, "u32", true
+		case "reset", "dispose":
+			return nil, "void", true
+		}
+		return nil, "", false
+	}
+	if elem, _, ok := types.ParseTwoGenericArgs(actualType, "SmallVec"); ok {
+		switch name {
+		case "push":
+			return []string{elem}, "void", true
+		case "pop":
+			return nil, elem, true
+		case "get":
+			return []string{"u32"}, elem, true
+		case "set":
+			return []string{"u32", elem}, "void", true
+		case "clear":
+			return nil, "void", true
+		case "readSpan":
+			return nil, "ReadSpan<" + elem + ">", true
+		}
+		return nil, "", false
+	}
+	if k, v, _, ok := types.ParseThreeGenericArgs(actualType, "FixedMap"); ok {
+		switch name {
+		case "set":
+			return []string{k, v}, "void", true
+		case "get":
+			return []string{k}, types.AddUndefinedUnion(v), true
+		case "has", "delete":
+			return []string{k}, "bool", true
+		case "clear":
+			return nil, "void", true
+		case "keyAt":
+			return []string{"u32"}, types.AddUndefinedUnion(k), true
+		case "valueAt":
+			return []string{"u32"}, types.AddUndefinedUnion(v), true
+		case "slotCount":
+			return nil, "u32", true
+		}
+		return nil, "", false
+	}
+	if k, _, ok := types.ParseTwoGenericArgs(actualType, "FixedSet"); ok {
+		switch name {
+		case "add", "has", "delete":
+			return []string{k}, "bool", true
+		case "clear":
+			return nil, "void", true
+		case "keyAt":
+			return []string{"u32"}, types.AddUndefinedUnion(k), true
+		case "slotCount":
+			return nil, "u32", true
+		}
+		return nil, "", false
+	}
+	if _, ok := types.ParseGenericArg(actualType, "BitSet"); ok {
+		switch name {
+		case "set", "clear", "toggle":
+			return []string{"u32"}, "void", true
+		case "has":
+			return []string{"u32"}, "bool", true
+		case "count":
+			return nil, "u32", true
+		case "nextSetBit":
+			return []string{"u32"}, "i32", true
+		case "unionWith", "intersectWith", "differenceWith":
+			return []string{actualType}, "void", true
 		case "reset":
 			return nil, "void", true
 		}
@@ -194,12 +393,18 @@ func (c *Checker) IsVecScratchBinaryUnionArmMatch(expectedArm, actual string) (m
 		if !expScratch || !actScratch {
 			return false, true
 		}
-		if expectedArm == "ScratchArena" || actual == "ScratchArena" {
+		if expectedArm == "ScratchArena" || actual == "ScratchArena" || expectedArm == "ScratchMarkGuard" || actual == "ScratchMarkGuard" {
 			return expectedArm == actual, true
 		}
 		_, _, ok1 := types.IsDirectScratchSpanType(expectedArm)
 		_, _, ok2 := types.IsDirectScratchSpanType(actual)
 		return ok1 && ok2, true
+	}
+	if prelude.IsFixedPointType(expectedArm) || prelude.IsFixedPointType(actual) ||
+		prelude.IsVecFxType(expectedArm) || prelude.IsVecFxType(actual) ||
+		expectedArm == "ProfilerZoneGuard" || actual == "ProfilerZoneGuard" ||
+		types.IsValueContainerType(expectedArm) || types.IsValueContainerType(actual) {
+		return expectedArm == actual, true
 	}
 	if prelude.IsByteViewType(expectedArm) || prelude.IsByteViewType(actual) {
 		return expectedArm == actual || (expectedArm == "ByteWriter" && actual == "ByteReader"), true
@@ -224,8 +429,8 @@ func (c *Checker) IsVecScratchBinaryUnionArmMatch(expectedArm, actual string) (m
 
 // CheckVecScratchBinarySingleArm enforces exact nominal/capability rules for single-arm E1/E2 types.
 func (c *Checker) CheckVecScratchBinarySingleArm(expected, actual string, sf *ast.SourceFile, node *ast.Node, depth int) bool {
-	// 1. ScratchArena & ScratchSpan<T> / ReadScratchSpan<T>
-	if expected == "ScratchArena" || actual == "ScratchArena" {
+	// 1. ScratchArena, ScratchMarkGuard & ScratchSpan<T> / ReadScratchSpan<T>
+	if expected == "ScratchArena" || actual == "ScratchArena" || expected == "ScratchMarkGuard" || actual == "ScratchMarkGuard" {
 		if expected != actual && actual != "never" {
 			c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
 				fmt.Sprintf("cannot convert '%s' to '%s'", actual, expected), sf, node)
@@ -266,6 +471,32 @@ func (c *Checker) CheckVecScratchBinarySingleArm(expected, actual string, sf *as
 		if expected == "ByteWriter" && actual == "ByteReader" {
 			c.host.AddError("r01-span-readonly", "r01-spans", "types",
 				"cannot assign read-only 'ByteReader' to mutable 'ByteWriter'", sf, node)
+			return true
+		}
+		c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
+			fmt.Sprintf("cannot convert '%s' to '%s'", actual, expected), sf, node)
+		return true
+	}
+
+	// 2b. ProfilerZoneGuard, fixed-point scalars, Vec*fx, and value-plane containers
+	if prelude.IsFixedPointType(expected) || prelude.IsFixedPointType(actual) {
+		if expected == actual || actual == "never" {
+			return true
+		}
+		c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
+			fmt.Sprintf("implicit conversion from '%s' to '%s' is forbidden; use an explicit fixed-point conversion", actual, expected), sf, node)
+		return true
+	}
+	if prelude.IsVecFxType(expected) || prelude.IsVecFxType(actual) || expected == "ProfilerZoneGuard" || actual == "ProfilerZoneGuard" {
+		if expected == actual || actual == "never" {
+			return true
+		}
+		c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
+			fmt.Sprintf("cannot convert '%s' to '%s'", actual, expected), sf, node)
+		return true
+	}
+	if types.IsValueContainerType(expected) || types.IsValueContainerType(actual) {
+		if expected == actual || actual == "never" {
 			return true
 		}
 		c.host.AddError("r01-d-scalar-type", "r01-conversions", "types",
@@ -352,6 +583,10 @@ func (c *Checker) CheckVecScratchBinaryCast(targetType, actual string, sf *ast.S
 	}
 	if types.IsScratchType(targetType) || types.IsScratchType(actual) ||
 		prelude.IsByteViewType(targetType) || prelude.IsByteViewType(actual) ||
+		prelude.IsFixedPointType(targetType) || prelude.IsFixedPointType(actual) ||
+		prelude.IsVecFxType(targetType) || prelude.IsVecFxType(actual) ||
+		targetType == "ProfilerZoneGuard" || actual == "ProfilerZoneGuard" ||
+		types.IsValueContainerType(targetType) || types.IsValueContainerType(actual) ||
 		types.IsVecMathType(targetType) || types.IsVecMathType(actual) ||
 		types.IsCommandBufferType(targetType) || types.IsCommandBufferType(actual) ||
 		types.IsWorkgroupSharedType(targetType) || types.IsWorkgroupSharedType(actual) {
@@ -366,7 +601,7 @@ func (c *Checker) CanVecScratchBinaryOverlap(a, b string) (overlap bool, handled
 		if !types.IsScratchType(a) || !types.IsScratchType(b) {
 			return false, true
 		}
-		if a == "ScratchArena" || b == "ScratchArena" {
+		if a == "ScratchArena" || b == "ScratchArena" || a == "ScratchMarkGuard" || b == "ScratchMarkGuard" {
 			return a == b, true
 		}
 		e1, _, ok1 := types.IsDirectScratchSpanType(a)
@@ -405,7 +640,7 @@ func (c *Checker) IsVecScratchBinarySubtype(superT, subT string, depth int) (isS
 		if !types.IsScratchType(superT) || !types.IsScratchType(subT) {
 			return false, true
 		}
-		if superT == "ScratchArena" || subT == "ScratchArena" {
+		if superT == "ScratchArena" || subT == "ScratchArena" || superT == "ScratchMarkGuard" || subT == "ScratchMarkGuard" {
 			return superT == subT, true
 		}
 		e1, mut1, ok1 := types.IsDirectScratchSpanType(superT)
@@ -415,7 +650,11 @@ func (c *Checker) IsVecScratchBinarySubtype(superT, subT string, depth int) (isS
 		}
 		return c.isTsCovariantSubtype(e1, e2, depth+1), true
 	}
-	if prelude.IsByteViewType(superT) || prelude.IsByteViewType(subT) {
+	if prelude.IsByteViewType(superT) || prelude.IsByteViewType(subT) ||
+		prelude.IsFixedPointType(superT) || prelude.IsFixedPointType(subT) ||
+		prelude.IsVecFxType(superT) || prelude.IsVecFxType(subT) ||
+		superT == "ProfilerZoneGuard" || subT == "ProfilerZoneGuard" ||
+		types.IsValueContainerType(superT) || types.IsValueContainerType(subT) {
 		return superT == subT, true
 	}
 	if types.IsCommandBufferType(superT) || types.IsCommandBufferType(subT) {
@@ -457,7 +696,9 @@ func (c *Checker) IsVecScratchBinaryUnsafeDowncast(tp, ap string, depth int) (un
 		}
 		return true, true
 	}
-	if prelude.IsByteViewType(tp) || types.IsVecMathType(tp) || types.IsCommandBufferType(tp) {
+	if prelude.IsByteViewType(tp) || types.IsVecMathType(tp) || types.IsCommandBufferType(tp) ||
+		prelude.IsFixedPointType(tp) || prelude.IsVecFxType(tp) || tp == "ProfilerZoneGuard" ||
+		types.IsValueContainerType(tp) {
 		return ap != tp, true
 	}
 	if e1, ok1 := types.IsDirectWorkgroupSharedType(tp); ok1 {
@@ -471,10 +712,10 @@ func (c *Checker) IsVecScratchBinaryUnsafeDowncast(tp, ap string, depth int) (un
 
 // VecScratchBinaryHasDeepMutableSurface reports mutability for E1/E2 builtin types under DeepReadonly checks.
 func VecScratchBinaryHasDeepMutableSurface(ty string) (hasMut bool, handled bool) {
-	if types.IsVecMathType(ty) || ty == "ByteReader" {
+	if types.IsVecMathType(ty) || ty == "ByteReader" || prelude.IsFixedPointType(ty) || prelude.IsVecFxType(ty) {
 		return false, true
 	}
-	if ty == "ByteWriter" || ty == "ScratchArena" || ty == "CommandBuffer" {
+	if ty == "ByteWriter" || ty == "ScratchArena" || ty == "ScratchMarkGuard" || ty == "ProfilerZoneGuard" || ty == "CommandBuffer" || types.IsValueContainerType(ty) {
 		return true, true
 	}
 	if _, ok := types.IsDirectWorkgroupSharedType(ty); ok {

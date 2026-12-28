@@ -135,6 +135,20 @@ func StmtsContainsMatchingBreak(stmts []Stmt, targetLabel string, matchUnlabeled
 	return false
 }
 
+// IsSymbolDisposeComputedName reports whether node is the computed property name `[Symbol.dispose]`.
+func IsSymbolDisposeComputedName(node *ast.Node) bool {
+	if node == nil || node.Kind != ast.KindComputedPropertyName {
+		return false
+	}
+	expr := node.AsComputedPropertyName().Expression
+	if expr == nil || expr.Kind != ast.KindPropertyAccessExpression {
+		return false
+	}
+	pa := expr.AsPropertyAccessExpression()
+	return pa.Expression != nil && pa.Expression.Kind == ast.KindIdentifier && pa.Expression.Text() == "Symbol" &&
+		pa.Name() != nil && pa.Name().Text() == "dispose"
+}
+
 // SafePropNameText extracts a property name string from an AST property name node.
 func SafePropNameText(node *ast.Node) (string, bool) {
 	if node == nil {
@@ -144,6 +158,9 @@ func SafePropNameText(node *ast.Node) (string, bool) {
 	case ast.KindIdentifier, ast.KindStringLiteral, ast.KindNumericLiteral, ast.KindNoSubstitutionTemplateLiteral, ast.KindPrivateIdentifier:
 		return node.Text(), true
 	case ast.KindComputedPropertyName:
+		if IsSymbolDisposeComputedName(node) {
+			return "__symbol_dispose", true
+		}
 		cpn := node.AsComputedPropertyName()
 		if cpn.Expression != nil && (cpn.Expression.Kind == ast.KindStringLiteral || cpn.Expression.Kind == ast.KindNoSubstitutionTemplateLiteral) {
 			return cpn.Expression.Text(), false

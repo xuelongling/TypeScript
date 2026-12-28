@@ -16,9 +16,18 @@ import (
 )
 
 func (c *hirCompiler) lowerBlockStmts(stmts []*ast.Node, scope *hirScope) []schema.Stmt {
+	return c.lowerBlockStmtsLabeled(stmts, scope, "block", "")
+}
+
+func (c *hirCompiler) lowerBlockStmtsLabeled(stmts []*ast.Node, scope *hirScope, frameKind, label string) []schema.Stmt {
 	if len(stmts) == 0 {
 		return nil
 	}
+	fb := scope.fn
+	fb.usingFrames = append(fb.usingFrames, usingFrame{kind: frameKind, label: label})
+	defer func() {
+		fb.usingFrames = fb.usingFrames[:len(fb.usingFrames)-1]
+	}()
 	prevActiveScope := c.activeScope
 	preScope := newHirScope(scope, scope.fn, false)
 	c.activeScope = preScope
@@ -415,6 +424,9 @@ func (c *hirCompiler) lowerBlockStmts(stmts []*ast.Node, scope *hirScope) []sche
 			continue
 		}
 		body = append(body, c.lowerStmt(s, scope, "")...)
+	}
+	if !stmtsAlwaysTerminate(body) && hasActiveUsingEntries(fb, len(fb.usingFrames)-1) {
+		body = append(body, emitUsingCleanupsFrom(fb, len(fb.usingFrames)-1)...)
 	}
 
 	if len(hoistedStmts) == 0 {

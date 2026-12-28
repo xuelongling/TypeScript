@@ -782,6 +782,10 @@ func (c *hirCompiler) tryLowerP0P1DirectCall(cname string, ce *ast.CallExpressio
 			exp, retT = []string{"fx32", "fx32"}, "fx32"
 		case "fxSqrt", "fxSin", "fxCos":
 			exp, retT = []string{"fx32"}, "fx32"
+		case "fx64Mul", "fx64Div":
+			exp, retT = []string{"fx64", "fx64"}, "fx64"
+		case "fx64Sqrt":
+			exp, retT = []string{"fx64"}, "fx64"
 		case "vec2fx":
 			exp, retT = []string{"fx32", "fx32"}, "Vec2fx"
 		case "vec3fx":
@@ -829,7 +833,7 @@ func (c *hirCompiler) inferP0P1DirectCallType(cname string, ce *ast.CallExpressi
 		return "fx32", true
 	case "fx32ToI32", "fx32ToRaw":
 		return "i32", true
-	case "fx64FromI64", "fx64FromRaw":
+	case "fx64FromI64", "fx64FromRaw", "fx64Mul", "fx64Div", "fx64Sqrt":
 		return "fx64", true
 	case "fx64ToI64", "fx64ToRaw":
 		return "i64", true
@@ -1076,7 +1080,7 @@ func (c *hirCompiler) tryLowerP0P1PropAccess(baseType, prop string, recv *schema
 
 func (c *hirCompiler) isP0P1ValuePlaneType(t string) bool {
 	if prelude.IsFixedPointType(t) || prelude.IsVecFxType(t) || prelude.IsPrngType(t) ||
-		t == "YieldWait" || t == "ChildOf" || t == "PrefabOf" {
+		t == "YieldWait" || t == "ChildOf" || t == "PrefabOf" || t == "ProfilerZoneGuard" {
 		return true
 	}
 	if elem, _, ok := types.ParseTwoGenericArgs(t, "FixedArray"); ok {
@@ -1084,6 +1088,21 @@ func (c *hirCompiler) isP0P1ValuePlaneType(t string) bool {
 			return true
 		}
 		return c.isValuePlaneType(elem)
+	}
+	if elem, _, ok := types.ParseTwoGenericArgs(t, "SmallVec"); ok {
+		if _, isHandle := types.ParseGenericArg(elem, "Handle"); isHandle {
+			return true
+		}
+		return c.isValuePlaneType(elem)
+	}
+	if k, v, _, ok := types.ParseThreeGenericArgs(t, "FixedMap"); ok {
+		return isValidFixedContainerKey(k) && c.isValuePlaneType(v)
+	}
+	if k, _, ok := types.ParseTwoGenericArgs(t, "FixedSet"); ok {
+		return isValidFixedContainerKey(k)
+	}
+	if _, ok := types.ParseGenericArg(t, "BitSet"); ok {
+		return true
 	}
 	if _, _, ok := types.ParseTwoGenericArgs(t, "Pair"); ok {
 		return true

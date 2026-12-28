@@ -548,7 +548,7 @@ func (c *hirCompiler) lowerNumericLiteral(node *ast.Node, negated bool, expected
 		if parts := types.SplitUnionTopLevel(target); len(parts) > 1 {
 			var numMembers []string
 			for _, p := range parts {
-				if prelude.ScalarTypes[p] && p != "bool" {
+				if (prelude.ScalarTypes[p] && p != "bool") || prelude.IsFixedPointType(p) {
 					numMembers = append(numMembers, p)
 				}
 			}
@@ -557,7 +557,7 @@ func (c *hirCompiler) lowerNumericLiteral(node *ast.Node, negated bool, expected
 			} else if isFloatTok {
 				var floatMembers []string
 				for _, p := range numMembers {
-					if p == "f16" || p == "f32" || p == "f64" {
+					if p == "f16" || p == "f32" || p == "f64" || prelude.IsFixedPointType(p) {
 						floatMembers = append(floatMembers, p)
 					}
 				}
@@ -567,12 +567,33 @@ func (c *hirCompiler) lowerNumericLiteral(node *ast.Node, negated bool, expected
 			}
 		}
 	}
-	if target == "" || (!prelude.ScalarTypes[target] || target == "bool") {
+	if target == "" || ((!prelude.ScalarTypes[target] && !prelude.IsFixedPointType(target)) || target == "bool") {
 		if isFloatTok {
 			target = "f64"
 		} else {
 			// R01 Section 4.1: Untyped integer literals default to i32.
 			target = "i32"
+		}
+	}
+	if prelude.IsFixedPointType(target) {
+		rawStr, ok := compat.ParseFixedPointLiteralToRaw(rawTok, negated, target)
+		if !ok {
+			c.addError("r01-d-integer-range", "r01-literals", "types",
+				fmt.Sprintf("fixed-point literal '%s' (negated=%v) out of range for %s", rawTok, negated, target), sf, node)
+			rawStr = "0"
+		}
+		opName, intType := "fx32FromRaw", "i32"
+		if target == "fx64" {
+			opName, intType = "fx64FromRaw", "i64"
+		}
+		return &schema.Expr{
+			Kind:   "math_op",
+			Op:     opName,
+			Name:   opName,
+			Target: "builtin:" + opName,
+			Type:   target,
+			Args:   []*schema.Expr{{Kind: "int_lit", Type: intType, IntVal: rawStr, Span: sp}},
+			Span:   sp,
 		}
 	}
 	if isFloatTok {

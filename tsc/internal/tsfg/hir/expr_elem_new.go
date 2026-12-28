@@ -534,6 +534,9 @@ func (c *hirCompiler) lowerNewExpr(node *ast.Node, expectedType string, scope *h
 			args := c.lowerCallArgs(ne.Arguments, ctorFn, 1, scope, sp)
 			return &schema.Expr{Kind: "new", Type: errTD.ID, Target: errTD.ConstructorID, OwnerType: errTD.ID, Args: args, Span: sp}
 		}
+		if res, ok := c.tryLowerP4NewExpr(cname, ne, expectedType, scope, sp); ok {
+			return res
+		}
 	}
 
 	classID := c.resolveNewClassID(node, scope)

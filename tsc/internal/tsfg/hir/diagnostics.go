@@ -455,7 +455,7 @@ func (c *hirCompiler) validateUnsupportedStdlibRefs(files []*ast.SourceFile) {
 							return false
 						}
 					case "Symbol":
-						if c.isUnshadowedUnsupportedGlobal(recv, "Symbol") {
+						if propName != "dispose" && c.isUnshadowedUnsupportedGlobal(recv, "Symbol") {
 							c.addError("r01-unsupported-stdlib", "r01-stdlib", "semantic",
 								fmt.Sprintf("JS `Symbol.%s` is not supported in tsfg", propName), sf, n)
 							return false
@@ -700,7 +700,7 @@ func sanitizeTsfgScalarBrandInMsg(msg string) string {
 	if !strings.Contains(msg, "__tsfgScalarBrand") {
 		return msg
 	}
-	for _, sc := range []string{"i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize", "f16", "f32", "f64"} {
+	for _, sc := range []string{"i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize", "f16", "f32", "f64", "fx32", "fx64"} {
 		for _, pat := range []string{
 			`number & { readonly [__tsfgScalarBrand]: "` + sc + `"; }`,
 			`number & { readonly [__tsfgScalarBrand]: "` + sc + `" }`,
