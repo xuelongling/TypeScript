@@ -772,6 +772,17 @@ func (c *hirCompiler) inferExprHirType(node *ast.Node, scope *hirScope) string {
 								return c.resolveTypeNode(ce.TypeArguments.Nodes[0], fb.typeSubst, 0)
 							}
 						}
+						if baseName == "VersionedCodec" {
+							if mname == "encode" {
+								return "void"
+							}
+							if mname == "schemaHash" {
+								return "u64"
+							}
+							if mname == "decode" && ce.TypeArguments != nil && len(ce.TypeArguments.Nodes) == 1 {
+								return c.resolveTypeNode(ce.TypeArguments.Nodes[0], fb.typeSubst, 0)
+							}
+						}
 					}
 				}
 				// 2. Namespace / static function call (`N.make()`, `N.id(x)`, `Util.id(x)`)

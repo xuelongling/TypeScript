@@ -914,6 +914,49 @@ func (c *hirCompiler) tryLowerCodecCall(baseName, mname string, ce *ast.CallExpr
 				Span:     sp,
 			}, true
 		}
+	case "VersionedCodec":
+		switch mname {
+		case "encode":
+			if len(typeArgs) == 0 && len(args) > 0 && args[0].Type != "" {
+				typeArgs = []string{args[0].Type}
+			}
+			return &schema.Expr{
+				Kind:     "call",
+				Op:       "VersionedCodec.encode",
+				Name:     "VersionedCodec.encode",
+				Target:   "builtin:VersionedCodec.encode",
+				Type:     "void",
+				Args:     args,
+				TypeArgs: typeArgs,
+				Span:     sp,
+			}, true
+		case "decode":
+			targetT := "unknown"
+			if len(typeArgs) == 1 {
+				targetT = typeArgs[0]
+			}
+			return &schema.Expr{
+				Kind:     "call",
+				Op:       "VersionedCodec.decode",
+				Name:     "VersionedCodec.decode",
+				Target:   "builtin:VersionedCodec.decode",
+				Type:     targetT,
+				Args:     args,
+				TypeArgs: typeArgs,
+				Span:     sp,
+			}, true
+		case "schemaHash":
+			return &schema.Expr{
+				Kind:     "call",
+				Op:       "VersionedCodec.schemaHash",
+				Name:     "VersionedCodec.schemaHash",
+				Target:   "builtin:VersionedCodec.schemaHash",
+				Type:     "u64",
+				Args:     args,
+				TypeArgs: typeArgs,
+				Span:     sp,
+			}, true
+		}
 	}
 	return nil, false
 }

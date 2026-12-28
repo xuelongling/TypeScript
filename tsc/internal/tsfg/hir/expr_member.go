@@ -771,7 +771,7 @@ func (c *hirCompiler) lowerPropAccessWithRecv(node *ast.Node, scope *hirScope, s
 						return res
 					}
 				}
-				if baseName == "Math" || baseName == "Number" || baseName == "console" || baseName == "JsonCodec" || baseName == "BinaryCodec" {
+				if baseName == "Math" || baseName == "Number" || baseName == "console" || baseName == "JsonCodec" || baseName == "BinaryCodec" || baseName == "VersionedCodec" {
 					c.addError("r01-unsupported-expr", "r01-expressions", "lowering",
 						fmt.Sprintf("prelude intrinsic '%s.%s' must be called directly, not passed as a first-class value", baseName, prop), fb.file, node)
 					return &schema.Expr{Kind: "undef", Type: "undefined", Span: sp}
