@@ -125,8 +125,19 @@ func parseFixedArrayType(raw string) (elem string, count int, ok bool) {
 	return elem, nVal, true
 }
 
+func stripDODTypeDecorations(raw string) string {
+	s := stripNullishType(raw)
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "ro:deep:") {
+		s = strings.TrimSpace(s[len("ro:deep:"):])
+	} else if strings.HasPrefix(s, "ro:") {
+		s = strings.TrimSpace(s[len("ro:"):])
+	}
+	return s
+}
+
 func computeDODTypeMetrics(rawType string, typeDecls map[string]*ast.Node, check *checker.Checker, visiting map[string]bool) (size, align int, ok bool) {
-	t := stripNullishType(rawType)
+	t := stripDODTypeDecorations(rawType)
 	if t == "" || t == "void" || t == "undefined" || t == "null" {
 		return 0, 1, false
 	}
@@ -145,6 +156,8 @@ func computeDODTypeMetrics(rawType string, typeDecls map[string]*ast.Node, check
 		return 12, 4, true
 	case "Vec4f", "Quatf":
 		return 16, 4, true
+	case "Pcg32", "Xoroshiro128Plus":
+		return 16, 8, true
 	case "Mat4f":
 		return 64, 4, true
 	case "StringView":
@@ -165,25 +178,9 @@ func computeDODTypeMetrics(rawType string, typeDecls map[string]*ast.Node, check
 		}
 		return alignUpDOD(eSz, eAl) * count, eAl, true
 	}
-	// Resolve local or imported @value/@component/@abi/@coroutine class/type declarations.
+	// Resolve local or imported @value/@component/@abi/@coroutine class, interface, struct_lit, or alias declarations.
 	decl := typeDecls[t]
 	if decl == nil {
-		return 0, 1, false
-	}
-	if decl.Kind == ast.KindTypeAliasDeclaration {
-		ta := decl.AsTypeAliasDeclaration()
-		if ta != nil && ta.Type != nil {
-			dsf := ast.GetSourceFileOfNode(decl)
-			if visiting[t] {
-				return 0, 1, false
-			}
-			visiting[t] = true
-			defer delete(visiting, t)
-			return computeDODTypeMetrics(schema.TrimmedNodeText(dsf, ta.Type), typeDecls, check, visiting)
-		}
-		return 0, 1, false
-	}
-	if decl.Kind != ast.KindClassDeclaration {
 		return 0, 1, false
 	}
 	if visiting[t] {
@@ -192,6 +189,40 @@ func computeDODTypeMetrics(rawType string, typeDecls map[string]*ast.Node, check
 	visiting[t] = true
 	defer delete(visiting, t)
 
+	if decl.Kind == ast.KindTypeAliasDeclaration {
+		ta := decl.AsTypeAliasDeclaration()
+		if ta == nil || ta.Type == nil {
+			return 0, 1, false
+		}
+		dsf := ast.GetSourceFileOfNode(decl)
+		if ta.Type.Kind == ast.KindTypeLiteral {
+			tl := ta.Type.AsTypeLiteralNode()
+			if tl == nil || tl.Members == nil {
+				return 0, 1, false
+			}
+			nested := computeMembersDODLayout(t, false, tl.Members.Nodes, dsf, typeDecls, check, visiting)
+			if !nested.known {
+				return 0, 1, false
+			}
+			return nested.byteSize, nested.align, true
+		}
+		return computeDODTypeMetrics(schema.TrimmedNodeText(dsf, ta.Type), typeDecls, check, visiting)
+	}
+	if decl.Kind == ast.KindInterfaceDeclaration {
+		id := decl.AsInterfaceDeclaration()
+		if id == nil || id.Members == nil {
+			return 0, 1, false
+		}
+		dsf := ast.GetSourceFileOfNode(decl)
+		nested := computeMembersDODLayout(t, false, id.Members.Nodes, dsf, typeDecls, check, visiting)
+		if !nested.known {
+			return 0, 1, false
+		}
+		return nested.byteSize, nested.align, true
+	}
+	if decl.Kind != ast.KindClassDeclaration {
+		return 0, 1, false
+	}
 	nested := computeClassDODLayout(decl, typeDecls, check, visiting)
 	if !nested.known {
 		return 0, 1, false
@@ -209,6 +240,12 @@ func collectDODTypeDecls(sf *ast.SourceFile, allFiles []*ast.SourceFile) map[str
 			switch stmt.Kind {
 			case ast.KindClassDeclaration:
 				if dn := stmt.AsClassDeclaration().Name(); dn != nil {
+					if _, exists := decls[dn.Text()]; !exists {
+						decls[dn.Text()] = stmt
+					}
+				}
+			case ast.KindInterfaceDeclaration:
+				if dn := stmt.AsInterfaceDeclaration().Name(); dn != nil {
 					if _, exists := decls[dn.Text()]; !exists {
 						decls[dn.Text()] = stmt
 					}
@@ -272,42 +309,40 @@ func propertyFieldTypeText(sf *ast.SourceFile, prop *ast.Node, check *checker.Ch
 	return ""
 }
 
-func computeClassDODLayout(classNode *ast.Node, typeDecls map[string]*ast.Node, check *checker.Checker, visiting map[string]bool) dodStructLayout {
-	cd := classNode.AsClassDeclaration()
-	if cd == nil {
-		return dodStructLayout{}
-	}
-	name := ""
-	if cd.Name() != nil {
-		name = cd.Name().Text()
-	}
-	sf := ast.GetSourceFileOfNode(classNode)
-	isComp := lspHasDec(check, classNode, "component", "tsfgComponent")
-
+func computeMembersDODLayout(name string, isComp bool, members []*ast.Node, sf *ast.SourceFile, typeDecls map[string]*ast.Node, check *checker.Checker, visiting map[string]bool) dodStructLayout {
 	var fields []dodFieldMetrics
-	if cd.Members != nil {
-		origIdx := 0
-		for _, m := range cd.Members.Nodes {
-			if m.Kind != ast.KindPropertyDeclaration || schema.HasStaticModifier(m) {
+	origIdx := 0
+	for _, m := range members {
+		var tStr string
+		switch m.Kind {
+		case ast.KindPropertyDeclaration:
+			if schema.HasStaticModifier(m) {
 				continue
 			}
-			tStr := propertyFieldTypeText(sf, m, check)
-			fSz, fAl, ok := computeDODTypeMetrics(tStr, typeDecls, check, visiting)
-			if !ok {
-				return dodStructLayout{name: name, isComponent: isComp, known: false}
+			tStr = propertyFieldTypeText(sf, m, check)
+		case ast.KindPropertySignature:
+			ps := m.AsPropertySignatureDeclaration()
+			if ps == nil || ps.Type == nil {
+				continue
 			}
-			fields = append(fields, dodFieldMetrics{
-				name:    lspPropNameText(m.Name()),
-				typeStr: tStr,
-				size:    fSz,
-				align:   fAl,
-				origIdx: origIdx,
-				node:    m,
-			})
-			origIdx++
+			tStr = schema.TrimmedNodeText(sf, ps.Type)
+		default:
+			continue
 		}
+		fSz, fAl, ok := computeDODTypeMetrics(tStr, typeDecls, check, visiting)
+		if !ok {
+			return dodStructLayout{name: name, isComponent: isComp, known: false}
+		}
+		fields = append(fields, dodFieldMetrics{
+			name:    lspPropNameText(m.Name()),
+			typeStr: tStr,
+			size:    fSz,
+			align:   fAl,
+			origIdx: origIdx,
+			node:    m,
+		})
+		origIdx++
 	}
-
 	byteSize, maxAlign, pad, withOffsets := layoutFromFields(fields)
 	rows := 0.0
 	if byteSize > 0 {
@@ -324,6 +359,24 @@ func computeClassDODLayout(classNode *ast.Node, typeDecls map[string]*ast.Node, 
 		fields:       withOffsets,
 		known:        true,
 	}
+}
+
+func computeClassDODLayout(classNode *ast.Node, typeDecls map[string]*ast.Node, check *checker.Checker, visiting map[string]bool) dodStructLayout {
+	cd := classNode.AsClassDeclaration()
+	if cd == nil {
+		return dodStructLayout{}
+	}
+	name := ""
+	if cd.Name() != nil {
+		name = cd.Name().Text()
+	}
+	sf := ast.GetSourceFileOfNode(classNode)
+	isComp := lspHasDec(check, classNode, "component", "tsfgComponent")
+	var members []*ast.Node
+	if cd.Members != nil {
+		members = cd.Members.Nodes
+	}
+	return computeMembersDODLayout(name, isComp, members, sf, typeDecls, check, visiting)
 }
 
 func formatDODInlayLabel(l dodStructLayout) string {
@@ -381,6 +434,113 @@ func lspInlayHints(allFiles []*ast.SourceFile, check *checker.Checker, sf *ast.S
 		})
 	}
 	return hints
+}
+
+func fieldAttachedSpan(sf *ast.SourceFile, text string, node *ast.Node, floor int) (start, end int) {
+	tokStart := lspTokenStartOffset(sf, node)
+	end = node.End()
+	if floor < 0 {
+		floor = 0
+	}
+	if floor > tokStart {
+		floor = tokStart
+	}
+
+	// Trailing inline comment on the same line (stopping before newline, `}`, or non-comment code).
+	scan := end
+	for scan < len(text) && (text[scan] == ' ' || text[scan] == '\t') {
+		scan++
+	}
+	if scan+1 < len(text) && text[scan] == '/' && text[scan+1] == '/' {
+		eol := scan + 2
+		for eol < len(text) && text[eol] != '\r' && text[eol] != '\n' {
+			eol++
+		}
+		end = eol
+	} else {
+		cur := scan
+		for cur+1 < len(text) && text[cur] == '/' && text[cur+1] == '*' {
+			closeIdx := strings.Index(text[cur+2:], "*/")
+			if closeIdx < 0 {
+				break
+			}
+			after := cur + 2 + closeIdx + 2
+			if strings.ContainsAny(text[cur:after], "\r\n") {
+				break
+			}
+			end = after
+			cur = after
+			for cur < len(text) && (text[cur] == ' ' || text[cur] == '\t') {
+				cur++
+			}
+			if cur+1 < len(text) && text[cur] == '/' && text[cur+1] == '/' {
+				eol := cur + 2
+				for eol < len(text) && text[eol] != '\r' && text[eol] != '\n' {
+					eol++
+				}
+				end = eol
+				break
+			}
+		}
+	}
+
+	// Leading contiguous comment lines immediately above the field (only when field starts on its own line).
+	lineStart := tokStart
+	for lineStart > floor && text[lineStart-1] != '\n' && text[lineStart-1] != '\r' {
+		lineStart--
+	}
+	if lineStart < floor || strings.TrimSpace(text[lineStart:tokStart]) != "" {
+		return tokStart, end
+	}
+	start = lineStart
+	inBlockComment := false
+	pos := lineStart
+	for pos > floor {
+		prevEnd := pos
+		if text[prevEnd-1] == '\n' {
+			prevEnd--
+		}
+		if prevEnd > floor && text[prevEnd-1] == '\r' {
+			prevEnd--
+		}
+		if prevEnd == pos {
+			break
+		}
+		prevStart := prevEnd
+		for prevStart > floor && text[prevStart-1] != '\n' && text[prevStart-1] != '\r' {
+			prevStart--
+		}
+		trimmed := strings.TrimSpace(text[prevStart:prevEnd])
+		if trimmed == "" {
+			break
+		}
+		if inBlockComment {
+			start = prevStart
+			if strings.HasPrefix(trimmed, "/*") {
+				inBlockComment = false
+			}
+			pos = prevStart
+			continue
+		}
+		if strings.HasPrefix(trimmed, "//") {
+			start = prevStart
+			pos = prevStart
+			continue
+		}
+		if strings.HasPrefix(trimmed, "/*") && strings.HasSuffix(trimmed, "*/") {
+			start = prevStart
+			pos = prevStart
+			continue
+		}
+		if strings.HasSuffix(trimmed, "*/") && !strings.Contains(trimmed, ";") && !strings.Contains(trimmed, "{") {
+			inBlockComment = true
+			start = prevStart
+			pos = prevStart
+			continue
+		}
+		break
+	}
+	return start, end
 }
 
 func lspCodeActions(allFiles []*ast.SourceFile, check *checker.Checker, sf *ast.SourceFile, docURI string, reqRange *Range, onlyKinds []string) []CodeAction {
@@ -442,11 +602,15 @@ func lspCodeActions(allFiles []*ast.SourceFile, check *checker.Checker, sf *ast.
 
 		origRanges := make([]Range, len(layout.fields))
 		origTexts := make([]string, len(layout.fields))
+		floor := stmt.Pos()
+		if braceIdx := strings.IndexByte(text[stmt.Pos():stmt.End()], '{'); braceIdx >= 0 {
+			floor = stmt.Pos() + braceIdx + 1
+		}
 		for i, f := range layout.fields {
-			s := lspTokenStartOffset(sf, f.node)
-			e := f.node.End()
+			s, e := fieldAttachedSpan(sf, text, f.node, floor)
 			origRanges[i] = lspRangeFromByteSpan(sf, s, e)
 			origTexts[i] = text[s:e]
+			floor = e
 		}
 		edits := make([]TextEdit, 0, len(layout.fields))
 		for i, sfField := range sortedFields {
