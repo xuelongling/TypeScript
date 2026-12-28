@@ -4,7 +4,6 @@ package lsp
 
 import (
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/microsoft/typescript-go/internal/ast"
@@ -1069,63 +1068,7 @@ func lspSignatureHelp(hir *tsfghir.Compiler, check *checker.Checker, sf *ast.Sou
 }
 
 func lspReferences(prog *compiler.Program, check *checker.Checker, sf *ast.SourceFile, line, character int) []Location {
-	pos := lspOffsetFromLineChar(sf, line, character)
-	node := tsfghir.FindNodeAtPosition(sf, pos)
-	if node == nil {
-		return nil
-	}
-	targetSym := resolveCanonicalSymbol(check, node)
-	if targetSym == nil {
-		return nil
-	}
-
-	var refs []Location
-	for _, f := range prog.GetSourceFiles() {
-		fn := f.FileName()
-		if prelude.IsPath(fn) {
-			continue
-		}
-		var walk func(n *ast.Node)
-		walk = func(n *ast.Node) {
-			if n == nil {
-				return
-			}
-			if n.Kind == ast.KindIdentifier || n.Kind == ast.KindPrivateIdentifier {
-				var sym *ast.Symbol
-				if n.Parent != nil && n.Parent.Kind == ast.KindShorthandPropertyAssignment && n.Parent.AsShorthandPropertyAssignment().Name() == n {
-					sym = check.GetShorthandAssignmentValueSymbol(n.Parent)
-					if sym != nil && sym.Flags&ast.SymbolFlagsAlias != 0 {
-						if aliased := check.GetAliasedSymbol(sym); aliased != nil {
-							sym = aliased
-						}
-					}
-				} else {
-					sym = resolveCanonicalSymbol(check, n)
-				}
-				if sym == targetSym {
-					refs = append(refs, Location{
-						File:  fn,
-						Range: lspRangeFromNode(f, n),
-					})
-				}
-			}
-			n.ForEachChild(func(ch *ast.Node) bool {
-				walk(ch)
-				return false
-			})
-		}
-		walk(f.AsNode())
-	}
-	sort.Slice(refs, func(i, j int) bool {
-		if refs[i].File != refs[j].File {
-			return refs[i].File < refs[j].File
-		}
-		if refs[i].Range.Start.Line != refs[j].Range.Start.Line {
-			return refs[i].Range.Start.Line < refs[j].Range.Start.Line
-		}
-		return refs[i].Range.Start.Character < refs[j].Range.Start.Character
-	})
-	return refs
+	return lspReferencesWithOptions(prog, check, sf, line, character, true)
 }
 
 func lspCleanSymbolName(sym *ast.Symbol, decl *ast.Node, node *ast.Node) string {
