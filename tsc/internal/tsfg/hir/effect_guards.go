@@ -114,6 +114,7 @@ func (c *hirCompiler) requiresValueBox(srcTy, targetTy string) bool {
 func (c *hirCompiler) isManagedHeapRefType(ty string) bool {
 	if ty == "" || ty == "void" || ty == "never" || ty == "null" || ty == "undefined" ||
 		ty == "bool" || ty == "boolean" || ty == "StringView" || ty == "ScratchArena" || ty == "ScratchMarkGuard" || ty == "ProfilerZoneGuard" || ty == "CommandBuffer" ||
+		ty == "SpatialGrid2D" || ty == "SpatialGrid3D" || ty == "StaticBVH" ||
 		ty == "YieldWait" || ty == "ChildOf" || ty == "PrefabOf" ||
 		prelude.ScalarTypes[ty] || prelude.IsVecMathType(ty) || prelude.IsByteViewType(ty) ||
 		prelude.IsFixedPointType(ty) || prelude.IsVecFxType(ty) || prelude.IsPrngType(ty) {
@@ -141,6 +142,7 @@ func (c *hirCompiler) isManagedHeapRefType(ty string) bool {
 		strings.HasPrefix(clean, "StorageBuffer<") || strings.HasPrefix(clean, "StorageReadBuffer<") ||
 		strings.HasPrefix(clean, "UniformBuffer<") || strings.HasPrefix(clean, "WorkgroupShared<") ||
 		strings.HasPrefix(clean, "Pair<") || strings.HasPrefix(clean, "Lookup<") ||
+		strings.HasPrefix(clean, "Accumulate<") ||
 		strings.HasPrefix(clean, "EventReader<") || strings.HasPrefix(clean, "EventWriter<") ||
 		strings.HasPrefix(clean, "Res<") || strings.HasPrefix(clean, "ResMut<") {
 		return false

@@ -720,6 +720,7 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 				return "fx64"
 			}
 			if refName == "StringView" || refName == "ScratchArena" || refName == "ScratchMarkGuard" || refName == "ProfilerZoneGuard" || refName == "CommandBuffer" ||
+				refName == "SpatialGrid2D" || refName == "SpatialGrid3D" || refName == "StaticBVH" ||
 				refName == "YieldWait" || refName == "ChildOf" || refName == "PrefabOf" ||
 				refName == "Uint8ArrayView" || refName == "Int32ArrayView" || refName == "Float32ArrayView" ||
 				prelude.IsFixedPointType(refName) || prelude.IsVecFxType(refName) || prelude.IsPrngType(refName) ||
@@ -864,7 +865,7 @@ func (c *hirCompiler) resolveTypeNode(node *ast.Node, subst map[string]string, d
 				if len(typeArgs) == 1 {
 					return "Query<" + typeArgs[0] + ">"
 				}
-			case "Read", "Write", "With", "Without", "Changed",
+			case "Read", "Write", "Accumulate", "With", "Without", "Changed",
 				"Lookup", "EventWriter", "EventReader", "Res", "ResMut", "DecodeResult":
 				if len(typeArgs) == 1 {
 					return refName + "<" + typeArgs[0] + ">"

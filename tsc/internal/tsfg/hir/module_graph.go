@@ -971,6 +971,7 @@ func (c *hirCompiler) lowerAllDeclarations() {
 			c.populateClassOrInterfaceHeaders(sf, sf.Statements.Nodes, "", false)
 		}
 	}
+	c.validateEcsV4AccumulatePostPass()
 	// Pass 2: Populate explicitly typed globals across ALL non-prelude files (including `.d.ts` ambient globals), then inferred globals!
 	for _, sf := range c.allNonPrelude {
 		if sf.Statements != nil {

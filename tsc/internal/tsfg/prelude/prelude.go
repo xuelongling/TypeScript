@@ -554,8 +554,9 @@ type DeepReadonly<T> =
   T extends ReadScratchSpan<infer V> ? ReadScratchSpan<DeepReadonly<V>> :
   T extends ReadSpan<infer V> ? ReadSpan<DeepReadonly<V>> :
   T extends StorageReadBuffer<infer V> ? StorageReadBuffer<DeepReadonly<V>> :
+  T extends SpatialGrid2D | SpatialGrid3D | StaticBVH ? T :
   { readonly [P in keyof T]: DeepReadonly<T[P]> };
-type UnwrapAccess<A> = A extends Read<infer T> ? DeepReadonly<T> : A extends Write<infer T> ? T : A;
+type UnwrapAccess<A> = A extends Read<infer T> ? DeepReadonly<T> : A extends Write<infer T> ? T : A extends Accumulate<infer T> ? T : A;
 type QueryRow<T extends readonly unknown[]> =
   T extends readonly [infer Head, ...infer Tail]
     ? Head extends With<unknown> | Without<unknown> | Changed<unknown>
@@ -721,6 +722,54 @@ interface ResMut<T> {
   value: T;
   readonly __tsfgEcsResMut?: T;
 }
+// ECS v4: Deterministic Parallel Accumulate<C>, SIMD CoW Spatial Indices & Form B Structured Concurrency
+interface Accumulate<T> {
+  add(entity: Handle<unknown>, delta: T): void;
+  sub(entity: Handle<unknown>, delta: T): void;
+  mul(entity: Handle<unknown>, delta: T): void;
+  min(entity: Handle<unknown>, value: T): void;
+  max(entity: Handle<unknown>, value: T): void;
+  and(entity: Handle<unknown>, value: T): void;
+  or(entity: Handle<unknown>, value: T): void;
+  xor(entity: Handle<unknown>, value: T): void;
+  readonly __tsfgEcsAccumulate?: T;
+}
+interface SpatialGrid2D {
+  clear(cellSize: f32): void;
+  insert(entityId: u64, x: f32, y: f32): void;
+  build(): u32;
+  queryRadius(cx: f32, cy: f32, radius: f32, arena: ScratchArena): ReadScratchSpan<u64>;
+  readonly count: u32;
+  readonly __tsfgEcsResource: "SpatialGrid2D";
+}
+interface SpatialGrid3D {
+  clear(cellSize: f32): void;
+  insert(entityId: u64, x: f32, y: f32, z: f32): void;
+  build(): u32;
+  queryRadius(cx: f32, cy: f32, cz: f32, radius: f32, arena: ScratchArena): ReadScratchSpan<u64>;
+  readonly count: u32;
+  readonly __tsfgEcsResource: "SpatialGrid3D";
+}
+interface StaticBVH {
+  clear(): void;
+  insertAabb(entityId: u64, minX: f32, minY: f32, minZ: f32, maxX: f32, maxY: f32, maxZ: f32): void;
+  build(): u32;
+  raycast(ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32, maxDist: f32, arena: ScratchArena): ReadScratchSpan<u64>;
+  readonly count: u32;
+  readonly __tsfgEcsResource: "StaticBVH";
+}
+declare function spatialSnapshot(tick: u64): bool;
+declare function spatialRestore(tick: u64): bool;
+declare function accReset(): void;
+declare function accSetF32(entityId: u64, fieldId: u32, val: f32): void;
+declare function accGetF32(entityId: u64, fieldId: u32): f32;
+declare function accSetI32(entityId: u64, fieldId: u32, val: i32): void;
+declare function accGetI32(entityId: u64, fieldId: u32): i32;
+declare function accEmitF32(sysIdx: u32, chunkOrder: u64, localSeq: u32, entityId: u64, fieldId: u32, opKind: u32, delta: f32): void;
+declare function accEmitI32(sysIdx: u32, chunkOrder: u64, localSeq: u32, entityId: u64, fieldId: u32, opKind: u32, delta: i32): void;
+declare function accFlush(): u32;
+declare function all<R = void>(...branches: readonly Coroutine<YieldWait, R, u32>[]): Coroutine<YieldWait, void, u32>;
+declare function race<R>(...branches: readonly Coroutine<YieldWait, R, u32>[]): Coroutine<YieldWait, R, u32>;
 type StageName = "PreUpdate" | "FixedUpdate" | "Update" | "PostUpdate" | "ExportRender";
 interface StageEnum {
   readonly PreUpdate: 0;
