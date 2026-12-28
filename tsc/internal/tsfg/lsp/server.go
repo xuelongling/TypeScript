@@ -381,7 +381,7 @@ func handleTsfgLspRequest(ctx context.Context, req *Request) Response {
 	case "references":
 		check, release := prog.GetTypeCheckerForFileExclusive(ctx, sf)
 		defer release()
-		return Response{Status: "ok", References: lspReferences(prog, check, sf, req.Line, req.Character)}
+		return Response{Status: "ok", References: lspReferencesWithOptions(prog, check, sf, req.Line, req.Character, true)}
 	default:
 		return Response{Status: "error", Error: "unknown LSP action: " + req.Action}
 	}

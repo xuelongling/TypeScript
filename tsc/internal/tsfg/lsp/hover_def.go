@@ -8,7 +8,6 @@ import (
 
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/checker"
-	"github.com/microsoft/typescript-go/internal/compiler"
 	tsfghir "github.com/microsoft/typescript-go/internal/tsfg/hir"
 	"github.com/microsoft/typescript-go/internal/tsfg/prelude"
 	"github.com/microsoft/typescript-go/internal/tsfg/schema"
@@ -1065,10 +1064,6 @@ func lspSignatureHelp(hir *tsfghir.Compiler, check *checker.Checker, sf *ast.Sou
 		ActiveSignature: 0,
 		ActiveParameter: activeParam,
 	}
-}
-
-func lspReferences(prog *compiler.Program, check *checker.Checker, sf *ast.SourceFile, line, character int) []Location {
-	return lspReferencesWithOptions(prog, check, sf, line, character, true)
 }
 
 func lspCleanSymbolName(sym *ast.Symbol, decl *ast.Node, node *ast.Node) string {
