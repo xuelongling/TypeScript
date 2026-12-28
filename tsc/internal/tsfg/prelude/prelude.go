@@ -752,6 +752,12 @@ interface BinaryCodec {
   decode<T>(reader: ByteReader): T;
 }
 declare var BinaryCodec: BinaryCodec;
+interface VersionedCodec {
+  encode<T>(val: T, writer: ByteWriter): void;
+  decode<T>(reader: ByteReader): T;
+  schemaHash<T>(): u64;
+}
+declare var VersionedCodec: VersionedCodec;
 interface Uint8ArrayView {
   [n: number]: u8;
   readonly length: u32;

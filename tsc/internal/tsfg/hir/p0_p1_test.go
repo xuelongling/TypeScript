@@ -185,6 +185,17 @@ export function encodeCodecs(val: ValA, out: Span<u8>): void {
 	const w = byteWriter(out);
 	BinaryCodec.encode<ValA>(val, w);
 }
+
+export function versionedEncode(val: ValA, out: Span<u8>): u64 {
+	const w = byteWriter(out);
+	VersionedCodec.encode<ValA>(val, w);
+	return VersionedCodec.schemaHash<ValA>();
+}
+
+export function versionedDecode(buf: ReadSpan<u8>): ValA {
+	const r = byteReader(buf);
+	return VersionedCodec.decode<ValA>(r);
+}
 `
 	resp := compileP0P1(t, src)
 	if resp.Status != "ok" || resp.Program == nil {
@@ -212,9 +223,9 @@ export function encodeCodecs(val: ValA, out: Span<u8>): void {
 	if !sawLiteralUnion || !sawValueClassUnion {
 		t.Fatalf("missing synthesized tagged_union TypeDecls: literal=%v valueClass=%v types=%+v", sawLiteralUnion, sawValueClassUnion, resp.Program.Types)
 	}
-	var sawJsonDecode, sawBinEncode, sawBinDecode bool
+	var sawJsonDecode, sawBinEncode, sawBinDecode, sawVcEncode, sawVcDecode, sawVcHash bool
 	for _, fn := range resp.Program.Functions {
-		if fn.Name != "decodeCodecs" && fn.Name != "encodeCodecs" {
+		if fn.Name != "decodeCodecs" && fn.Name != "encodeCodecs" && fn.Name != "versionedEncode" && fn.Name != "versionedDecode" {
 			continue
 		}
 		schema.WalkStmts(fn.Body, nil, func(e *schema.Expr) {
@@ -227,10 +238,19 @@ export function encodeCodecs(val: ValA, out: Span<u8>): void {
 			if e.Op == "BinaryCodec.decode" && len(e.TypeArgs) == 1 && strings.Contains(e.TypeArgs[0], "ValA") {
 				sawBinDecode = true
 			}
+			if e.Op == "VersionedCodec.encode" && len(e.TypeArgs) == 1 && strings.Contains(e.TypeArgs[0], "ValA") {
+				sawVcEncode = true
+			}
+			if e.Op == "VersionedCodec.decode" && len(e.TypeArgs) == 1 && strings.Contains(e.TypeArgs[0], "ValA") {
+				sawVcDecode = true
+			}
+			if e.Op == "VersionedCodec.schemaHash" && len(e.TypeArgs) == 1 && strings.Contains(e.TypeArgs[0], "ValA") && e.Type == "u64" {
+				sawVcHash = true
+			}
 		})
 	}
-	if !sawJsonDecode || !sawBinEncode || !sawBinDecode {
-		t.Fatalf("missing codec TypeArgs: json=%v enc=%v dec=%v", sawJsonDecode, sawBinEncode, sawBinDecode)
+	if !sawJsonDecode || !sawBinEncode || !sawBinDecode || !sawVcEncode || !sawVcDecode || !sawVcHash {
+		t.Fatalf("missing codec TypeArgs: json=%v enc=%v dec=%v vcEnc=%v vcDec=%v vcHash=%v", sawJsonDecode, sawBinEncode, sawBinDecode, sawVcEncode, sawVcDecode, sawVcHash)
 	}
 }
 

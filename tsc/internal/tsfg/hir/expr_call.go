@@ -372,7 +372,7 @@ func (c *hirCompiler) lowerCallExprWithRecv(node *ast.Node, expectedType string,
 							}
 						}
 						return &schema.Expr{Kind: "seq", Op: "console." + mname, Type: "void", Args: args, Span: sp}
-					case "JsonCodec", "BinaryCodec":
+					case "JsonCodec", "BinaryCodec", "VersionedCodec":
 						if res, ok := c.tryLowerCodecCall(baseName, mname, ce, scope, sp); ok {
 							return res
 						}
