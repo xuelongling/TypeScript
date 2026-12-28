@@ -1,5 +1,5 @@
-// Copyright xuelongling. Licensed under the Apache License, Version 2.0.
 // SPDX-License-Identifier: Apache-2.0
+// Copyright xuelongling. Licensed under the Apache License, Version 2.0.
 
 // Instantiates body facts using this checker's resolved call mapper. The mapper
 // remains private and cannot become an owned-package or Product type calculator.

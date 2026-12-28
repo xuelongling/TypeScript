@@ -302,6 +302,77 @@ func scopeContainerOf(node *ast.Node) *ast.Node {
 	return nil
 }
 
+func functionParamsAndBodyOf(fn *ast.Node) (params []*ast.Node, body *ast.Node) {
+	if fn == nil {
+		return nil, nil
+	}
+	switch fn.Kind {
+	case ast.KindFunctionDeclaration:
+		d := fn.AsFunctionDeclaration()
+		if d.Parameters != nil {
+			params = d.Parameters.Nodes
+		}
+		body = d.Body
+	case ast.KindFunctionExpression:
+		d := fn.AsFunctionExpression()
+		if d.Parameters != nil {
+			params = d.Parameters.Nodes
+		}
+		body = d.Body
+	case ast.KindArrowFunction:
+		d := fn.AsArrowFunction()
+		if d.Parameters != nil {
+			params = d.Parameters.Nodes
+		}
+		body = d.Body
+	case ast.KindMethodDeclaration:
+		d := fn.AsMethodDeclaration()
+		if d.Parameters != nil {
+			params = d.Parameters.Nodes
+		}
+		body = d.Body
+	case ast.KindConstructor:
+		d := fn.AsConstructorDeclaration()
+		if d.Parameters != nil {
+			params = d.Parameters.Nodes
+		}
+		body = d.Body
+	case ast.KindSetAccessor:
+		d := fn.AsSetAccessorDeclaration()
+		if d.Parameters != nil {
+			params = d.Parameters.Nodes
+		}
+		body = d.Body
+	}
+	return params, body
+}
+
+func isNonBindingPropertyName(n *ast.Node) bool {
+	if n == nil || n.Parent == nil {
+		return false
+	}
+	p := n.Parent
+	switch p.Kind {
+	case ast.KindPropertyAccessExpression:
+		return p.AsPropertyAccessExpression().Name() == n
+	case ast.KindPropertyAssignment:
+		return p.AsPropertyAssignment().Name() == n
+	case ast.KindBindingElement:
+		return p.AsBindingElement().PropertyName == n
+	case ast.KindImportSpecifier:
+		return p.AsImportSpecifier().PropertyName == n
+	case ast.KindExportSpecifier:
+		es := p.AsExportSpecifier()
+		return es.PropertyName == n || (es.PropertyName != nil && es.Name() == n)
+	case ast.KindPropertyDeclaration, ast.KindMethodDeclaration, ast.KindGetAccessor,
+		ast.KindSetAccessor, ast.KindPropertySignature, ast.KindMethodSignature, ast.KindEnumMember:
+		return p.Name() == n
+	case ast.KindQualifiedName:
+		return p.AsQualifiedName().Right == n
+	}
+	return false
+}
+
 func checkScopeDirectCollision(check *checker.Checker, scope *ast.Node, targetSym *ast.Symbol, newName string, sf *ast.SourceFile) error {
 	if scope == nil || sf == nil {
 		return nil
@@ -353,6 +424,15 @@ func checkScopeDirectCollision(check *checker.Checker, scope *ast.Node, targetSy
 			stmts = scope.AsSourceFile().Statements.Nodes
 		}
 	case ast.KindBlock:
+		if pParams, pBody := functionParamsAndBodyOf(scope.Parent); pBody == scope {
+			for _, p := range pParams {
+				if p != nil && p.Kind == ast.KindParameter {
+					if err := checkBinding(p.AsParameterDeclaration().Name()); err != nil {
+						return err
+					}
+				}
+			}
+		}
 		if scope.AsBlock().Statements != nil {
 			stmts = scope.AsBlock().Statements.Nodes
 		}
@@ -388,39 +468,17 @@ func checkScopeDirectCollision(check *checker.Checker, scope *ast.Node, targetSy
 		}
 		return nil
 	case ast.KindFunctionDeclaration, ast.KindFunctionExpression, ast.KindArrowFunction, ast.KindMethodDeclaration, ast.KindConstructor, ast.KindSetAccessor:
-		var params []*ast.Node
-		switch scope.Kind {
-		case ast.KindFunctionDeclaration:
-			if p := scope.AsFunctionDeclaration().Parameters; p != nil {
-				params = p.Nodes
-			}
-		case ast.KindFunctionExpression:
-			if p := scope.AsFunctionExpression().Parameters; p != nil {
-				params = p.Nodes
-			}
-		case ast.KindArrowFunction:
-			if p := scope.AsArrowFunction().Parameters; p != nil {
-				params = p.Nodes
-			}
-		case ast.KindMethodDeclaration:
-			if p := scope.AsMethodDeclaration().Parameters; p != nil {
-				params = p.Nodes
-			}
-		case ast.KindConstructor:
-			if p := scope.AsConstructorDeclaration().Parameters; p != nil {
-				params = p.Nodes
-			}
-		case ast.KindSetAccessor:
-			if p := scope.AsSetAccessorDeclaration().Parameters; p != nil {
-				params = p.Nodes
-			}
-		}
+		params, body := functionParamsAndBodyOf(scope)
 		for _, p := range params {
 			if p != nil && p.Kind == ast.KindParameter {
 				if err := checkBinding(p.AsParameterDeclaration().Name()); err != nil {
 					return err
 				}
 			}
+		}
+		if body != nil && body.Kind == ast.KindBlock && body.AsBlock().Statements != nil {
+			stmts = body.AsBlock().Statements.Nodes
+			break
 		}
 		return nil
 	case ast.KindForStatement:
@@ -537,7 +595,7 @@ func checkWouldShadowOuterRef(check *checker.Checker, targetSym *ast.Symbol, dec
 			return
 		}
 		if n.Kind == ast.KindIdentifier && n.Text() == newName {
-			if n.Parent != nil && n.Parent.Kind == ast.KindPropertyAccessExpression && n.Parent.AsPropertyAccessExpression().Name() == n {
+			if isNonBindingPropertyName(n) {
 				return
 			}
 			other := resolveCanonicalSymbol(check, n)

@@ -574,3 +574,168 @@ func TestStdioLspSemanticTokensDODInlayHintsAndReorderQuickFix(t *testing.T) {
 		t.Fatalf("expected 0 QuickFixes after reordering (6 B <= 8 B), got %+v", postActions)
 	}
 }
+
+func TestStdioLspRfP4DodParityCommentsAndRenameCollisions(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	depPath := filepath.Join(dir, "dep.ts")
+	depSrc := "export const objKey: i32 = 1;\nexport const impProp: i32 = 2;\n"
+	if err := os.WriteFile(depPath, []byte(depSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dodPath := filepath.Join(dir, "dod_parity.ts")
+	dodSrc := strings.Join([]string{
+		`interface PairI { a: f32; b: u8; }`,
+		`type LitBox = { x: i16; y: i32; };`,
+		`@component`,
+		`export class ParityComp {`,
+		`  q: Quatf = vec4f(0, 0, 0, 1);`,
+		`  rng: Pcg32 = pcg32(1);`,
+		`  grid: FixedArray<FixedArray<f32, 2>, 2> = [[0, 0], [0, 0]];`,
+		`  pi: PairI = { a: 0, b: 0 };`,
+		`  lb: LitBox = { x: 0, y: 0 };`,
+		`}`,
+		`@component`,
+		`export class CommentedPad {`,
+		`  // section header`,
+		``,
+		`  // flag doc`,
+		`  flag: u8 = 0; // flag inline`,
+		`  big: f64 = 0; // big inline`,
+		`  // tag doc`,
+		`  tag: u8 = 0; // tag inline`,
+		`  id: u64 = 0;`,
+		`}`,
+		``,
+	}, "\n")
+	if err := os.WriteFile(dodPath, []byte(dodSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	renPath := filepath.Join(dir, "ren_edge.ts")
+	renSrc := strings.Join([]string{
+		`import { impProp as impAlias } from "./dep";`,
+		`export function collide(paramA: i32): i32 {`,
+		`  const localB: i32 = paramA + 1;`,
+		`  return localB;`,
+		`}`,
+		`export function okNames(val: i32): i32 {`,
+		`  const o = { objKey: 1, mem: val };`,
+		`  return val + o.objKey + impAlias;`,
+		`}`,
+		`export class Holder {`,
+		`  memName: i32 = 0;`,
+		`}`,
+		`export function okMember(x: i32): i32 {`,
+		`  const h = new Holder();`,
+		`  return x + h.memName;`,
+		`}`,
+		``,
+	}, "\n")
+	if err := os.WriteFile(renPath, []byte(renSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	h := startRpcHarness(t)
+	defer h.shutdownAndClose()
+	_ = h.request("initialize", map[string]any{"rootUri": toFileURI(dir)})
+	h.notify("initialized", map[string]any{})
+
+	dodURI := toFileURI(dodPath)
+	renURI := toFileURI(renPath)
+	h.notify("textDocument/didOpen", map[string]any{
+		"textDocument": map[string]any{"uri": dodURI, "languageId": "typescript", "version": 1, "text": dodSrc},
+	})
+	_ = h.readMsg()
+	h.notify("textDocument/didOpen", map[string]any{
+		"textDocument": map[string]any{"uri": renURI, "languageId": "typescript", "version": 1, "text": renSrc},
+	})
+	_ = h.readMsg()
+
+	// ParityComp: Quatf(16,4) + Pcg32(16,8) + FixedArray<FixedArray<f32,2>,2>(16,4) + PairI(8,4) + LitBox(8,4) = 64 B, align 8, pad 0 B
+	hints := h.request("textDocument/inlayHint", map[string]any{
+		"textDocument": map[string]any{"uri": dodURI},
+	})["result"].([]any)
+	foundParity := ""
+	for _, hr := range hints {
+		hm := hr.(map[string]any)
+		if int(hm["position"].(map[string]any)["line"].(float64)) == 3 {
+			foundParity = hm["label"].(string)
+		}
+	}
+	wantParity := "64 B | align 8 | padding 0 B | 1.0 rows/64B-cacheline | SoA 5 cols"
+	if foundParity != wantParity {
+		t.Fatalf("ParityComp hint mismatch:\ngot:  %q\nwant: %q", foundParity, wantParity)
+	}
+
+	// QuickFix preserves leading & trailing comments and keeps blank-line-separated section header pinned.
+	actions := h.request("textDocument/codeAction", map[string]any{
+		"textDocument": map[string]any{"uri": dodURI},
+		"range": map[string]any{
+			"start": map[string]any{"line": 10, "character": 0},
+			"end":   map[string]any{"line": 22, "character": 0},
+		},
+		"context": map[string]any{"only": []string{"quickfix"}},
+	})["result"].([]any)
+	if len(actions) != 1 {
+		t.Fatalf("expected 1 QuickFix for CommentedPad, got %+v", actions)
+	}
+	edits := actions[0].(map[string]any)["edit"].(map[string]any)["changes"].(map[string]any)[dodURI].([]any)
+	updatedDod := applyWorkspaceTextEdits(t, dodSrc, edits)
+	for _, want := range []string{
+		"// section header\n\n  big: f64 = 0; // big inline",
+		"  // flag doc\n  flag: u8 = 0; // flag inline",
+		"  // tag doc\n  tag: u8 = 0; // tag inline",
+	} {
+		if !strings.Contains(updatedDod, want) {
+			t.Fatalf("reordered CommentedPad lost/misplaced comment %q:\n%s", want, updatedDod)
+		}
+	}
+
+	// Rename paramA -> localB MUST be rejected (body Block local collision).
+	col1 := h.request("textDocument/rename", map[string]any{
+		"textDocument": map[string]any{"uri": renURI},
+		"position":     map[string]any{"line": 1, "character": 25},
+		"newName":      "localB",
+	})
+	if col1["error"] == nil || !strings.Contains(strings.ToLower(col1["error"].(map[string]any)["message"].(string)), "already declared") {
+		t.Fatalf("expected param->body-local collision rejection, got %+v", col1)
+	}
+
+	// Rename localB -> paramA MUST be rejected (enclosing function param collision).
+	col2 := h.request("textDocument/rename", map[string]any{
+		"textDocument": map[string]any{"uri": renURI},
+		"position":     map[string]any{"line": 2, "character": 9},
+		"newName":      "paramA",
+	})
+	if col2["error"] == nil || !strings.Contains(strings.ToLower(col2["error"].(map[string]any)["message"].(string)), "already declared") {
+		t.Fatalf("expected body-local->param collision rejection, got %+v", col2)
+	}
+
+	// Rename val -> objKey (object literal key) and val -> impProp (import propertyName) MUST succeed!
+	ok1 := h.request("textDocument/rename", map[string]any{
+		"textDocument": map[string]any{"uri": renURI},
+		"position":     map[string]any{"line": 5, "character": 25},
+		"newName":      "objKey",
+	})
+	if ok1["error"] != nil {
+		t.Fatalf("rename matching object literal key falsely rejected: %+v", ok1["error"])
+	}
+	ok2 := h.request("textDocument/rename", map[string]any{
+		"textDocument": map[string]any{"uri": renURI},
+		"position":     map[string]any{"line": 5, "character": 25},
+		"newName":      "impProp",
+	})
+	if ok2["error"] != nil {
+		t.Fatalf("rename matching import propertyName falsely rejected: %+v", ok2["error"])
+	}
+	ok3 := h.request("textDocument/rename", map[string]any{
+		"textDocument": map[string]any{"uri": renURI},
+		"position":     map[string]any{"line": 12, "character": 25},
+		"newName":      "memName",
+	})
+	if ok3["error"] != nil {
+		t.Fatalf("rename matching member declaration falsely rejected: %+v", ok3["error"])
+	}
+}
